@@ -1668,6 +1668,7 @@ async def test_send_stamps_append_on_attached_collector():
     assert [record["event_id"] for record in collector.client_appends] == [event_id]
     assert collector.client_appends[0].keys() == {"sent_at_s", "event_id"}
     assert collector.client_appends[0]["sent_at_s"] > 0.0
+    assert collector.audio_append_sent_at_s == []
 
 
 def test_event_collector_reports_all_engine_stages():
