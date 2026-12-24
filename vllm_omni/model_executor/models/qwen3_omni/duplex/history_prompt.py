@@ -74,13 +74,15 @@ def tool_messages(exchanges: Iterable[DuplexToolExchange]) -> list[dict]:
     return messages
 
 
-def finished_tool_messages(exchange: DuplexToolExchange) -> list[dict]:
-    """Show a pair whose result has been answered, with a long result cut and marked."""
-    call, result = tool_messages(exchange)
-    if len(exchange.output) > MAX_WHOLE_RESULT_CHARS:
-        left_out = len(exchange.output) - CUT_RESULT_CHARS
-        result["content"] = f"{exchange.output[:CUT_RESULT_CHARS]} [{left_out} more characters left out]"
-    return [call, result]
+def finished_tool_messages(exchanges: Iterable[DuplexToolExchange]) -> list[dict]:
+    """Show calls whose results have been answered, with long results cut and marked."""
+    messages = tool_messages(exchanges)
+    for message in messages:
+        output = message.get("content", "")
+        if len(output) > MAX_WHOLE_RESULT_CHARS:
+            left_out = len(output) - CUT_RESULT_CHARS
+            message["content"] = f"{output[:CUT_RESULT_CHARS]} [{left_out} more characters left out]"
+    return messages
 
 
 def ordered_tool_turns(turns: Sequence[dict]) -> list[dict]:
@@ -156,8 +158,8 @@ def finished_tools_start(state: QwenHistoryState) -> int:
     size = 0
     for answer in range(len(exchanges) - 1, -1, -1):
         newer = size
-        for exchange in exchanges[answer]:
-            size += len(json.dumps(finished_tool_messages(exchange), ensure_ascii=False))
+        if exchanges[answer]:
+            size += len(json.dumps(finished_tool_messages(exchanges[answer]), ensure_ascii=False))
         if newer and size > MAX_FINISHED_TOOL_CHARS:
             return answer + 1
     return 0

@@ -1181,8 +1181,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             steps = tool_steps(state.history_policy_state, max(index, tools_start), end)
             for offset, message in enumerate(turn):
                 src = index + offset
-                for _, exchange in steps.get(src, ()):
-                    resolved.extend({**step, "_src": end - 1} for step in finished_tool_messages(exchange))
+                finished = finished_tool_messages(exchange for _, exchange in steps.get(src, ()))
+                resolved.extend({**step, "_src": end - 1} for step in finished)
                 source_content = message.get("content")
                 binding = None
                 if (
