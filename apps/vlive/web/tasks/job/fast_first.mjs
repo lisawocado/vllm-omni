@@ -69,7 +69,8 @@ export async function fastFirstWritten(ctx, sound, signal, deps) {
     const answer = await ctx.put({ ...question, sound, maxTokens: MOST_TOKENS }, signal);
     return answer && !ffLooksLikeJsonStep(answer) ? readAs(answer).trim() : '';
   };
-  const shouldCheckTurn1Talk = Boolean(ctx.fixes?.talk && !ctx.inFastListen && Array.isArray(sound) && sound.length);
+  const hasGraphListener = Boolean(ctx.screen?.__mgListenerActive);
+  const shouldCheckTurn1Talk = Boolean(ctx.fixes?.talk && !ctx.inFastListen && !hasGraphListener && Array.isArray(sound) && sound.length);
   const primaryPromise = !ctx.fixes?.tongue
     ? askTranscript({ after: [textPart(writeDownPrompt('English'))] })
     : askTranscript(dictating());
@@ -87,7 +88,12 @@ export async function fastFirstWritten(ctx, sound, signal, deps) {
   const words = noted(ctx, [asSaid, inEnglish], signal);
   if (Array.isArray(sound)) {
     Object.defineProperty(sound, '__ffCachedWords', { value: words, configurable: true });
-    if (shouldCheckTurn1Talk && talkAnswer) {
+    const mgAct = sound.__mgAction;
+    if (mgAct === 'aside' || mgAct === 'stop' || mgAct === 'agree_no') {
+      const mapped = mgAct === 'aside' ? 'else' : 'stop';
+      if (!signal.aborted) ctx.note('talk', { wants: mapped, text: mgAct });
+      Object.defineProperty(sound, '__ffSkipKind', { value: mapped, configurable: true });
+    } else if (shouldCheckTurn1Talk && talkAnswer) {
       const kind = ffParseTalkKind(talkAnswer, talk);
       if (!signal.aborted) ctx.note('talk', { wants: kind, text: talkAnswer });
       if (kind === 'else' || kind === 'stop') {

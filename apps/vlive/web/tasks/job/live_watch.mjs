@@ -219,13 +219,13 @@ export async function takeLiveWatchStep(fixes, screen, job, step) {
     structuredIO: Boolean(fixes?.structuredIO),
     delayMs: step?.watchDelayMs ?? DEFAULT_SUB_DELAY_MS,
     readSnapshot: async () => {
-      if (typeof globalThis.tabCall === 'function') {
-        const raw = await globalThis.tabCall('look', activeFixNames);
-        return { controls: raw?.controls ?? [], picture: raw?.picture ?? '' };
-      }
       if (typeof screen?.look === 'function') {
         await screen.look();
         return { controls: [...(screen.controls ?? []), ...(screen.cells ?? [])], picture: screen.shown?.() ?? '' };
+      }
+      if (typeof globalThis.tabCall === 'function') {
+        const raw = await globalThis.tabCall('look', activeFixNames);
+        return { controls: raw?.controls ?? [], picture: raw?.picture ?? '' };
       }
       return { controls: beforeControls, luma: beforeLuma };
     },

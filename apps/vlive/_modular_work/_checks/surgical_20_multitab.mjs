@@ -95,7 +95,7 @@ function startStaticServer(appDir, routes = {}, onHit = null) {
   });
 }
 
-export async function runSurgical20({ withChromium = false, skipCompare = false, onlyBrowser = false, onlyCompare = false, onlyMv3 = false } = {}) {
+export async function runSurgical20({ withChromium = false, skipCompare = false, skipCompose = false, onlyBrowser = false, onlyCompare = false, onlyMv3 = false } = {}) {
   const rep = new Reporter('surgical_20_multitab', 'delivery-2/20-multi-tab');
   const d1Dir = path.join(ROOT, 'delivery-1');
   const d2Dir = path.join(ROOT, 'delivery-2');
@@ -126,27 +126,83 @@ export async function runSurgical20({ withChromium = false, skipCompare = false,
     }
 
     // 2. Delta composability (--delta 20 across all present items 01..22)
-    const compRep = await runComposabilityGate({ d1Dir, d2Dir, deltaNums: [20] });
-    const compJson = compRep.toJSON();
-    if (compJson.ok) {
-      rep.pass(
-        'S20-COMPOSE',
-        'Zero-fuzz composability (--delta 20 across all active items)',
-        `${compJson.metrics.pairs.passed}/${compJson.metrics.pairs.total} pairs, ${compJson.metrics.all_tests?.pass}/${compJson.metrics.all_tests?.tests} tests, D2-ZERO-REGEX clean`,
-      );
-    } else {
-      rep.fail(
-        'S20-COMPOSE',
-        'Zero-fuzz composability (--delta 20)',
-        `${compJson.counts.fail} failure(s)`,
-        compJson.checks.filter((c) => c.status === 'fail').flatMap((c) => [`${c.id}: ${c.summary}`, ...(c.details ?? []).slice(0, 5)]),
-      );
+    if (!skipCompose) {
+      const compRep = await runComposabilityGate({ d1Dir, d2Dir, deltaNums: [20] });
+      const compJson = compRep.toJSON();
+      if (compJson.ok) {
+        rep.pass(
+          'S20-COMPOSE',
+          'Zero-fuzz composability (--delta 20 across all active items)',
+          `${compJson.metrics.pairs.passed}/${compJson.metrics.pairs.total} pairs, ${compJson.metrics.all_tests?.pass}/${compJson.metrics.all_tests?.tests} tests, D2-ZERO-REGEX clean`,
+        );
+      } else {
+        rep.fail(
+          'S20-COMPOSE',
+          'Zero-fuzz composability (--delta 20)',
+          `${compJson.counts.fail} failure(s)`,
+          compJson.checks.filter((c) => c.status === 'fail').flatMap((c) => [`${c.id}: ${c.summary}`, ...(c.details ?? []).slice(0, 5)]),
+        );
+      }
     }
   }
 
-  // 3. 0 / 120 compare.sh default-OFF invariance (multiTab: false)
+  // 3. 0 / 120 compare.sh default-OFF invariance (multiTab: false) + S20-TOPO-SEAM (Item 14 + Item 20 + Item 21 cross-item codec seam)
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vlive-s20-'));
   try {
+    if (!onlyBrowser && !onlyCompare && !onlyMv3) {
+      const seamDir = path.join(tmpRoot, 'composed-seam');
+      execFileSync(process.execPath, [path.join(d2Dir, 'pick.mjs'), '--base', d1Dir, '--preset', 'all', '--skip-golden', '--out', seamDir]);
+      const seamProbe = `
+        import assert from 'node:assert/strict';
+        import path from 'node:path';
+        import { pathToFileURL } from 'node:url';
+
+        const root = process.argv[1];
+        const web = path.join(root, 'apps/vlive/web');
+        const models = await import(pathToFileURL(path.join(web, 'models/index.mjs')).href);
+        const mt = await import(pathToFileURL(path.join(web, 'tasks/job/multi_tab.mjs')).href);
+        const steps = await import(pathToFileURL(path.join(web, 'tasks/job/steps.mjs')).href);
+        const taskMod = await import(pathToFileURL(path.join(web, 'tasks/job/task.mjs')).href);
+
+        mt.installSurfaceRoleCodecs();
+        const fixesOn = { ...taskMod.job.fixes, multiTab: true, fastFirst: true };
+        const ir = models.asObservation({
+          jobText: 'Open a new tab to https://flights.example.com/search',
+          screenshotUrl: 'data:image/png;base64,AAAA',
+          controls: [],
+          fixes: fixesOn,
+        });
+
+        // (a) Every non-audio adapter must preserve url on open_tab/navigate and to on switch_tab through decodeRole -> planToWireText -> steps.read
+        for (const id of models.listRoleAdapters()) {
+          if (models.adapterCapabilities?.(id)?.audioTranscription) continue;
+          const pOpen = models.decodeRole(id, 'planner', 'Open Flights.\\n{"do":"open_tab","url":"https://flights.example.com/search"}', ir, { formattedMoment: '"open_tab"' });
+          assert.equal(pOpen.op, 'open_tab', id + ' must decode open_tab');
+          assert.equal(pOpen.url, 'https://flights.example.com/search', id + ' must preserve open_tab url in PlanIR');
+          const wireOpen = models.planToWireText(pOpen, []);
+          const parsedOpen = steps.read(wireOpen, [], fixesOn);
+          assert.equal(parsedOpen?.do, 'open_tab', id + ' planToWireText -> steps.read must yield open_tab, got wire: ' + wireOpen);
+          assert.equal(parsedOpen?.url, 'https://flights.example.com/search', id + ' planToWireText -> steps.read must preserve url');
+
+          const pSwitch = models.decodeRole(id, 'planner', 'Switch tab.\\n{"do":"switch_tab","to":"Team Calendar"}', ir, { formattedMoment: '"open_tab"' });
+          const wireSwitch = models.planToWireText(pSwitch, []);
+          const parsedSwitch = steps.read(wireSwitch, [], fixesOn);
+          assert.equal(parsedSwitch?.do, 'switch_tab', id + ' planToWireText -> steps.read must yield switch_tab');
+          assert.equal(parsedSwitch?.to, 'Team Calendar', id + ' planToWireText -> steps.read must preserve switch_tab target');
+        }
+
+        // (b) conciseAction: true (+fastFirst assistant <thought></thought> prefill on molmoweb2) must still append MULTI_TAB_RULE to the last user message
+        const reqConcise = models.encodeRole('molmoweb2', 'planner', ir, { model: 'allenai/molmoweb2_9B', conciseAction: true, formattedMoment: '"open_tab"' });
+        assert.ok(JSON.stringify(reqConcise.messages).includes('open_tab'), 'molmoweb2 encodeRole with conciseAction:true & multiTab:true must include MULTI_TAB_RULE in user message');
+      `;
+      const sRes = await runCmd(process.execPath, ['--input-type=module', '-e', seamProbe, seamDir]);
+      if (sRes.code === 0) {
+        rep.pass('S20-TOPO-SEAM', 'Cross-item 14+20+21 PlanIR url preservation & conciseAction MULTI_TAB_RULE seam', 'All role adapters preserve open_tab url & switch_tab to through planToWireText -> steps.read; conciseAction preserves MULTI_TAB_RULE');
+      } else {
+        rep.fail('S20-TOPO-SEAM', 'Cross-item 14+20+21 PlanIR url preservation & conciseAction MULTI_TAB_RULE seam', `exit=${sRes.code}`, [(sRes.stderr || sRes.stdout).trim().slice(0, 600)]);
+      }
+    }
+
     if (!skipCompare && !onlyMv3) {
       const only20Dir = path.join(tmpRoot, 'only-20');
       execFileSync(process.execPath, [path.join(d2Dir, 'pick.mjs'), '--base', d1Dir, '--items', '20', '--out', only20Dir]);
@@ -375,6 +431,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const rep = await runSurgical20({
     withChromium: Boolean(flags.chromium || flags['only-browser'] || flags['only-mv3']),
     skipCompare: Boolean(flags['skip-compare'] || flags['only-mv3']),
+    skipCompose: Boolean(flags['skip-compose']),
     onlyBrowser: Boolean(flags['only-browser']),
     onlyCompare: Boolean(flags['only-compare']),
     onlyMv3: Boolean(flags['only-mv3']),

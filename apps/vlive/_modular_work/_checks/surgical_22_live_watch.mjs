@@ -193,6 +193,51 @@ export async function runSurgical22({ skipCompose = false } = {}) {
         }
       }
       assert.equal(halted, true, 'infinite visual spinner must hit hard watch ceiling and halt deterministically within < 80 polls');
+
+      // (e) MV3 tabCall vs screen.shown() parity: static page in MV3 must NOT falsely report visual mutation from raw vs annotated canvas mismatch
+      if (typeof lw.takeLiveWatchStep === 'function') {
+        if (typeof resetFn === 'function') resetFn();
+        // Make two distinct 16x16 RGBA buffers simulating annotated screen.shown() vs raw unannotated tabCall('look').picture
+        const prevDoc = globalThis.document;
+        const prevImg = globalThis.Image;
+        const prevTabCall = globalThis.tabCall;
+        try {
+          const annotatedBytes = new Uint8ClampedArray(16 * 16 * 4).fill(60);
+          const rawUnannotatedBytes = new Uint8ClampedArray(16 * 16 * 4).fill(180);
+          globalThis.Image = class FakeImg {
+            set src(val) {
+              this._isRaw = String(val).includes('RAW_TAB');
+              setImmediate(() => this.onload?.());
+            }
+          };
+          globalThis.document = {
+            createElement: () => ({
+              width: 16,
+              height: 16,
+              getContext: () => ({
+                clearRect() {},
+                drawImage(img) { this._raw = img._isRaw; },
+                getImageData() { return { data: this._raw ? rawUnannotatedBytes : annotatedBytes }; },
+              }),
+            }),
+          };
+          globalThis.tabCall = async (method) => (method === 'look' ? { controls: staticControls, picture: 'data:image/png;base64,RAW_TAB' } : null);
+          const mv3Screen = {
+            controls: staticControls,
+            cells: [],
+            look: async () => staticControls,
+            shown: () => 'data:image/png;base64,ANNOTATED_SHOWN',
+          };
+          const mv3Res = await lw.takeLiveWatchStep({ canvasWatch: true, liveWatch: true }, mv3Screen, { past: [] }, { do: 'wait', watchDelayMs: 1 });
+          const mv3Prose = typeof mv3Res === 'string' ? mv3Res : mv3Res?.result ?? '';
+          assert.equal(mv3Prose, 'nothing changed', 'static MV3 page must not falsely trigger visual frame updated from raw tabCall picture vs annotated screen.shown(), got: ' + mv3Prose);
+        } finally {
+          globalThis.document = prevDoc;
+          globalThis.Image = prevImg;
+          globalThis.tabCall = prevTabCall;
+        }
+      }
+
       console.log(JSON.stringify({ ok: true, proseRising }));
     `;
     const pRes = await runCmd(process.execPath, ['--input-type=module', '-e', probe, composedDir]);

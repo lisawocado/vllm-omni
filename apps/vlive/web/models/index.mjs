@@ -117,21 +117,25 @@ const qwenRoleCodec = {
     if (role === 'speaker') return asSpeech({ text, language: ir.language || 'en' });
     const why = text.split('{')[0].trim().slice(0, 240);
     if (!obj) return asPlan({ op: 'wait', rationale: why, needsGrounding: true });
-    const op = obj.do || obj.op || 'wait', targetId = resolveTarget(obj.on ?? obj.targetId, ir.controls ?? [], ir.fixes?.letters !== false);
+    const isSurfOp = ['open_tab', 'switch_tab', 'navigate', 'back', 'forward'].includes(String(obj.do || obj.op || ''));
+    const op = obj.do || obj.op || 'wait', targetId = isSurfOp ? null : resolveTarget(obj.on ?? obj.targetId, ir.controls ?? [], ir.fixes?.letters !== false);
     const at = Array.isArray(obj.at ?? obj.point) ? (obj.at ?? obj.point) : null;
     const from = Array.isArray(obj.from) && obj.from.length >= 2 ? [Number(obj.from[0]), Number(obj.from[1])] : null;
-    const to = Array.isArray(obj.to) && obj.to.length >= 2 ? [Number(obj.to[0]), Number(obj.to[1])] : obj.to !== undefined && obj.to !== null && obj.to !== '' ? (resolveTarget(obj.to, ir.controls ?? [], ir.fixes?.letters !== false) ?? obj.to) : null;
+    const to = Array.isArray(obj.to) && obj.to.length >= 2 ? [Number(obj.to[0]), Number(obj.to[1])] : obj.to !== undefined && obj.to !== null && obj.to !== '' ? (isSurfOp ? String(obj.to) : (resolveTarget(obj.to, ir.controls ?? [], ir.fixes?.letters !== false) ?? obj.to)) : null;
+    const url = typeof obj.url === 'string' && obj.url.trim() ? obj.url.trim() : ((op === 'open_tab' || op === 'navigate') && typeof obj.to === 'string' ? obj.to.trim() : '');
+    const surfaceId = typeof obj.surfaceId === 'string' && obj.surfaceId.trim() ? obj.surfaceId.trim() : '';
     const value = obj.value !== undefined && obj.value !== null && obj.value !== '' && Number.isFinite(Number(obj.value)) ? Number(obj.value) : undefined;
     const scale = obj.scale !== undefined && obj.scale !== null && obj.scale !== '' && Number.isFinite(Number(obj.scale)) ? Number(obj.scale) : undefined;
     const direction = typeof obj.direction === 'string' ? obj.direction : '';
     const placeEntries = ['row', 'column', 'table', 'what'].filter((k) => obj[k] !== undefined && obj[k] !== null && obj[k] !== '').map((k) => [k, obj[k]]);
     const place = placeEntries.length ? Object.fromEntries(placeEntries) : null, targetCtrl = targetId != null ? (ir.controls ?? []).find((c) => c.n === targetId) : null;
     const isDrawingStep = (op === 'click' || op === 'type') && !at && (Boolean(obj.what) || targetCtrl?.kind === 'drawing' || targetCtrl?.kind === 'corners');
-    const needsGrounding = Boolean(obj.needsGrounding) || isDrawingStep || ((op === 'click' || op === 'type') && targetId == null && !at && !(place && (place.row !== undefined || place.column !== undefined)));
+    const needsGrounding = !isSurfOp && (Boolean(obj.needsGrounding) || isDrawingStep || ((op === 'click' || op === 'type') && targetId == null && !at && !(place && (place.row !== undefined || place.column !== undefined))));
     return asPlan({
       op, targetId,
       targetLabel: obj.what || obj.target || obj.targetLabel || (isDrawingStep ? (targetCtrl?.name || ir.jobText) : '') || (typeof obj.on === 'string' && targetId == null ? obj.on : ''),
       point: at ? [Number(at[0]), Number(at[1])] : null, coordSpace: obj.coordSpace || (at ? 'view' : null),
+      ...(url && { url }), ...(surfaceId && { surfaceId }),
       ...(from && { from }), ...(to != null && { to }), ...(value !== undefined && { value }), ...(scale !== undefined && { scale }), ...(direction && { direction }), ...(typeof obj.risk === 'string' && { risk: obj.risk }),
       place, text: obj.text ?? '', dy: Number(obj.dy) || 0, key: obj.key ?? '', rationale: obj.rationale || why, needsGrounding,
     });
@@ -175,13 +179,23 @@ const openAiJsonCodec = {
     if (role === 'verifier') return asVerify({ verdict: obj.verdict || 'approve', issues: obj.issues ?? [], suggestedPlan: obj.suggestedPlan ? asPlan(obj.suggestedPlan) : null });
     if (role === 'speaker') return asSpeech({ text: obj.text ?? String(raw ?? '').trim(), language: ir.language || 'en' });
     const vp = obj.point ? normalizePointToView(obj.point, obj.coordSpace || 'view') : null, hit = vp ? resolvePointToControl(vp, ir.controls ?? []) : { control: null, sensitive: false };
-    const targetId = obj.targetId ?? hit.control?.n ?? resolveTarget(obj.on, ir.controls ?? [], true), op = obj.op || obj.do || 'wait';
-    return asPlan({ op, targetId, targetLabel: obj.targetLabel ?? '', point: vp ? [Math.round(vp[0]), Math.round(vp[1])] : null, coordSpace: vp ? 'view' : null, text: obj.text ?? '', dy: Number(obj.dy) || 0, key: obj.key ?? '', rationale: obj.rationale ?? '', needsGrounding: Boolean(obj.needsGrounding) || ((op === 'click' || op === 'type') && targetId == null && !vp), blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
+    const op = obj.op || obj.do || 'wait', isSurfOp = ['open_tab', 'switch_tab', 'navigate', 'back', 'forward'].includes(String(op));
+    const targetId = isSurfOp ? null : (obj.targetId ?? hit.control?.n ?? resolveTarget(obj.on, ir.controls ?? [], true));
+    const url = typeof obj.url === 'string' && obj.url.trim() ? obj.url.trim() : ((op === 'open_tab' || op === 'navigate') && typeof obj.to === 'string' ? obj.to.trim() : '');
+    const surfaceId = typeof obj.surfaceId === 'string' && obj.surfaceId.trim() ? obj.surfaceId.trim() : '';
+    return asPlan({
+      op, targetId, targetLabel: obj.targetLabel ?? '', point: vp ? [Math.round(vp[0]), Math.round(vp[1])] : null, coordSpace: vp ? 'view' : null,
+      ...(url && { url }), ...(surfaceId && { surfaceId }), ...(obj.to != null && { to: isSurfOp ? String(obj.to) : obj.to }), ...(typeof obj.direction === 'string' && obj.direction && { direction: obj.direction }),
+      text: obj.text ?? '', dy: Number(obj.dy) || 0, key: obj.key ?? '', rationale: obj.rationale ?? '',
+      needsGrounding: !isSurfOp && (Boolean(obj.needsGrounding) || ((op === 'click' || op === 'type') && targetId == null && !vp)),
+      blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '',
+    });
   },
 };
 
 const ROLE_ADAPTERS = new Map([['qwen_omni', qwenRoleCodec], ['molmoweb2', molmoweb2], ['openai_json', openAiJsonCodec], ['minicpm_o', { ...openAiJsonCodec, id: 'minicpm_o', label: 'MiniCPM-o 5.5 (OpenAI JSON)', capabilities: { ...openAiJsonCodec.capabilities, visionPointing: true, pixelGrounder: true, actionFirst: true } }]]);
 export const registerRoleAdapter = (id, codec) => { ROLE_ADAPTERS.set(id, { id, ...codec }); };
+export const getRoleAdapter = (id) => ROLE_ADAPTERS.get(id);
 export const listRoleAdapters = () => [...ROLE_ADAPTERS.keys()];
 const resolveRoleCodec = (id) => ROLE_ADAPTERS.get(id || 'qwen_omni') ?? qwenRoleCodec;
 export const adapterCapabilities = (id) => resolveRoleCodec(id).capabilities ?? {};

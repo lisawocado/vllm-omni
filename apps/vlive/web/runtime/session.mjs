@@ -130,6 +130,7 @@ export class Session {
         })
       : null;
     if (this.agent) this.agent.graph = this.#graph;
+    if (this.screen && typeof this.screen === 'object') this.screen.__mgListenerActive = Boolean(this.#graph?.hasTurn1Listener);
     return this.#graph;
   }
 

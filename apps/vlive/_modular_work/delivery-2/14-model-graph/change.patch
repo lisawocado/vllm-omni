@@ -54,7 +54,7 @@ diff -ruN a/apps/vlive/web/main.mjs b/apps/vlive/web/main.mjs
 diff -ruN a/apps/vlive/web/models/index.mjs b/apps/vlive/web/models/index.mjs
 --- a/apps/vlive/web/models/index.mjs
 +++ b/apps/vlive/web/models/index.mjs
-@@ -1,6 +1,208 @@
+@@ -1,6 +1,222 @@
  // SPDX-License-Identifier: Apache-2.0
  // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
  
@@ -174,21 +174,25 @@ diff -ruN a/apps/vlive/web/models/index.mjs b/apps/vlive/web/models/index.mjs
 +    if (role === 'speaker') return asSpeech({ text, language: ir.language || 'en' });
 +    const why = text.split('{')[0].trim().slice(0, 240);
 +    if (!obj) return asPlan({ op: 'wait', rationale: why, needsGrounding: true });
-+    const op = obj.do || obj.op || 'wait', targetId = resolveTarget(obj.on ?? obj.targetId, ir.controls ?? [], ir.fixes?.letters !== false);
++    const isSurfOp = ['open_tab', 'switch_tab', 'navigate', 'back', 'forward'].includes(String(obj.do || obj.op || ''));
++    const op = obj.do || obj.op || 'wait', targetId = isSurfOp ? null : resolveTarget(obj.on ?? obj.targetId, ir.controls ?? [], ir.fixes?.letters !== false);
 +    const at = Array.isArray(obj.at ?? obj.point) ? (obj.at ?? obj.point) : null;
 +    const from = Array.isArray(obj.from) && obj.from.length >= 2 ? [Number(obj.from[0]), Number(obj.from[1])] : null;
-+    const to = Array.isArray(obj.to) && obj.to.length >= 2 ? [Number(obj.to[0]), Number(obj.to[1])] : obj.to !== undefined && obj.to !== null && obj.to !== '' ? (resolveTarget(obj.to, ir.controls ?? [], ir.fixes?.letters !== false) ?? obj.to) : null;
++    const to = Array.isArray(obj.to) && obj.to.length >= 2 ? [Number(obj.to[0]), Number(obj.to[1])] : obj.to !== undefined && obj.to !== null && obj.to !== '' ? (isSurfOp ? String(obj.to) : (resolveTarget(obj.to, ir.controls ?? [], ir.fixes?.letters !== false) ?? obj.to)) : null;
++    const url = typeof obj.url === 'string' && obj.url.trim() ? obj.url.trim() : ((op === 'open_tab' || op === 'navigate') && typeof obj.to === 'string' ? obj.to.trim() : '');
++    const surfaceId = typeof obj.surfaceId === 'string' && obj.surfaceId.trim() ? obj.surfaceId.trim() : '';
 +    const value = obj.value !== undefined && obj.value !== null && obj.value !== '' && Number.isFinite(Number(obj.value)) ? Number(obj.value) : undefined;
 +    const scale = obj.scale !== undefined && obj.scale !== null && obj.scale !== '' && Number.isFinite(Number(obj.scale)) ? Number(obj.scale) : undefined;
 +    const direction = typeof obj.direction === 'string' ? obj.direction : '';
 +    const placeEntries = ['row', 'column', 'table', 'what'].filter((k) => obj[k] !== undefined && obj[k] !== null && obj[k] !== '').map((k) => [k, obj[k]]);
 +    const place = placeEntries.length ? Object.fromEntries(placeEntries) : null, targetCtrl = targetId != null ? (ir.controls ?? []).find((c) => c.n === targetId) : null;
 +    const isDrawingStep = (op === 'click' || op === 'type') && !at && (Boolean(obj.what) || targetCtrl?.kind === 'drawing' || targetCtrl?.kind === 'corners');
-+    const needsGrounding = Boolean(obj.needsGrounding) || isDrawingStep || ((op === 'click' || op === 'type') && targetId == null && !at && !(place && (place.row !== undefined || place.column !== undefined)));
++    const needsGrounding = !isSurfOp && (Boolean(obj.needsGrounding) || isDrawingStep || ((op === 'click' || op === 'type') && targetId == null && !at && !(place && (place.row !== undefined || place.column !== undefined))));
 +    return asPlan({
 +      op, targetId,
 +      targetLabel: obj.what || obj.target || obj.targetLabel || (isDrawingStep ? (targetCtrl?.name || ir.jobText) : '') || (typeof obj.on === 'string' && targetId == null ? obj.on : ''),
 +      point: at ? [Number(at[0]), Number(at[1])] : null, coordSpace: obj.coordSpace || (at ? 'view' : null),
++      ...(url && { url }), ...(surfaceId && { surfaceId }),
 +      ...(from && { from }), ...(to != null && { to }), ...(value !== undefined && { value }), ...(scale !== undefined && { scale }), ...(direction && { direction }), ...(typeof obj.risk === 'string' && { risk: obj.risk }),
 +      place, text: obj.text ?? '', dy: Number(obj.dy) || 0, key: obj.key ?? '', rationale: obj.rationale || why, needsGrounding,
 +    });
@@ -232,13 +236,23 @@ diff -ruN a/apps/vlive/web/models/index.mjs b/apps/vlive/web/models/index.mjs
 +    if (role === 'verifier') return asVerify({ verdict: obj.verdict || 'approve', issues: obj.issues ?? [], suggestedPlan: obj.suggestedPlan ? asPlan(obj.suggestedPlan) : null });
 +    if (role === 'speaker') return asSpeech({ text: obj.text ?? String(raw ?? '').trim(), language: ir.language || 'en' });
 +    const vp = obj.point ? normalizePointToView(obj.point, obj.coordSpace || 'view') : null, hit = vp ? resolvePointToControl(vp, ir.controls ?? []) : { control: null, sensitive: false };
-+    const targetId = obj.targetId ?? hit.control?.n ?? resolveTarget(obj.on, ir.controls ?? [], true), op = obj.op || obj.do || 'wait';
-+    return asPlan({ op, targetId, targetLabel: obj.targetLabel ?? '', point: vp ? [Math.round(vp[0]), Math.round(vp[1])] : null, coordSpace: vp ? 'view' : null, text: obj.text ?? '', dy: Number(obj.dy) || 0, key: obj.key ?? '', rationale: obj.rationale ?? '', needsGrounding: Boolean(obj.needsGrounding) || ((op === 'click' || op === 'type') && targetId == null && !vp), blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
++    const op = obj.op || obj.do || 'wait', isSurfOp = ['open_tab', 'switch_tab', 'navigate', 'back', 'forward'].includes(String(op));
++    const targetId = isSurfOp ? null : (obj.targetId ?? hit.control?.n ?? resolveTarget(obj.on, ir.controls ?? [], true));
++    const url = typeof obj.url === 'string' && obj.url.trim() ? obj.url.trim() : ((op === 'open_tab' || op === 'navigate') && typeof obj.to === 'string' ? obj.to.trim() : '');
++    const surfaceId = typeof obj.surfaceId === 'string' && obj.surfaceId.trim() ? obj.surfaceId.trim() : '';
++    return asPlan({
++      op, targetId, targetLabel: obj.targetLabel ?? '', point: vp ? [Math.round(vp[0]), Math.round(vp[1])] : null, coordSpace: vp ? 'view' : null,
++      ...(url && { url }), ...(surfaceId && { surfaceId }), ...(obj.to != null && { to: isSurfOp ? String(obj.to) : obj.to }), ...(typeof obj.direction === 'string' && obj.direction && { direction: obj.direction }),
++      text: obj.text ?? '', dy: Number(obj.dy) || 0, key: obj.key ?? '', rationale: obj.rationale ?? '',
++      needsGrounding: !isSurfOp && (Boolean(obj.needsGrounding) || ((op === 'click' || op === 'type') && targetId == null && !vp)),
++      blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '',
++    });
 +  },
 +};
 +
 +const ROLE_ADAPTERS = new Map([['qwen_omni', qwenRoleCodec], ['molmoweb2', molmoweb2], ['openai_json', openAiJsonCodec], ['minicpm_o', { ...openAiJsonCodec, id: 'minicpm_o', label: 'MiniCPM-o 5.5 (OpenAI JSON)', capabilities: { ...openAiJsonCodec.capabilities, visionPointing: true, pixelGrounder: true, actionFirst: true } }]]);
 +export const registerRoleAdapter = (id, codec) => { ROLE_ADAPTERS.set(id, { id, ...codec }); };
++export const getRoleAdapter = (id) => ROLE_ADAPTERS.get(id);
 +export const listRoleAdapters = () => [...ROLE_ADAPTERS.keys()];
 +const resolveRoleCodec = (id) => ROLE_ADAPTERS.get(id || 'qwen_omni') ?? qwenRoleCodec;
 +export const adapterCapabilities = (id) => resolveRoleCodec(id).capabilities ?? {};
@@ -898,14 +912,14 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  const [hint, hist, concise] = [`${peers}${notes}${verbatim}`, role === 'planner' ? extractHistory(ir, ctx) : [], role === 'planner' && Boolean(ctx.conciseAction || ir.conciseAction) && !peers && !notes];
 +  if (!hist.length) {
 +    if (role === 'planner') resolveSession(order, []);
-+    return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }, ...(concise ? [{ role: 'assistant', content: '<thought></thought>' }] : [])], ...(concise && { continue_final_message: true, add_generation_prompt: false }), temperature: 0, max_tokens: ctx.maxTokens ?? (concise ? 180 : 600) };
++    return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }], temperature: 0, max_tokens: ctx.maxTokens ?? (concise ? 220 : 600) };
 +  }
 +  const asLow = String(ir.asSaid ?? '').toLowerCase(), sess = resolveSession(order, hist, asLow), steps = freezeTurns(sess, ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
 +  const noteAt = (k) => (sess.notes.has(k) ? `\n${sess.notes.get(k)}` : ''), doneReceipt = hist.slice(Math.max(0, sess.lastNoteAt)).some((s) => RECEIPT_CUES.some((c) => String(s?.result ?? '').toLowerCase().includes(c)));
 +  const tailNote = noteAt(hist.length) || (!doneReceipt && sess.lastNote ? `\n${sess.lastNote}` : (!doneReceipt && !sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : ''));
 +  const turns = steps.map((st, idx) => ({ user: idx === 0 ? sess.turn0Order : `${steps[idx - 1].did}${noteAt(idx)}\n${NEXT_TURN}`, answer: st.answer }));
 +  const trimmed = turns.length > 61 ? [turns[0], ...turns.slice(-60)] : turns;
-+  return { model, temperature: 0, max_tokens: ctx.maxTokens ?? (concise ? 180 : 600), messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${tailNote}${hint}\n${NEXT_TURN}` }] }, ...(concise ? [{ role: 'assistant', content: '<thought></thought>' }] : [])], ...(concise && { continue_final_message: true, add_generation_prompt: false }) };
++  return { model, temperature: 0, max_tokens: ctx.maxTokens ?? (concise ? 220 : 600), messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${tailNote}${hint}\n${NEXT_TURN}` }] }] };
 +}
 +
 +function lastClickedDropdown(hist, controls) {
@@ -1050,7 +1064,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 diff -ruN a/apps/vlive/web/runtime/model_graph.mjs b/apps/vlive/web/runtime/model_graph.mjs
 --- a/apps/vlive/web/runtime/model_graph.mjs
 +++ b/apps/vlive/web/runtime/model_graph.mjs
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,186 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +
@@ -1217,22 +1231,24 @@ diff -ruN a/apps/vlive/web/runtime/model_graph.mjs b/apps/vlive/web/runtime/mode
 +  function compile() { reg.compiled.clear(); for (const r of [...Object.keys(PARENTS), ...reg.custom.keys()]) reg.compiled.set(r, compileRole(r)); }
 +  for (const cr of topo.customRoles ?? []) defineRole(cr.name, { ...cr, node: compileDesc(cr.node) }, reg);
 +  compile();
-+  const run = (role, ir, ctx = {}) => (reg.compiled.get(role) ?? reg.compiled.get('default'))(ir, { defaultServer: env.defaultServer, defaultModel: env.defaultModel, askTransport, trace: env.trace, onUrgentStop: env.onUrgentStop, ...ctx, role, budget: ctx.budget ?? { calls: 0, maxCalls: topo.maxCalls ?? 12 }, observation: ir?.irKind === 'observation' ? ir : ctx.observation });
++  const [run, hasTurn1Listener] = [(role, ir, ctx = {}) => (reg.compiled.get(role) ?? reg.compiled.get('default'))(ir, { defaultServer: env.defaultServer, defaultModel: env.defaultModel, askTransport, trace: env.trace, onUrgentStop: env.onUrgentStop, ...ctx, role, budget: ctx.budget ?? { calls: 0, maxCalls: topo.maxCalls ?? 12 }, observation: ir?.irKind === 'observation' ? ir : ctx.observation }), Boolean(topologyIn && hasRole('listener'))];
 +  async function askParts(parts, signal, screen, fallback) {
++    if (screen && typeof screen === 'object') screen.__mgListenerActive = hasTurn1Listener;
 +    const [all, beg, frm] = [[...(parts.before ?? []), ...(parts.after ?? [])], String(parts.begins ?? ''), String(parts.form ?? '')];
 +    if (parts?.silent && parts?.response_format && env.defaultServer) return askTransport({}, { model: env.defaultModel, messages: [...(parts.instructions ? [{ role: 'system', content: parts.instructions }] : []), { role: 'user', content: all }], modalities: ['text'], temperature: parts.temperature ?? 0, max_tokens: parts.max_tokens ?? parts.maxTokens ?? 120, response_format: parts.response_format }, signal);
 +    const [imgs, txts, mid] = [all.filter((c) => c?.type === 'image_url').map((c) => c.image_url?.url).filter(Boolean), all.filter((c) => c?.type === 'text').map((c) => c.text).join('\n'), beg.startsWith('The speaker') || frm.includes('yes') || frm.includes('stop_request') || (Boolean(parts.before?.length) && !beg.startsWith('The job is now'))];
-+    if (!parts.silent && parts.sound?.length && !imgs.length && hasRole('listener') && (mid || Boolean(topo.roles?.listener))) return intentToWireText(await run('listener', asObservation({ sound: parts.sound, jobText: txts }), { signal, midJob: mid, parts }), parts);
-+    const jobLine = txts.split('\n').find((l) => l.startsWith('The job: '));
++    if (!parts.silent && parts.sound?.length && !imgs.length && hasRole('listener') && (mid || Boolean(topo.roles?.listener))) {
++      const intent = await run('listener', asObservation({ sound: parts.sound, jobText: txts }), { signal, midJob: mid, parts });
++      return (Array.isArray(parts.sound) && Object.defineProperty(parts.sound, '__mgAction', { value: intent?.action || '', configurable: true }), intentToWireText(intent, parts));
++    }
++    const [jobLine, controls, cells] = [txts.split('\n').find((l) => l.startsWith('The job: ')), Array.isArray(screen?.controls) ? screen.controls : [], Array.isArray(screen?.cells) ? screen.cells : []];
 +    if (!imgs.length || !hasRole('planner') || !Array.isArray(parts.after) || parts.form || !jobLine || (!txts.includes('\nWhat can be seen') && !txts.includes('\nSteps so far'))) return fallback(parts, signal);
-+    const [controls, cells] = [Array.isArray(screen?.controls) ? screen.controls : [], Array.isArray(screen?.cells) ? screen.cells : []];
-+    return planToWireText(await run('planner', asObservation({ jobText: jobLine.slice(9).trim() || txts.slice(0, 200), sound: parts.sound ?? [], screenshotUrl: imgs[0] ?? '', extraImages: imgs.slice(1), controls, cells }), { signal, formattedMoment: txts, instructions: parts.instructions, conciseAction: Boolean(parts.conciseAction), screen }), controls);
++    const [obs, pCaps] = [asObservation({ jobText: jobLine.slice(9).trim() || txts.slice(0, 200), sound: parts.sound ?? [], screenshotUrl: imgs[0] ?? '', extraImages: imgs.slice(1), controls, cells }), adapterCapabilities(topo.roles?.planner?.adapter)];
++    const [pCtx, surf] = [{ defaultServer: env.defaultServer, defaultModel: env.defaultModel, askTransport, trace: env.trace, onUrgentStop: env.onUrgentStop, signal, formattedMoment: txts, instructions: parts.instructions, conciseAction: Boolean(parts.conciseAction), screen, role: 'planner', budget: { calls: 0, maxCalls: topo.maxCalls ?? 12 }, observation: obs }, txts.includes('"open_tab"') && Boolean(pCaps?.pixelGrounder && !pCaps?.actionFirst && env.defaultServer) && !txts.includes('open a new tab at ') && !txts.includes('switched to tab ')];
++    const plan = surf ? await baseNodes.get('default')(obs, pCtx) : await run('planner', obs, pCtx);
++    return planToWireText(surf && plan?.needsGrounding ? refinePlanWithPoint(plan, await run('planner', { ...obs, targetQuery: plan.targetLabel || obs.jobText }, { ...pCtx, role: 'grounder' }), controls, obs.view) : plan, controls);
 +  }
-+  return {
-+    isActive: Boolean(topologyIn && (Object.keys(topo.roles ?? {}).length || (topo.customRoles ?? []).length)), run, askParts,
-+    defineRole: (n, s) => defineRole(n, { ...s, node: compileDesc(s.node) }, reg), setRoleEnabled: (n, on) => { const r = reg.custom.get(n); if (r) { r.enabled = Boolean(on); compile(); } },
-+    connectDefault: (url) => { env.defaultServer = typeof url === 'string' ? url : url?.href ?? ''; }, planJobStep: async (f, c = {}) => { const o = asObservation(f); return planToJobStep(await run('planner', o, c), o.controls); },
-+  };
++  return { isActive: Boolean(topologyIn && (Object.keys(topo.roles ?? {}).length || (topo.customRoles ?? []).length)), hasTurn1Listener, run, askParts, defineRole: (n, s) => defineRole(n, { ...s, node: compileDesc(s.node) }, reg), setRoleEnabled: (n, on) => { const r = reg.custom.get(n); if (r) { r.enabled = Boolean(on); compile(); } }, connectDefault: (url) => { env.defaultServer = typeof url === 'string' ? url : url?.href ?? ''; }, planJobStep: async (f, c = {}) => { const o = asObservation(f); return planToJobStep(await run('planner', o, c), o.controls); } };
 +}
 +export { createModelGraph as createSessionGraph };
 diff -ruN a/apps/vlive/web/runtime/session.mjs b/apps/vlive/web/runtime/session.mjs
@@ -1272,7 +1288,7 @@ diff -ruN a/apps/vlive/web/runtime/session.mjs b/apps/vlive/web/runtime/session.
  
      // ---- Microphone input wiring
      this.#microphone = new Microphone({
-@@ -75,9 +88,31 @@
+@@ -75,9 +88,32 @@
      return Boolean(this.#controller?.isStopped);
    }
  
@@ -1294,6 +1310,7 @@ diff -ruN a/apps/vlive/web/runtime/session.mjs b/apps/vlive/web/runtime/session.
 +        })
 +      : null;
 +    if (this.agent) this.agent.graph = this.#graph;
++    if (this.screen && typeof this.screen === 'object') this.screen.__mgListenerActive = Boolean(this.#graph?.hasTurn1Listener);
 +    return this.#graph;
 +  }
 +
@@ -1402,7 +1419,7 @@ diff -ruN a/apps/vlive/web/tasks/job/website.mjs b/apps/vlive/web/tasks/job/webs
 diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_graph.mjs
 --- a/tests/apps/vlive_web_model_graph.mjs
 +++ b/tests/apps/vlive_web_model_graph.mjs
-@@ -0,0 +1,909 @@
+@@ -0,0 +1,924 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +import assert from 'node:assert/strict';
@@ -1424,6 +1441,7 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +  decodeRole,
 +  DEFAULT_SURFACE_ID,
 +  encodeRole,
++  getRoleAdapter,
 +  intentToWireText,
 +  isPlanFalsified,
 +  isSensitiveControl,
@@ -2308,6 +2326,20 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +    );
 +    assert.equal(took.length, 1);
 +    assert.equal(took[0].on, 4, 'MolmoWeb2 point (62.5%, 25% = 400, 120) must click Open Details (n=4)');
++
++    // Surface ops preserve url, surfaceId, and to across qwen_omni and openai_json without hijacking "Next" buttons
++    assert.equal(typeof getRoleAdapter('qwen_omni')?.decode, 'function');
++    const nextControls = [{ n: 5, tag: 'E', kind: 'button', name: 'Next', x: 200, y: 80, w: 60, h: 24 }];
++    for (const id of ['qwen_omni', 'openai_json', 'minicpm_o']) {
++      const openPlan = decodeRole(id, 'planner', 'Open flights.\n{"do":"open_tab","url":"https://flights.example.com/lax"}', { controls: nextControls });
++      assert.equal(openPlan.op, 'open_tab');
++      assert.equal(openPlan.url, 'https://flights.example.com/lax');
++      assert.equal(openPlan.needsGrounding, false);
++      const swPlan = decodeRole(id, 'planner', 'Switch tab.\n{"do":"switch_tab","to":"next","surfaceId":"tab:2"}', { controls: nextControls });
++      assert.equal(swPlan.op, 'switch_tab');
++      assert.equal(swPlan.to, 'next', `${id} must not hijack switch_tab to:"next" onto a page button named Next`);
++      assert.equal(swPlan.surfaceId, 'tab:2');
++    }
 +  } finally {
 +    globalThis.fetch = originalFetch;
 +  }

@@ -294,8 +294,13 @@ test('S5 MultiTabWebsite executes open_tab, switch_tab, navigate, back, forward,
       installSurfaceRoleCodecs();
       for (const adapterId of models.listRoleAdapters()) {
         if (models.adapterCapabilities?.(adapterId)?.audioTranscription) continue;
-        const plan = models.decodeRole(adapterId, 'planner', '{"op":"open_tab","url":"https://flights.example.com"}', { fixes: { multiTab: true }, controls: [] }, {});
+        const plan = models.decodeRole(adapterId, 'planner', '{"do":"open_tab","url":"https://flights.example.com"}', { fixes: { multiTab: true }, controls: [] }, {});
         assert.equal(plan.op, 'open_tab', `Adapter ${adapterId} must decode open_tab when multiTab is active`);
+        assert.equal(plan.url, 'https://flights.example.com', `Adapter ${adapterId} must preserve open_tab url`);
+        if (typeof models.encodeRole === 'function') {
+          const req = models.encodeRole(adapterId, 'planner', { jobText: 'Open a new tab', fixes: { multiTab: true }, controls: [] }, { conciseAction: true });
+          assert.equal(JSON.stringify(req.messages).includes('open_tab'), true, `Adapter ${adapterId} must receive MULTI_TAB_RULE even with conciseAction`);
+        }
       }
     }
   } finally {

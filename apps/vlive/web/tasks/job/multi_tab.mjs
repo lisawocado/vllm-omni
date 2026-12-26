@@ -334,9 +334,11 @@ function mtExtractCall(rawText, multiTabEnabled) {
 }
 
 function mtAppendRule(req, ruleText) {
-  if (!ruleText || !Array.isArray(req?.messages) || JSON.stringify(req.messages).includes('"open_tab"')) return req;
+  if (!ruleText || !Array.isArray(req?.messages) || JSON.stringify(req.messages).includes('open_tab')) return req;
+  const lastUserIdx = req.messages.findLastIndex((m) => m?.role === 'user');
+  if (lastUserIdx < 0) return req;
   const messages = req.messages.map((m, i) => {
-    if (i !== req.messages.length - 1 || m.role !== 'user') return m;
+    if (i !== lastUserIdx) return m;
     if (typeof m.content === 'string') return { ...m, content: `${m.content}\n${ruleText}` };
     if (Array.isArray(m.content)) {
       const parts = [...m.content];
@@ -349,11 +351,11 @@ function mtAppendRule(req, ruleText) {
   return { ...req, messages };
 }
 
-function mtActionFirstCodec(id, caps, ruleText, prompts) {
+function mtActionFirstCodec(id, caps, getRule, getPrompts) {
   return {
-    id, capabilities: caps,
+    id, capabilities: caps, __mtSurfaceWrapped: true,
     encode(role, ir = {}, ctx = {}) {
-      const model = ctx.model || 'gpt-4o-mini';
+      const [model, ruleText, prompts] = [ctx.model || 'gpt-4o-mini', getRule(), getPrompts()];
       if (role === 'verifier') {
         return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 160, messages: [{ role: 'system', content: prompts.verifier || '' }, { role: 'user', content: JSON.stringify({ goal: ir.jobText, proposal: ir.proposals?.[0], controls: (ir.controls ?? []).map(({ n, kind, name }) => ({ id: n, kind, name })) }) }] };
       }
@@ -365,8 +367,8 @@ function mtActionFirstCodec(id, caps, ruleText, prompts) {
         critiques: (ir.critiques ?? []).map(({ verdict, issues }) => ({ verdict, issues })),
       });
       const content = [...(ir.screenshotUrl ? [{ type: 'image_url', image_url: { url: ir.screenshotUrl } }] : []), { type: 'text', text: `${payload}${mtIsOn(ir, ctx) && ruleText ? `\n${ruleText}` : ''}` }];
-      const sys = (ctx.actionFirst ?? Boolean(caps.actionFirst)) ? (prompts.actionFirst || '') : (prompts.standard || '');
-      return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 200, messages: [{ role: 'system', content: sys }, { role: 'user', content }] };
+      const sys = (ctx.conciseAction || (ctx.actionFirst ?? Boolean(caps.actionFirst))) ? (prompts.actionFirst || '') : (prompts.standard || '');
+      return { model, temperature: 0, max_tokens: ctx.maxTokens ?? (ctx.conciseAction ? 120 : 200), messages: [{ role: 'system', content: sys }, { role: 'user', content }] };
     },
     decode(role, raw, ir = {}, ctx = {}) {
       if (role === 'planner' && mtIsOn(ir, ctx)) {
@@ -392,25 +394,24 @@ function mtActionFirstCodec(id, caps, ruleText, prompts) {
   };
 }
 
-const wrappedCodecs = new Set();
+const mtBaseMoments = () => models.moments?.MULTI_TAB_RULE ? models.moments : (models.modelFor?.(models.listModels?.()?.[0]?.id)?.adapter?.words?.moments ?? models.moments ?? {});
 export function installSurfaceRoleCodecs() {
   if (typeof models.listRoleAdapters !== 'function' || typeof models.registerRoleAdapter !== 'function') return false;
-  const [ruleText, prompts] = [models.moments?.MULTI_TAB_RULE ?? '', models.moments?.ACTION_FIRST_PROMPTS ?? {}];
+  const [getRule, getPrompts] = [() => mtBaseMoments().MULTI_TAB_RULE ?? '', () => mtBaseMoments().ACTION_FIRST_PROMPTS ?? {}];
   const exportedById = new Map();
   for (const val of Object.values(models)) {
     if (val && typeof val === 'object' && typeof val.id === 'string' && typeof val.encode === 'function' && typeof val.decode === 'function') exportedById.set(val.id, val);
   }
   for (const id of models.listRoleAdapters()) {
-    if (wrappedCodecs.has(id)) continue;
     const caps = models.adapterCapabilities?.(id) ?? {};
     if (caps.audioTranscription) continue;
-    const orig = exportedById.get(id);
+    const orig = models.getRoleAdapter?.(id) ?? exportedById.get(id);
+    if (orig?.__mtSurfaceWrapped) continue;
     if (orig) {
-      wrappedCodecs.add(id);
       const [baseEncode, baseDecode] = [orig.encode.bind(orig), orig.decode.bind(orig)];
       models.registerRoleAdapter(id, {
-        ...orig,
-        encode: (role, ir = {}, ctx = {}) => (role === 'planner' && mtIsOn(ir, ctx) ? mtAppendRule(baseEncode(role, ir, ctx), ruleText) : baseEncode(role, ir, ctx)),
+        ...orig, __mtSurfaceWrapped: true,
+        encode: (role, ir = {}, ctx = {}) => (role === 'planner' && mtIsOn(ir, ctx) ? mtAppendRule(baseEncode(role, ir, ctx), getRule()) : baseEncode(role, ir, ctx)),
         decode(role, raw, ir = {}, ctx = {}) {
           if (role === 'planner' && mtIsOn(ir, ctx)) {
             const hit = mtExtractCall(raw, true);
@@ -424,8 +425,7 @@ export function installSurfaceRoleCodecs() {
         },
       });
     } else if (caps.actionFirst) {
-      wrappedCodecs.add(id);
-      models.registerRoleAdapter(id, mtActionFirstCodec(id, caps, ruleText, prompts));
+      models.registerRoleAdapter(id, mtActionFirstCodec(id, caps, getRule, getPrompts));
     }
   }
   return true;

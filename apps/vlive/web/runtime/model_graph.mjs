@@ -164,21 +164,23 @@ export function createModelGraph(topologyIn = null, env = {}) {
   function compile() { reg.compiled.clear(); for (const r of [...Object.keys(PARENTS), ...reg.custom.keys()]) reg.compiled.set(r, compileRole(r)); }
   for (const cr of topo.customRoles ?? []) defineRole(cr.name, { ...cr, node: compileDesc(cr.node) }, reg);
   compile();
-  const run = (role, ir, ctx = {}) => (reg.compiled.get(role) ?? reg.compiled.get('default'))(ir, { defaultServer: env.defaultServer, defaultModel: env.defaultModel, askTransport, trace: env.trace, onUrgentStop: env.onUrgentStop, ...ctx, role, budget: ctx.budget ?? { calls: 0, maxCalls: topo.maxCalls ?? 12 }, observation: ir?.irKind === 'observation' ? ir : ctx.observation });
+  const [run, hasTurn1Listener] = [(role, ir, ctx = {}) => (reg.compiled.get(role) ?? reg.compiled.get('default'))(ir, { defaultServer: env.defaultServer, defaultModel: env.defaultModel, askTransport, trace: env.trace, onUrgentStop: env.onUrgentStop, ...ctx, role, budget: ctx.budget ?? { calls: 0, maxCalls: topo.maxCalls ?? 12 }, observation: ir?.irKind === 'observation' ? ir : ctx.observation }), Boolean(topologyIn && hasRole('listener'))];
   async function askParts(parts, signal, screen, fallback) {
+    if (screen && typeof screen === 'object') screen.__mgListenerActive = hasTurn1Listener;
     const [all, beg, frm] = [[...(parts.before ?? []), ...(parts.after ?? [])], String(parts.begins ?? ''), String(parts.form ?? '')];
     if (parts?.silent && parts?.response_format && env.defaultServer) return askTransport({}, { model: env.defaultModel, messages: [...(parts.instructions ? [{ role: 'system', content: parts.instructions }] : []), { role: 'user', content: all }], modalities: ['text'], temperature: parts.temperature ?? 0, max_tokens: parts.max_tokens ?? parts.maxTokens ?? 120, response_format: parts.response_format }, signal);
     const [imgs, txts, mid] = [all.filter((c) => c?.type === 'image_url').map((c) => c.image_url?.url).filter(Boolean), all.filter((c) => c?.type === 'text').map((c) => c.text).join('\n'), beg.startsWith('The speaker') || frm.includes('yes') || frm.includes('stop_request') || (Boolean(parts.before?.length) && !beg.startsWith('The job is now'))];
-    if (!parts.silent && parts.sound?.length && !imgs.length && hasRole('listener') && (mid || Boolean(topo.roles?.listener))) return intentToWireText(await run('listener', asObservation({ sound: parts.sound, jobText: txts }), { signal, midJob: mid, parts }), parts);
-    const jobLine = txts.split('\n').find((l) => l.startsWith('The job: '));
+    if (!parts.silent && parts.sound?.length && !imgs.length && hasRole('listener') && (mid || Boolean(topo.roles?.listener))) {
+      const intent = await run('listener', asObservation({ sound: parts.sound, jobText: txts }), { signal, midJob: mid, parts });
+      return (Array.isArray(parts.sound) && Object.defineProperty(parts.sound, '__mgAction', { value: intent?.action || '', configurable: true }), intentToWireText(intent, parts));
+    }
+    const [jobLine, controls, cells] = [txts.split('\n').find((l) => l.startsWith('The job: ')), Array.isArray(screen?.controls) ? screen.controls : [], Array.isArray(screen?.cells) ? screen.cells : []];
     if (!imgs.length || !hasRole('planner') || !Array.isArray(parts.after) || parts.form || !jobLine || (!txts.includes('\nWhat can be seen') && !txts.includes('\nSteps so far'))) return fallback(parts, signal);
-    const [controls, cells] = [Array.isArray(screen?.controls) ? screen.controls : [], Array.isArray(screen?.cells) ? screen.cells : []];
-    return planToWireText(await run('planner', asObservation({ jobText: jobLine.slice(9).trim() || txts.slice(0, 200), sound: parts.sound ?? [], screenshotUrl: imgs[0] ?? '', extraImages: imgs.slice(1), controls, cells }), { signal, formattedMoment: txts, instructions: parts.instructions, conciseAction: Boolean(parts.conciseAction), screen }), controls);
+    const [obs, pCaps] = [asObservation({ jobText: jobLine.slice(9).trim() || txts.slice(0, 200), sound: parts.sound ?? [], screenshotUrl: imgs[0] ?? '', extraImages: imgs.slice(1), controls, cells }), adapterCapabilities(topo.roles?.planner?.adapter)];
+    const [pCtx, surf] = [{ defaultServer: env.defaultServer, defaultModel: env.defaultModel, askTransport, trace: env.trace, onUrgentStop: env.onUrgentStop, signal, formattedMoment: txts, instructions: parts.instructions, conciseAction: Boolean(parts.conciseAction), screen, role: 'planner', budget: { calls: 0, maxCalls: topo.maxCalls ?? 12 }, observation: obs }, txts.includes('"open_tab"') && Boolean(pCaps?.pixelGrounder && !pCaps?.actionFirst && env.defaultServer) && !txts.includes('open a new tab at ') && !txts.includes('switched to tab ')];
+    const plan = surf ? await baseNodes.get('default')(obs, pCtx) : await run('planner', obs, pCtx);
+    return planToWireText(surf && plan?.needsGrounding ? refinePlanWithPoint(plan, await run('planner', { ...obs, targetQuery: plan.targetLabel || obs.jobText }, { ...pCtx, role: 'grounder' }), controls, obs.view) : plan, controls);
   }
-  return {
-    isActive: Boolean(topologyIn && (Object.keys(topo.roles ?? {}).length || (topo.customRoles ?? []).length)), run, askParts,
-    defineRole: (n, s) => defineRole(n, { ...s, node: compileDesc(s.node) }, reg), setRoleEnabled: (n, on) => { const r = reg.custom.get(n); if (r) { r.enabled = Boolean(on); compile(); } },
-    connectDefault: (url) => { env.defaultServer = typeof url === 'string' ? url : url?.href ?? ''; }, planJobStep: async (f, c = {}) => { const o = asObservation(f); return planToJobStep(await run('planner', o, c), o.controls); },
-  };
+  return { isActive: Boolean(topologyIn && (Object.keys(topo.roles ?? {}).length || (topo.customRoles ?? []).length)), hasTurn1Listener, run, askParts, defineRole: (n, s) => defineRole(n, { ...s, node: compileDesc(s.node) }, reg), setRoleEnabled: (n, on) => { const r = reg.custom.get(n); if (r) { r.enabled = Boolean(on); compile(); } }, connectDefault: (url) => { env.defaultServer = typeof url === 'string' ? url : url?.href ?? ''; }, planJobStep: async (f, c = {}) => { const o = asObservation(f); return planToJobStep(await run('planner', o, c), o.controls); } };
 }
 export { createModelGraph as createSessionGraph };

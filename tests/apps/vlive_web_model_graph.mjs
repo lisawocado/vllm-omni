@@ -19,6 +19,7 @@ import {
   decodeRole,
   DEFAULT_SURFACE_ID,
   encodeRole,
+  getRoleAdapter,
   intentToWireText,
   isPlanFalsified,
   isSensitiveControl,
@@ -903,6 +904,20 @@ test('Coordinate-to-DOM safety grounding blocks raw [x, y] and MolmoWeb2 <point>
     );
     assert.equal(took.length, 1);
     assert.equal(took[0].on, 4, 'MolmoWeb2 point (62.5%, 25% = 400, 120) must click Open Details (n=4)');
+
+    // Surface ops preserve url, surfaceId, and to across qwen_omni and openai_json without hijacking "Next" buttons
+    assert.equal(typeof getRoleAdapter('qwen_omni')?.decode, 'function');
+    const nextControls = [{ n: 5, tag: 'E', kind: 'button', name: 'Next', x: 200, y: 80, w: 60, h: 24 }];
+    for (const id of ['qwen_omni', 'openai_json', 'minicpm_o']) {
+      const openPlan = decodeRole(id, 'planner', 'Open flights.\n{"do":"open_tab","url":"https://flights.example.com/lax"}', { controls: nextControls });
+      assert.equal(openPlan.op, 'open_tab');
+      assert.equal(openPlan.url, 'https://flights.example.com/lax');
+      assert.equal(openPlan.needsGrounding, false);
+      const swPlan = decodeRole(id, 'planner', 'Switch tab.\n{"do":"switch_tab","to":"next","surfaceId":"tab:2"}', { controls: nextControls });
+      assert.equal(swPlan.op, 'switch_tab');
+      assert.equal(swPlan.to, 'next', `${id} must not hijack switch_tab to:"next" onto a page button named Next`);
+      assert.equal(swPlan.surfaceId, 'tab:2');
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }

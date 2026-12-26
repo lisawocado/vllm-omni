@@ -61,7 +61,7 @@ Every combination was composed onto a fresh copy of V3 `delivery-1/` with strict
 | `COMP-SINGLES` | All 23 single patches (`1..23`) | **PASS (23 / 23)** | Every patch applies cleanly at `patch -p1 --fuzz=0` |
 | `COMP-PAIRS` | All 253 pairwise combinations `(i, j)` | **PASS (253 / 253)** | **100% of pairs compose cleanly at `--fuzz=0` (0 conflicts)** |
 | `COMP-PRESETS` | `required-13`, `all-14`, `all-17`, `all-19`, `live-optimal`, `human-global`, `fixes-only`, `safety`, `speed-reader`, `models-voice`, `models-graph`, `all-23` | **PASS (12 / 12)** | All 12 presets compose cleanly at `--fuzz=0` (`all-19` & `live-optimal` preserve locked `[1..19]` Pareto parity) |
-| `COMP-ALL23` | Full all-23 stack (`1..23`) | **PASS (23 / 23)** | Unified tree builds cleanly (124 web files, 19,340 SLOC; `loop.mjs` `448L <= 450L`, `molmoweb2.mjs` `449L <= 450L`) |
+| `COMP-ALL23` | Full all-23 stack (`1..23`) | **PASS (23 / 23)** | Unified tree builds cleanly (124 web files, 19,363 SLOC; `loop.mjs` `448L <= 450L`, `molmoweb2.mjs` `449L <= 450L`) |
 | `COMP-STRUCT` | `S1`–`S13` on composed all-23 tree | **PASS (14 / 14)** | 0 cycles, 0 layer violations, 0 unused exports, 0 micro-modules `<15 SLOC`, 0 Node globals |
 | `D2-ZERO-REGEX` | Active stack (`model_graph`, `ir`, `fast_asr`, `structured_io`, `universal_intent`, `multi_tab`, `fast_first`, `live_watch`, `molmoweb2`, `run_staged_pareto`) | **PASS (13 / 13)** | 0 forbidden `RegExp` literals, `new RegExp()`, `jobMatches`, or `structured_outputs.regex` |
 | `COMP-TESTS` | `4-check/quick-tests.sh` on all-23 tree | **PASS (1,043 / 1,043)** | Base 878 + all 165 new item tests pass simultaneously (0 fail) |

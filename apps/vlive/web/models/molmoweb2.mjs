@@ -298,14 +298,14 @@ function encode(role, ir = {}, ctx = {}) {
   const [hint, hist, concise] = [`${peers}${notes}${verbatim}`, role === 'planner' ? extractHistory(ir, ctx) : [], role === 'planner' && Boolean(ctx.conciseAction || ir.conciseAction) && !peers && !notes];
   if (!hist.length) {
     if (role === 'planner') resolveSession(order, []);
-    return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }, ...(concise ? [{ role: 'assistant', content: '<thought></thought>' }] : [])], ...(concise && { continue_final_message: true, add_generation_prompt: false }), temperature: 0, max_tokens: ctx.maxTokens ?? (concise ? 180 : 600) };
+    return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }], temperature: 0, max_tokens: ctx.maxTokens ?? (concise ? 220 : 600) };
   }
   const asLow = String(ir.asSaid ?? '').toLowerCase(), sess = resolveSession(order, hist, asLow), steps = freezeTurns(sess, ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
   const noteAt = (k) => (sess.notes.has(k) ? `\n${sess.notes.get(k)}` : ''), doneReceipt = hist.slice(Math.max(0, sess.lastNoteAt)).some((s) => RECEIPT_CUES.some((c) => String(s?.result ?? '').toLowerCase().includes(c)));
   const tailNote = noteAt(hist.length) || (!doneReceipt && sess.lastNote ? `\n${sess.lastNote}` : (!doneReceipt && !sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : ''));
   const turns = steps.map((st, idx) => ({ user: idx === 0 ? sess.turn0Order : `${steps[idx - 1].did}${noteAt(idx)}\n${NEXT_TURN}`, answer: st.answer }));
   const trimmed = turns.length > 61 ? [turns[0], ...turns.slice(-60)] : turns;
-  return { model, temperature: 0, max_tokens: ctx.maxTokens ?? (concise ? 180 : 600), messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${tailNote}${hint}\n${NEXT_TURN}` }] }, ...(concise ? [{ role: 'assistant', content: '<thought></thought>' }] : [])], ...(concise && { continue_final_message: true, add_generation_prompt: false }) };
+  return { model, temperature: 0, max_tokens: ctx.maxTokens ?? (concise ? 220 : 600), messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${tailNote}${hint}\n${NEXT_TURN}` }] }] };
 }
 
 function lastClickedDropdown(hist, controls) {
