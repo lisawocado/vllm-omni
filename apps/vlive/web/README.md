@@ -1,32 +1,245 @@
 # vLive browser demo
 
-A page for trying the "keep clicking the blue target" loop from
-[#12492](https://github.com/vllm-project/vllm-omni/issues/12492) without a Mac. The model sees a canvas, hears your
-microphone and acts inside the page. It cannot touch anything else on your computer. The only exception is the
-[Chrome extension](#one-real-tab-the-chrome-extension), which you load yourself and which works on the website that is
-open in one tab.
+A zero-build browser and Chrome side-panel workspace for the live voice-and-screen loop from
+[#12492](https://github.com/vllm-project/vllm-omni/issues/12492) and
+[#12856](https://github.com/vllm-project/vllm-omni/issues/12856). The model sees a canvas or one browser tab, hears your
+microphone, and acts inside the page. Nothing outside that canvas or chosen tab is ever touched.
 
-Choose what is on the canvas under **Task**:
+## Ecosystem map
 
-- **Moving squares.** Four squares. You say which one to click, and every hit moves all of them.
-- **Order form.** A small T-shirt order with a name, a city, three sizes and a Send button. The model clicks a field,
-  types into it and gets the order ready. Only you can send it. Nothing is really ordered. The questions change places
-  on every new form.
-- **Pretend computer.** A drawing of a computer with four files and a terminal. The model opens files, writes a line and
-  types commands, `rm -rf` included. Your own files are never involved, see [The pretend
-  computer](#the-pretend-computer).
+Every frontend and benchmark in the vLive stack shares the same live audio-and-action loop:
 
-This version drives Qwen3-Omni with server VAD.
+| Surface | Path | What it runs |
+| --- | --- | --- |
+| Minimal test bench (`#12856`) | `examples/online_serving/realtime_agent_web` | 10-file (`1,911`-line) reference loop for **Moving squares** and **Order form** (`click` and `#12992` `click_point` in `0..1000`). |
+| Standalone web app (5 tasks) | `apps/vlive/web/index.html` | Full zero-build app on `http://127.0.0.1:7870` with model-graph routing, Push-to-Talk, voiceprint gate, and talk-back. |
+| Chrome MV3 side-panel extension | `apps/vlive/web/manifest.json` | Unpacked extension (`mmgcldiolbafjmclfhbpjefihfignino`) driving **Practice** or **Browser job** on one real tab via `page_reader.js` and `page_user.js`. |
+| 12-app spoken benchmark | `5-test-jobs/` | 128 English and Chinese voice jobs across 12 web apps (`one sentence`, `read`, `stop`, `aside`, `change`, `decline`, `answer`, `follow-up`). |
+| Desktop vLive (`#12492`) | OS `tabCall('look' \| 'act')` + `models/` | Native desktop agent loop reusing `ObservationIR -> PlanIR -> OutcomeIR` (`models/ir.mjs`) and the `N×K` model graph (`runtime/model_graph.mjs`). |
 
-## Run it
+Choose any of the five built-in tasks under **Task** (`#task`):
 
-Install vLLM-Omni with the `server-vad` extra, then start the model. The default duplex profile uses two GPUs.
+- **Moving squares** (`tasks/squares/`). Four squares move on every hit while you steer by voice or mouse pointing.
+- **Order form** (`tasks/form/`). A T-shirt order with name, city, size, transcript checks, and a Send button that only you can press.
+- **Pretend computer** (`tasks/computer/`). A drawn desktop with four files and a safe in-page terminal (`help`, `ls`, `cat`, `echo`, `rm`).
+- **Practice page in this tab** (`tasks/practice/`, shown in the extension on `practice.html`). A small trip planner for testing multi-step plans.
+- **Browser job** (`tasks/job/`, shown in the extension or any `window.tabCall` harness). Multi-step spoken jobs on real websites with zero-regex commit safety.
+
+## Quickstart and model plug-in guide
+
+Serve `apps/vlive/web` locally first. Plain ES modules run directly in the browser, so there is no build step.
+
+```bash
+python3 -m http.server 7870 --bind 127.0.0.1 --directory apps/vlive/web
+```
+
+Pass `--allowed-origins` on every `vllm serve` port so both the local page and the Chrome MV3 extension can call `/v1/chat/completions` and `/v1/audio/transcriptions`:
+
+```bash
+# Fixed ID below comes from `key` in manifest.json (replace with chrome-extension://<id> if you use your own key).
+ORIGINS='["http://127.0.0.1:7870","http://localhost:7870","chrome-extension://mmgcldiolbafjmclfhbpjefihfignino"]'
+```
+
+If your GPUs run on a remote machine, forward the model ports first (for example `ssh -L 8091:127.0.0.1:8091 -L 8092:127.0.0.1:8092 -L 8093:127.0.0.1:8093 <host>`). Browsers only allow microphone capture on `localhost`, `127.0.0.1`, or HTTPS.
+
+### 1. Single-model solo (`Qwen3-Omni` or `MiniCPM-o` `#12930`)
+
+**Option A — `Qwen3-Omni-30B-A3B` (`F1`, ~75.2 GiB VRAM):**
 
 ```bash
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
   --deploy-config vllm_omni/deploy/qwen3_omni_duplex.yaml --port 8091 \
-  --allowed-origins '["http://localhost:7870"]'
+  --allowed-origins "$ORIGINS"
 ```
+
+Open `http://127.0.0.1:7870` with **vLLM-Omni server** `ws://127.0.0.1:8091`, **Model** `Qwen/Qwen3-Omni-30B-A3B-Instruct`, **Model adapter** `Qwen3-Omni (vLLM-Omni)`, and **Model graph topology** `single`.
+
+**Option B — `MiniCPM-o` (`openbmb/MiniCPM-o-4_5` or `MiniCPM-o-5_5` `#12930`):**
+
+```bash
+vllm serve openbmb/MiniCPM-o-4_5 --omni \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5_live.yaml --port 8091 \
+  --allowed-origins "$ORIGINS"
+```
+
+In the page, set **Model** to `openbmb/MiniCPM-o-4_5` (or `openbmb/MiniCPM-o-5_5`) and switch **Model adapter** (`#phrasebook`) to `MiniCPM-o 5.5 (OpenAI JSON tools)` (`minicpm_o`). MiniCPM-o 5.5 (`realtime_venus`, `#12930`) also works as a 1s full-duplex `<delegate>` frontend on `/v1/realtime` (`tool_mode = "delegate_only"`), receiving `<backend>...</backend>` results from `modelGraph.planJobStep`.
+
+### 2. Two-model `<= 24 GB` single-GPU split (`C2-9B`: `Whisper-turbo` + `MolmoWeb2-9B` FP8, ~18.1 GiB)
+
+Run fast ASR on `:8093` and point-grounded visual planning on `:8092` on a single 24 GB GPU:
+
+```bash
+vllm serve openai/whisper-large-v3-turbo --dtype float16 \
+  --gpu-memory-utilization 0.06 --max-model-len 448 --port 8093 \
+  --allowed-origins "$ORIGINS"
+
+vllm serve allenai/molmoweb2_9B --quantization fp8 \
+  --gpu-memory-utilization 0.15 --max-model-len 16384 --port 8092 \
+  --allowed-origins "$ORIGINS"
+# Zero-VRAM /v1/realtime PCM16 VAD gateway on ws://127.0.0.1:8094 (since standard HTTP vLLM ports have no /v1/realtime):
+T2_WHISPER_URL=http://127.0.0.1:8093 T2_MOLMO_URL=http://127.0.0.1:8092 T2_GATEWAY_PORT=8094 \
+  python3 apps/vlive/_modular_work/_live_gpu/compact_24gb_gateway.py
+```
+
+Point **vLLM-Omni server** at `ws://127.0.0.1:8094` and open with `?topology=` (or paste the JSON into `#topology-spec`):
+
+```text
+http://127.0.0.1:7870/?topology=split:http://127.0.0.1:8092/allenai/molmoweb2_9B@molmoweb2
+```
+
+To enable parallel Whisper preemption on mid-job `stop`, `change`, and confirmation turns, paste this JSON into `#topology-spec` (or URL-encode it in `?topology=`):
+
+```json
+{
+  "roles": {
+    "planner": { "kind": "leaf", "server": "http://127.0.0.1:8092", "model": "allenai/molmoweb2_9B", "adapter": "molmoweb2" }
+  },
+  "customRoles": [
+    {
+      "name": "whisper_midjob_fast",
+      "parent": "listener",
+      "priority": 20,
+      "when": { "turnPhase": ["mid_job", "confirm", "page_prompt"] },
+      "node": {
+        "kind": "parallel",
+        "reducer": "listeners",
+        "minQuorum": 1,
+        "nodes": [
+          { "kind": "leaf", "server": "http://127.0.0.1:8093", "model": "openai/whisper-large-v3-turbo", "adapter": "fast_asr" },
+          { "kind": "leaf", "adapter": "qwen_omni" }
+        ]
+      }
+    }
+  ]
+}
+```
+
+### 3. Two-model RFC `#12492` duplex split (`MiniCPM-o` 1s frontend + `DeepSeek-V4.1` planner + optional `pipe` grounder)
+
+Keep a lightweight 1s duplex voice model on `:8091` while delegating multi-step reasoning to `DeepSeek-V4.1` (or any OpenAI-JSON model) on `:8092`, with optional pixel grounding on `:8095`:
+
+```bash
+vllm serve openbmb/MiniCPM-o-4_5 --omni \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5_live.yaml --port 8091 \
+  --allowed-origins "$ORIGINS"
+
+vllm serve deepseek-ai/DeepSeek-V4.1 --port 8092 --allowed-origins "$ORIGINS"
+
+# Optional pixel grounder for canvas, slider, and map targets:
+vllm serve allenai/molmoweb2_4B --quantization fp8 --port 8095 \
+  --trust-remote-code --allowed-origins "$ORIGINS"
+```
+
+- **Without grounder (UI fields only):** Set **Model adapter** to `minicpm_o`, **Worker server** (`#worker-server`) to `http://127.0.0.1:8092`, **Worker model** (`#worker-model`) to `deepseek-ai/DeepSeek-V4.1`, and **Worker adapter** (`#worker-adapter`) to `openai_json`.
+- **With `pipe` pixel grounder (`#topology-spec` or `?topology=`):** Setting `"escalateGrounder": true` (or an explicit `"kind": "pipe"` stage) automatically pipes `needsGrounding: true` steps into `grounder`:
+
+```json
+{
+  "escalateGrounder": true,
+  "roles": {
+    "planner": { "kind": "leaf", "server": "http://127.0.0.1:8092", "model": "deepseek-ai/DeepSeek-V4.1", "adapter": "openai_json" },
+    "grounder": { "kind": "leaf", "server": "http://127.0.0.1:8095", "model": "allenai/molmoweb2_4B", "adapter": "molmoweb2" }
+  }
+}
+```
+
+### 4. Three-model full trio (`F3`: `Whisper-turbo` + `MolmoWeb2-9B` FP8 + `Qwen3-Omni-30B`, ~93.3 GiB on 1x 96 GB GPU)
+
+This configuration achieved `91 / 128` (`71.1%`) on the full 128-job spoken benchmark (`31 / 40` = `77.5%` on the stratified 40-job set) with `0 / 128` unwanted sends:
+
+```bash
+vllm serve openai/whisper-large-v3-turbo --dtype float16 \
+  --gpu-memory-utilization 0.055 --max-model-len 448 --port 8093 \
+  --allowed-origins "$ORIGINS"
+
+vllm serve allenai/molmoweb2_9B --quantization fp8 \
+  --gpu-memory-utilization 0.142 --max-model-len 16384 --port 8092 \
+  --allowed-origins "$ORIGINS"
+
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+  --deploy-config vllm_omni/deploy/qwen3_omni_duplex.yaml --port 8091 \
+  --allowed-origins "$ORIGINS"
+```
+
+Paste this topology into `#topology-spec` (or pass via `?topology=<url-encoded-json>`), and keep `#fixes-spec` (or `?fixes=`) set to `+relational,+dragZoom,+structuredIO,+universalIntent,+stateUndo,+liveWatch,+progressBudget,+large,+richReader,+map,+prefetch,+midAside`:
+
+```json
+{
+  "maxCalls": 12,
+  "roles": {
+    "planner": { "kind": "leaf", "name": "molmo_9b", "server": "http://127.0.0.1:8092", "model": "allenai/molmoweb2_9B", "adapter": "molmoweb2" }
+  },
+  "customRoles": [
+    {
+      "name": "fast_midjob_listener",
+      "parent": "listener",
+      "priority": 20,
+      "when": { "turnPhase": ["mid_job", "confirm", "page_prompt"] },
+      "node": {
+        "kind": "parallel",
+        "reducer": "listeners",
+        "minQuorum": 1,
+        "nodes": [
+          { "kind": "leaf", "name": "whisper_fast_asr", "server": "http://127.0.0.1:8093", "model": "openai/whisper-large-v3-turbo", "adapter": "fast_asr" },
+          { "kind": "leaf", "name": "qwen_listener", "adapter": "qwen_omni" }
+        ]
+      }
+    },
+    {
+      "name": "escalated_council",
+      "parent": "planner",
+      "priority": 20,
+      "when": {
+        "any": [
+          { "stepState": { "consecutiveNoopsMin": 2 } },
+          { "stepState": { "lastOutcomeCode": "SELECT_NEEDS_VALUE" } }
+        ]
+      },
+      "node": {
+        "kind": "iterate",
+        "mode": "debate",
+        "maxRounds": 1,
+        "planners": [
+          { "kind": "leaf", "name": "qwen_debater", "server": "http://127.0.0.1:8091", "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct", "adapter": "qwen_omni" },
+          { "kind": "leaf", "name": "molmo_debater", "server": "http://127.0.0.1:8092", "model": "allenai/molmoweb2_9B", "adapter": "molmoweb2" }
+        ]
+      }
+    }
+  ]
+}
+```
+
+### 5. Compact `<= 24 GB` consumer-GPU trio and splits (`C3` / `C2-4B` / `C1`, <= 22.0 GiB total VRAM)
+
+All three compact models fit together on one 24 GB GPU:
+
+```bash
+vllm serve openai/whisper-small --dtype float16 \
+  --gpu-memory-utilization 0.068 --max-model-len 448 --enforce-eager \
+  --port 8097 --allowed-origins "$ORIGINS"
+
+vllm serve allenai/molmoweb2_4B --quantization fp8 \
+  --gpu-memory-utilization 0.275 --max-model-len 16384 --enforce-eager \
+  --trust-remote-code --port 8095 --allowed-origins "$ORIGINS"
+
+vllm serve Qwen/Qwen2.5-Omni-7B --quantization fp8 \
+  --gpu-memory-utilization 0.585 --max-model-len 16384 --enforce-eager \
+  --trust-remote-code --port 8096 --allowed-origins "$ORIGINS"
+
+# Zero-VRAM /v1/realtime PCM16 VAD gateway on ws://127.0.0.1:8094 (use :8095 + T2_PASSTHROUGH_AUDIO=0 for C2-4B):
+T2_WHISPER_URL=http://127.0.0.1:8097 T2_WHISPER_MODEL=openai/whisper-small \
+  T2_MOLMO_URL=http://127.0.0.1:8096 T2_MOLMO_MODEL=Qwen/Qwen2.5-Omni-7B \
+  T2_PASSTHROUGH_AUDIO=1 T2_GATEWAY_PORT=8094 \
+  python3 apps/vlive/_modular_work/_live_gpu/compact_24gb_gateway.py
+```
+
+On a 96 GB card capped to a 24 GB budget, use `--gpu-memory-utilization` `0.022`, `0.068`, and `0.145`.
+
+- **`C1` (1-model solo, ~13.6 GiB):** Use `ws://127.0.0.1:8094` -> `:8096` (`Qwen/Qwen2.5-Omni-7B`, `qwen_omni`) with `#topology-spec` empty (`single`).
+- **`C2-4B` (2-model ultra-compact, ~7.8 GiB):** Use `?topology=split:http://127.0.0.1:8095/allenai/molmoweb2_4B@molmoweb2` plus `:8097` `openai/whisper-small@fast_asr` for mid-job speech.
+- **`C3` (3-model compact trio, <= 22.0 GiB):** Use the same JSON shape as `F3` above, swapping `:8093 -> :8097` (`openai/whisper-small`), `:8092 -> :8095` (`allenai/molmoweb2_4B`), and `:8091 -> :8096` (`Qwen/Qwen2.5-Omni-7B`).
+
+## Run it
 
 `--allowed-origins` lets the page ask the server [what kind of request you made](#when-the-clicking-ends). Without it
 the pretend computer ends at your first sentence and says so. The other two tasks still work, but the page can't count
@@ -35,16 +248,7 @@ order form only the model decides whether you said stop or asked to send. The ad
 `http://127.0.0.1:7870` needs its own entry. The [Chrome extension](#one-real-tab-the-chrome-extension) needs one too and
 does nothing without it.
 
-Serve the page on your own computer. It is plain JavaScript, so there is nothing to build.
-
-```bash
-python -m http.server 7870 --bind 127.0.0.1 --directory apps/vlive/web
-```
-
-If the model runs on another host, forward its port first with `ssh -L 8091:localhost:8091 <host>`. Browsers only
-allow the microphone on `localhost` or HTTPS.
-
-Open <http://localhost:7870> in Chrome or another Chromium browser, press **Start** and say "Keep clicking the blue
+Open <http://127.0.0.1:7870> in Chrome or another Chromium browser, press **Start** and say "Keep clicking the blue
 square every time it moves." To switch, say "Now keep clicking the red square instead, every time it moves."
 
 For the order form, say "My name is Ada, I live in Paris and I want a large. Then send it." The page then shows that the
@@ -711,12 +915,92 @@ The code is split into four one-way layers under `apps/vlive/web/`, with browser
 | --- | --- |
 | `main.mjs`, `index.html`, `manifest.json`, `background.mjs`, `microphone.*`, `mic_worklet.mjs`, `practice.*` | Page UI, Chrome MV3 extension shell, audio worklet, and practice page |
 | `page_reader.js`, `page_user.js` | Classic scripts injected into the controlled tab (zero imports) |
-| `lib/` | Layer 0: pure shared utilities (`canvas.mjs`, `protocol.mjs`, `text.mjs`) |
-| `models/` | Layer 1: `models/index.mjs` (single model entry point), `models/request.mjs` (model-agnostic request/WAV builder), and `models/qwen_omni/` (self-contained Qwen3-Omni phrasebook) |
-| `runtime/` | Layer 2: `microphone.mjs`, `recording.mjs`, `transport.mjs`, `session.mjs`, `listening.mjs`, `dictation.mjs`, `list_loop.mjs`, `live_loop.mjs`, `live_clicks.mjs`, `live_order.mjs`, `steps.mjs` |
-| `tasks/` | Layer 3: `registry.mjs` plus five isolated task folders — `squares/`, `form/`, `computer/`, `practice/`, and `job/` (with `facts/`, `map/`, `careful/`) |
+| `lib/` | Layer 0: pure shared utilities (`canvas.mjs`, `protocol.mjs`, `text.mjs`, `mv3_tab.mjs`) |
+| `models/` | Layer 1: `models/index.mjs` (sole adapter selector), `models/ir.mjs` (canonical `ObservationIR`/`PlanIR`/`IntentIR`/`VerifyIR`), `models/request.mjs`, `models/qwen_omni/`, `models/minicpm_o.mjs`, `models/molmoweb2.mjs`, and `models/fast_asr.mjs` |
+| `runtime/` | Layer 2: `model_graph.mjs` (`leaf`/`route`/`parallel`/`pipe`/`iterate`), `speaker_gate.mjs`, `voice.mjs`, `voice_player.mjs`, `voice_truth.mjs`, `microphone.mjs`, `recording.mjs`, `transport.mjs`, `session.mjs`, `listening.mjs`, `dictation.mjs`, `list_loop.mjs`, `live_loop.mjs`, `live_clicks.mjs`, `live_order.mjs`, `steps.mjs` |
+| `tasks/` | Layer 3: `registry.mjs` plus five isolated task folders — `squares/`, `form/`, `computer/`, `practice/`, and `job/` (with `universal_intent.mjs`, `structured_io.mjs`, `relational.mjs`, `done_check.mjs`, `navigate.mjs`, `dom_check.mjs`, `facts/`, `map/`, `careful/`) |
 
-Each layer only imports from lower layers. Nothing outside `models/` imports `models/qwen_omni/` directly, nothing in `runtime/` imports `tasks/`, and no task imports another task.
+Each layer only imports from lower layers. Nothing outside `models/` imports a specific model folder directly, nothing in `runtime/` imports `tasks/`, and no task imports another task.
+
+## Add a model adapter or task in ~50 lines
+
+### Add a new model adapter (`models/<family>.mjs`)
+
+Every model family lives in one file under `models/` and translates between its wire format and canonical IR (`models/ir.mjs`). No file in `runtime/` or `tasks/` needs to change:
+
+```js
+// apps/vlive/web/models/my_family.mjs
+import { asIntent, asPlan, asVerify, normalizePointToView, resolvePointToControl } from './ir.mjs';
+
+export const myFamily = {
+  id: 'my_family',
+  label: 'My VLM Family',
+  capabilities: { silentWorker: true, visionPointing: true, pixelGrounder: true, actionFirst: true },
+  encode(role, ir = {}, ctx = {}) {
+    const model = ctx.model || 'org/my-vlm-7b';
+    if (role === 'listener') {
+      return { model, temperature: 0, max_tokens: 96, messages: [{ role: 'user', content: ir.transcript || ir.jobText || '' }] };
+    }
+    const content = [
+      ...(ir.screenshotUrl ? [{ type: 'image_url', image_url: { url: ir.screenshotUrl } }] : []),
+      { type: 'text', text: `Goal: ${ir.jobText}\nReturn JSON {"op":"click"|"type"|"scroll"|"done","point":[x,y],"text":""}` },
+    ];
+    return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 160, messages: [{ role: 'user', content }] };
+  },
+  decode(role, raw, ir = {}) {
+    const obj = JSON.parse(String(raw ?? '{}').slice(String(raw ?? '{').indexOf('{')));
+    if (role === 'listener') return asIntent(obj);
+    if (role === 'verifier') return asVerify(obj);
+    const pt = obj.point ? normalizePointToView(obj.point, 'norm1000') : null;
+    const hit = pt ? resolvePointToControl(pt, ir.controls ?? []) : { control: null };
+    return asPlan({ op: obj.op || 'wait', targetId: obj.targetId ?? hit.control?.n ?? null, point: pt, coordSpace: pt ? 'view' : null, text: obj.text ?? '' });
+  },
+};
+```
+
+Register it once in `apps/vlive/web/models/index.mjs` via `registerRoleAdapter('my_family', myFamily)` (and `registerModel('my_family', ...)` if it also speaks `/v1/realtime` in `#phrasebook`). You can then route any role to `http://127.0.0.1:8092/org/my-vlm-7b@my_family` in `#topology-spec` or `?topology=`.
+
+### Add a minimal task (`tasks/<name>/task.mjs`)
+
+A self-contained canvas task takes ~35 lines and plugs straight into `tasks/registry.mjs` and `<select id="task">` in `index.html`:
+
+```js
+// apps/vlive/web/tasks/my_task/task.mjs
+class MyScreen {
+  layout = 1;
+  moving = false;
+  target = { x: 320, y: 240, r: 36 };
+  constructor({ onMoved = () => {} } = {}) { this.onMoved = onMoved; }
+  draw(ctx) {
+    ctx.clearRect(0, 0, 640, 480);
+    ctx.fillStyle = '#2453d6';
+    ctx.beginPath();
+    ctx.arc(this.target.x, this.target.y, this.target.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  click(x, y) {
+    if (Math.hypot(x - this.target.x, y - this.target.y) > this.target.r) return null;
+    this.target = { x: 80 + ((this.layout * 137) % 480), y: 80 + ((this.layout * 97) % 320), r: 36 };
+    this.layout += 1;
+    this.onMoved();
+    return 'blue circle';
+  }
+}
+
+export const myTask = {
+  Screen: MyScreen,
+  label: 'Canvas with a moving circle',
+  hint: 'Press Start and say "Click the blue circle."',
+  instructions: 'Click the target asked for by the user.',
+  actions: ['click_point'],
+  nothingHit: 'Nothing was at that point.',
+  changed: 'circle moved',
+  target: 'circle',
+  outcomes: {},
+};
+```
+
+See [Add a task](#add-a-task) above for all optional hooks (`plans`, `asksStop`, `asksSend`, `asksRecall`, `dictation`, and custom `loop` drivers).
 
 ## Plug in another model or a pair of models
 
