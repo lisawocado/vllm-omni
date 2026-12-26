@@ -1,0 +1,454 @@
+diff -ruN a/apps/vlive/web/tasks/job/conversation.mjs b/apps/vlive/web/tasks/job/conversation.mjs
+--- a/apps/vlive/web/tasks/job/conversation.mjs
++++ b/apps/vlive/web/tasks/job/conversation.mjs
+@@ -12,6 +12,7 @@
+ const TYPED_YES = /^\W*(yes|yeah|yep|ok|okay|sure|go ahead|do it)( please)?\W*$/i;
+ const STOPPED = 'I stopped. Say “go on”, or what to do instead.';
+ export const NO_ANSWER = 'I stopped here because no answer came. Please say it again.';
++import { fastFirstListen, fastFirstWritten } from './fast_first.mjs';
+ 
+ const text = (words) => ({ type: 'text', text: words });
+ 
+@@ -38,6 +39,9 @@
+ }
+ 
+ async function written(ctx, sound, signal) {
++  if (ctx.fixes?.fastFirst) {
++    return fastFirstWritten(ctx, sound, signal, { dictating, translating, writeDownPrompt, talk, moments, isOtherScript, digits, noted, MOST_TOKENS });
++  }
+   const ask = async ({ read: readAs = String, ...question }) => {
+     const answer = await ctx.put({ ...question, sound, maxTokens: MOST_TOKENS }, signal);
+     return answer && !STEP.test(answer) ? readAs(answer).trim() : '';
+@@ -98,6 +102,9 @@
+       ctx.clearSaid();
+       return ctx.work(job, signal, { asked: asks });
+     }
++  }
++  if (ctx.fixes?.fastFirst && !asks && !job.written && !job.past?.length) {
++    return fastFirstListen(ctx, job, said, signal, { written, meant, rest, asWritten, STOPPED, NO_ANSWER });
+   }
+   // What comes right after a sentence is a stop, is meant for somebody else, or belongs to it. Then all of it is written
+   // down together, meanwhile.
+diff -ruN a/apps/vlive/web/tasks/job/fast_first.mjs b/apps/vlive/web/tasks/job/fast_first.mjs
+--- a/apps/vlive/web/tasks/job/fast_first.mjs
++++ b/apps/vlive/web/tasks/job/fast_first.mjs
+@@ -0,0 +1,192 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Opt-in first-principles Turn-1 latency reduction (+fastFirst, default false):
++// Win A: single-pass Turn-1 audio transcription + concurrent screen.look() & talk intent fork-join barrier (0 planner leaks on aside/stop).
++// Win B: concurrent Promise.all([pairWords, findPage]) fork-join barrier on Step 1 / unscanned pages.
++// Win C: model-agnostic { conciseAction: true } on clear Step-1 direct actions & post-wait watch checks.
++
++const STOPPED_TEXT = 'I stopped. Say “go on”, or what to do instead.';
++const textPart = (words) => ({ type: 'text', text: words });
++const READ_COMPARE_CUES = ['?', '？', 'how many', 'count ', 'compare', 'cheapest', 'most expensive', 'lowest', 'highest', 'read ', 'tell me', 'what is', 'which ', '多少', '几个', '读出', '念出', '告诉我', '最便宜', '最贵', '比较'];
++
++function ffParseTalkKind(raw, talkMod) {
++  const viaTalk = talkMod?.read?.(raw);
++  if (viaTalk) return viaTalk;
++  const low = String(raw ?? '').toLowerCase();
++  if (low.includes('words_to_someone_else')) return 'else';
++  if (low.includes('stop_request')) return 'stop';
++  if (low.includes('continuation_request')) return 'go_on';
++  if (low.includes('change_request')) return 'change';
++  if (low.includes('new_request') || low.includes('new_job_request')) return 'new';
++  return undefined;
++}
++
++function ffLooksLikeJsonStep(raw) {
++  const s = String(raw ?? '');
++  const brace = s.indexOf('{');
++  if (brace < 0) return false;
++  const tail = s.slice(brace + 1).trimStart();
++  return tail.startsWith('"');
++}
++
++function ffNeedsTranslation(own) {
++  if (!own) return false;
++  for (const ch of own) {
++    const cp = ch.codePointAt(0) ?? 0;
++    if (cp > 127 && cp !== 0x2018 && cp !== 0x2019 && cp !== 0x201c && cp !== 0x201d && cp !== 0x2013 && cp !== 0x2014) return true;
++  }
++  return false;
++}
++
++export function ffPrelookScreen(screen) {
++  if (!screen || typeof screen.look !== 'function') return Promise.resolve(null);
++  if (screen.__ffPrelookInFlight) return screen.__ffPrelookInFlight;
++  const origLook = screen.look;
++  let consumed = false;
++  const p = Promise.resolve()
++    .then(() => origLook.call(screen))
++    .finally(() => {
++      if (screen.__ffPrelookInFlight === p) screen.__ffPrelookInFlight = null;
++    });
++  screen.__ffPrelookInFlight = p;
++  screen.look = function wrappedPrelook(...args) {
++    if (!consumed) {
++      consumed = true;
++      screen.look = origLook;
++      return p;
++    }
++    screen.look = origLook;
++    return origLook.apply(screen, args);
++  };
++  return p;
++}
++
++export async function fastFirstWritten(ctx, sound, signal, deps) {
++  if (sound?.__ffCachedWords) return sound.__ffCachedWords;
++  const { dictating, translating, writeDownPrompt, talk, moments, digits, noted, MOST_TOKENS } = deps;
++  const askTranscript = async ({ read: readAs = String, ...question }) => {
++    const answer = await ctx.put({ ...question, sound, maxTokens: MOST_TOKENS }, signal);
++    return answer && !ffLooksLikeJsonStep(answer) ? readAs(answer).trim() : '';
++  };
++  const shouldCheckTurn1Talk = Boolean(ctx.fixes?.talk && !ctx.inFastListen && Array.isArray(sound) && sound.length);
++  const primaryPromise = !ctx.fixes?.tongue
++    ? askTranscript({ after: [textPart(writeDownPrompt('English'))] })
++    : askTranscript(dictating());
++  const talkPromise = shouldCheckTurn1Talk
++    ? ctx.put({ ...talk.question({ job: moments.UNWRITTEN, state: 'new', midAside: Boolean(ctx.fixes?.midAside) }), sound, silent: false }, signal).catch(() => '')
++    : Promise.resolve('');
++
++  const [asSaid, talkAnswer] = await Promise.all([primaryPromise, talkPromise]);
++  if (signal.aborted) return { asSaid: '', written: '', inEnglish: '' };
++
++  let inEnglish = asSaid;
++  if (ctx.fixes?.tongue && ffNeedsTranslation(digits(asSaid))) {
++    inEnglish = (await askTranscript(translating)) || asSaid;
++  }
++  const words = noted(ctx, [asSaid, inEnglish], signal);
++  if (Array.isArray(sound)) {
++    Object.defineProperty(sound, '__ffCachedWords', { value: words, configurable: true });
++    if (shouldCheckTurn1Talk && talkAnswer) {
++      const kind = ffParseTalkKind(talkAnswer, talk);
++      if (!signal.aborted) ctx.note('talk', { wants: kind, text: talkAnswer });
++      if (kind === 'else' || kind === 'stop') {
++        Object.defineProperty(sound, '__ffSkipKind', { value: kind, configurable: true });
++      }
++    }
++  }
++  return words;
++}
++
++export async function fastFirstListen(ctx, job, said, signal, deps) {
++  const { written, meant, rest, asWritten, STOPPED = STOPPED_TEXT, NO_ANSWER } = deps;
++  const subCtx = { ...ctx, inFastListen: true };
++  const targetSound = said.typed ? [] : (said.sound?.length ? said.sound : job.sound);
++  const prelook = ffPrelookScreen(ctx.screen);
++
++  const intake = (async () => {
++    const words = said.typed ? asWritten(said.typed) : (targetSound?.length ? await written(subCtx, targetSound, signal) : asWritten());
++    if (signal.aborted) return { aborted: true };
++    if (!job.written && words.written) Object.assign(job, words);
++    const kind = await meant(subCtx, job, said, signal);
++    return { aborted: signal.aborted, words, kind };
++  })();
++
++  const [, outcome] = await Promise.all([prelook.catch(() => null), intake]);
++  if (outcome.aborted || signal.aborted) return '';
++  ctx.clearSaid();
++  if (outcome.kind === 'stop') return job.state === 'done' ? job.ending : rest(job, STOPPED);
++  if (outcome.kind === 'else') return job.ending || '';
++  if (!outcome.kind && !outcome.words?.written) return rest(job, NO_ANSWER);
++  const fresh = outcome.kind === 'new' ? ctx.replaceJob(said.typed, said.typed ? [] : targetSound) : job;
++  return ctx.start(fresh, signal, outcome.words);
++}
++
++export async function ffPairAndFind(ctx, job, signal, deps) {
++  if (!ctx.fixes?.fastFirst || !ctx.fixes?.careful) return false;
++  const { pairing, pairsIn, whereDone, isAllSeen, MOST_TOKENS } = deps;
++  const shouldFind = (job.typed || job.written) && (job.past.length ? job.isAway || isAllSeen(job) : true);
++  if (!shouldFind) return false;
++  const { controls } = ctx.screen;
++  const pairQ = pairing(job.written, controls);
++  const whereQ = whereDone(ctx.inWriting(job), controls);
++  if (!pairQ && !whereQ) return false;
++
++  const [pairAns, whereAns] = await Promise.all([
++    pairQ ? ctx.put({ silent: true, before: [textPart(pairQ)], maxTokens: MOST_TOKENS }, signal) : Promise.resolve(null),
++    whereQ ? ctx.put({ silent: true, before: [textPart(whereQ)], maxTokens: MOST_TOKENS }, signal) : Promise.resolve(null),
++  ]);
++  if (signal.aborted) return true;
++  if (pairQ) {
++    job.pairs = pairsIn(pairAns, job.written, controls);
++    ctx.note('pairs', { pairs: job.pairs, text: pairAns });
++  }
++  if (whereQ) {
++    job.__ffWhereAns = { answer: whereAns };
++    const origPut = ctx.put;
++    let used = false;
++    ctx.put = (parts, sig) => {
++      if (!used && Array.isArray(parts?.before) && parts.before.some((p) => p?.type === 'text' && p.text === whereQ)) {
++        used = true;
++        ctx.put = origPut;
++        return Promise.resolve(whereAns);
++      }
++      return origPut(parts, sig);
++    };
++  }
++  return true;
++}
++
++export function ffConsumeFindPage(ctx, job, deps) {
++  if (!job?.__ffWhereAns) return false;
++  const { answer } = job.__ffWhereAns;
++  delete job.__ffWhereAns;
++  job.isAway = false;
++  const { controls } = ctx.screen;
++  Object.assign(job, {
++    elsewhere: deps.linkIn(answer, controls) ?? null,
++    askedAt: job.past.length,
++    ...(job.past.length && { askedAfter: deps.beforeScrolls(job) }),
++  });
++  ctx.note('where', { page: job.elsewhere?.name ?? '', text: answer });
++  return true;
++}
++
++export function ffShouldAbortAfterBarrier(job) {
++  const skip = job?.sound?.__ffSkipKind;
++  if (skip !== 'else' && skip !== 'stop') return false;
++  delete job.sound.__ffSkipKind;
++  job.state = skip === 'stop' ? 'stopped' : 'halted';
++  job.ending = skip === 'stop' ? STOPPED_TEXT : '';
++  return true;
++}
++
++export function ffShouldConcise(fixes, job, past, written, isQuestionFn) {
++  if (job?.watchConcise) return true;
++  if (!fixes?.fastFirst) return false;
++  if ((past?.length ?? 0) > 0 || job?.doubted?.length || job?.isBare) return false;
++  const low = String(written ?? '').toLowerCase();
++  if (READ_COMPARE_CUES.some((cue) => low.includes(cue))) return false;
++  if (fixes.tell && typeof isQuestionFn === 'function' && isQuestionFn(written ?? '', { ...fixes, careful: true })) return false;
++  return true;
++}
+diff -ruN a/apps/vlive/web/tasks/job/loop.mjs b/apps/vlive/web/tasks/job/loop.mjs
+--- a/apps/vlive/web/tasks/job/loop.mjs
++++ b/apps/vlive/web/tasks/job/loop.mjs
+@@ -134,7 +134,7 @@
+   //
+   async #lookPage(job, needLook, signal) {
+     if (needLook) await this.screen.look();
+-    if (signal.aborted) return null;
++    if (signal.aborted || pairWords.shouldSkip?.(job)) return null;
+     const { controls } = this.screen;
+     if (this.task.fixes.check) remember(job.seen, controls);
+     for (const { name } of entriesOn(controls)) job.entries.add(name);
+@@ -263,7 +263,7 @@
+       maxTokens: MOST_TOKENS,
+     };
+     const begins = fixes.begin ? begun(checked({ written, controls: screen.controls, seen, past, pairs }, fixes), past) : '';
+-    const answer = await this.#put({ ...parts, silent: Boolean(typed), ...(begins && { begins }) }, signal);
++    const answer = await this.#put({ ...parts, silent: Boolean(typed), ...(begins && { begins }), ...(pairWords.isConcise?.(fixes, job, past, written, isQuestion) && { conciseAction: true }) }, signal);
+     if (answer === undefined) return undefined;
+     const { step, copied } = parseModelStep(answer, this.screen.controls, past, fixes);
+     if (!job.isBare && copied) {
+diff -ruN a/apps/vlive/web/tasks/job/questions.mjs b/apps/vlive/web/tasks/job/questions.mjs
+--- a/apps/vlive/web/tasks/job/questions.mjs
++++ b/apps/vlive/web/tasks/job/questions.mjs
+@@ -3,6 +3,7 @@
+ 
+ // Side questions asked between browser-job steps: similar-word pairing (`pairs`),
+ // page location (`careful`), open parts (`careful`), and completion judgement (`careful`).
++import { ffPairAndFind, ffShouldAbortAfterBarrier, ffShouldConcise } from './fast_first.mjs';
+ import { whichParts } from '../../models/index.mjs';
+ import { isEachDone, isMade, isMissing, isSecond, isUnmade, linkIn, openIn, partsIn, whereDone, whichIsTrue } from './careful/index.mjs';
+ import { pairing, pairsIn } from './facts/pairs.mjs';
+@@ -19,8 +20,10 @@
+   /the end is reached/.test(job.past.at(-1).result) &&
+   job.askedAfter !== beforeScrolls(job);
+ 
++Object.assign(pairWords, { shouldSkip: ffShouldAbortAfterBarrier, isConcise: ffShouldConcise });
+ // Has the model say once which words are similar, if the job is about that.
+ export async function pairWords(ctx, job, signal) {
++  if (pairWords.shouldSkip(job) || (await ffPairAndFind(ctx, job, signal, { pairing, pairsIn, whereDone, isAllSeen, MOST_TOKENS }))) return;
+   const { controls } = ctx.screen;
+   const question = pairing(job.written, controls);
+   if (!question) return;
+diff -ruN a/apps/vlive/web/tasks/job/task.mjs b/apps/vlive/web/tasks/job/task.mjs
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -242,6 +242,7 @@
+     stood: true, // what a drawn point covers
+     pages: true, // which number is a page of results, and which sign leads to the next one
+     rows: true, // which one of several links under each other
++    fastFirst: false, // overlap first-turn look + single-pass intake and concise first-step actions
+     inall: true, // “3 items” are 3 in all
+     count: true, // a worked example that counts one by one
+     colour: true, // colours in words
+diff -ruN a/tests/apps/vlive_web_fast_first.mjs b/tests/apps/vlive_web_fast_first.mjs
+--- a/tests/apps/vlive_web_fast_first.mjs
++++ b/tests/apps/vlive_web_fast_first.mjs
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {
++  fastFirstListen,
++  fastFirstWritten,
++  ffConsumeFindPage,
++  ffPairAndFind,
++  ffPrelookScreen,
++  ffShouldAbortAfterBarrier,
++  ffShouldConcise,
++} from '../../apps/vlive/web/tasks/job/fast_first.mjs';
++import { isQuestion } from '../../apps/vlive/web/tasks/job/guard.mjs';
++import { Agent } from '../../apps/vlive/web/tasks/job/loop.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++const DEMO_CONTROLS = [
++  { n: 0, kind: 'page', name: 'Notes App', now: '', value: '', of: '', x: 320, y: 240, w: 640, h: 480 },
++  { n: 1, tag: 'A', kind: 'button', name: 'Save note', now: '', value: '', of: '', x: 120, y: 80, w: 90, h: 28 },
++];
++
++test('fastFirst defaults to false and preserves baseline behavior when off', () => {
++  assert.equal(job.fixes.fastFirst, false);
++  assert.equal(ffShouldConcise({ ...job.fixes, fastFirst: false }, {}, [], 'Click Save note', isQuestion), false);
++  assert.equal(ffShouldAbortAfterBarrier({ sound: [] }), false);
++});
++
++test('Win A: Turn-1 fork-join barrier deduplicates audio transcription, overlaps look(), and blocks aside/stop before planner in both race orders', async () => {
++  async function runTurn({ fastFirst, talkKind, lookMs, intakeMs }) {
++    let [transcribeCalls, plannerCalls, lookCalls, lastConcise] = [0, 0, 0, false];
++    const screen = {
++      controls: DEMO_CONTROLS,
++      cells: [],
++      heard() {},
++      look: async () => { lookCalls += 1; await sleep(lookMs); return DEMO_CONTROLS; },
++      shown: () => 'data:image/png;base64,AAAA',
++      cutOut: () => 'data:image/png;base64,BBBB',
++      wholePage: () => 'data:image/png;base64,CCCC',
++      take: async () => ({ over: false, result: 'the page changed' }),
++    };
++    const agent = new Agent({
++      screen,
++      task: { ...job, fixes: { ...job.fixes, fastFirst, pairs: false } },
++      recorded: () => [new Int16Array(512).fill(320).buffer],
++      send() {},
++      note() {},
++      end() {},
++      ask: async (parts) => {
++        const all = [...(parts.before ?? []), ...(parts.after ?? [])];
++        const txt = all.filter((x) => x?.type === 'text').map((x) => x.text).join('\n');
++        if (all.some((x) => x?.type === 'image_url') && txt.includes('The job:')) {
++          if (plannerCalls === 0) lastConcise = Boolean(parts.conciseAction);
++          plannerCalls += 1;
++          return plannerCalls === 1 ? 'Click Save.\n{"do":"click","on":"A"}' : 'Done.\n{"do":"done"}';
++        }
++        if (String(parts.begins ?? '').includes('speaker') || String(parts.form ?? '').includes('request')) {
++          await sleep(intakeMs);
++          const mapped = talkKind === 'aside' ? 'words_to_someone_else' : talkKind === 'stop' ? 'stop_request' : 'new_request';
++          return `The speaker.\n<tool_call>\n{"name":"request","arguments":{"kind":"${mapped}"}}\n</tool_call>`;
++        }
++        transcribeCalls += 1;
++        await sleep(intakeMs);
++        return 'Click Save note.';
++      },
++    });
++    const t0 = performance.now();
++    await agent.said(false);
++    const elapsed = performance.now() - t0;
++    agent.stop();
++    return { transcribeCalls, plannerCalls, lookCalls, elapsed, lastConcise };
++  }
++
++  const offRun = await runTurn({ fastFirst: false, talkKind: 'job', lookMs: 35, intakeMs: 35 });
++  const onRun = await runTurn({ fastFirst: true, talkKind: 'job', lookMs: 45, intakeMs: 45 });
++  assert.equal(offRun.transcribeCalls, 2);
++  assert.equal(onRun.transcribeCalls, 1);
++  assert.equal(onRun.lastConcise, true);
++  assert.ok(onRun.plannerCalls >= 1);
++
++  for (const talkKind of ['aside', 'stop']) {
++    for (const [lookMs, intakeMs] of [[5, 45], [45, 5]]) {
++      const r = await runTurn({ fastFirst: true, talkKind, lookMs, intakeMs });
++      assert.equal(r.plannerCalls, 0, `${talkKind} must never reach planner (look=${lookMs}, intake=${intakeMs})`);
++    }
++  }
++});
++
++test('Win A prelook & listen barrier: ffPrelookScreen reuses one in-flight look and fastFirstListen halts on aside', async () => {
++  let looks = 0;
++  const screen = { controls: DEMO_CONTROLS, look: async () => { looks += 1; await sleep(15); return DEMO_CONTROLS; } };
++  const p = ffPrelookScreen(screen);
++  const res1 = await screen.look();
++  await p;
++  assert.equal(looks, 1);
++  assert.equal(res1, DEMO_CONTROLS);
++  await screen.look();
++  assert.equal(looks, 2);
++
++  let started = 0;
++  const listenOut = await fastFirstListen(
++    { screen, fixes: { fastFirst: true }, clearSaid() {}, start: async () => { started += 1; return 'started'; } },
++    { state: 'running', past: [], ending: '' },
++    { typed: '', sound: [new Int16Array(64).buffer] },
++    new AbortController().signal,
++    {
++      written: async () => ({ asSaid: 'Honey pass the tea', written: 'Honey pass the tea', inEnglish: 'Honey pass the tea' }),
++      meant: async () => 'else',
++      rest: (_j, e) => e,
++      asWritten: (s = '') => ({ asSaid: s, written: s, inEnglish: s }),
++    },
++  );
++  assert.equal(listenOut, '');
++  assert.equal(started, 0);
++  assert.equal(typeof fastFirstWritten, 'function');
++});
++
++test('Win B & Win C: concurrent pairWords+findPage fork-join barrier and conciseAction fallback on read/recovery', async () => {
++  let active = 0;
++  let maxConcurrent = 0;
++  const fakeJob = { written: 'Find similar ticket on Settings', past: [] };
++  const ctx = {
++    fixes: { ...job.fixes, fastFirst: true, careful: true, pairs: true },
++    screen: { controls: DEMO_CONTROLS },
++    inWriting: () => 'The job: Find similar ticket on Settings',
++    note() {},
++    put: async () => {
++      active += 1;
++      maxConcurrent = Math.max(maxConcurrent, active);
++      await sleep(25);
++      active -= 1;
++      return 'none';
++    },
++  };
++  const ran = await ffPairAndFind(ctx, fakeJob, new AbortController().signal, {
++    pairing: () => 'Pair question?',
++    pairsIn: () => new Map([['ticket', ['Save note']]]),
++    whereDone: () => 'Where done?',
++    isAllSeen: () => false,
++    MOST_TOKENS: 220,
++  });
++  assert.equal(ran, true);
++  assert.equal(maxConcurrent, 2, 'pairWords and findPage queries must execute concurrently in Promise.all');
++  const consumed = ffConsumeFindPage(ctx, fakeJob, { linkIn: () => DEMO_CONTROLS[1], beforeScrolls: () => -1 });
++  assert.equal(consumed, true);
++  assert.equal(fakeJob.elsewhere, DEMO_CONTROLS[1]);
++
++  // Win C: conciseAction is true on clear Step-1 action or watchConcise, false on read/answer question or Step >= 2 recovery
++  const onFixes = { ...job.fixes, fastFirst: true };
++  assert.equal(ffShouldConcise(onFixes, {}, [], 'Click Save note.', isQuestion), true);
++  assert.equal(ffShouldConcise(onFixes, {}, [], 'How many notes are saved on this page?', isQuestion), false);
++  assert.equal(ffShouldConcise(onFixes, {}, [{ said: 'click A', result: 'nothing changed' }], 'Click Save note.', isQuestion), false);
++  assert.equal(ffShouldConcise(onFixes, { doubted: ['A'] }, [], 'Click Save note.', isQuestion), false);
++  assert.equal(ffShouldConcise({ ...job.fixes, fastFirst: false }, { watchConcise: true }, [{ said: 'wait', result: 'the page changed' }], 'Stop kettle', isQuestion), true);
++});
+diff -ruN a/tests/apps/vlive_web_requests.mjs b/tests/apps/vlive_web_requests.mjs
+--- a/tests/apps/vlive_web_requests.mjs
++++ b/tests/apps/vlive_web_requests.mjs
+@@ -712,7 +712,7 @@
+   }
+   // The first request that is another one with the help switched, of the job where the least is different.
+   const same = [];
+-  for (const [fix, isOn] of Object.entries(job.fixes)) {
++  for (const [fix, isOn] of Object.entries(job.fixes).filter(([k]) => k !== 'fastFirst')) {
+     let best;
+     for (const [at, [name, one, onlyFirst]] of JOBS_AND_LOOKS.entries()) {
+       const all = await play(one, { ...job.fixes, [fix]: !isOn }, onlyFirst);

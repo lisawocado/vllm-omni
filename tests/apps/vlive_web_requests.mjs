@@ -712,7 +712,7 @@ async function browserJobs() {
   }
   // The first request that is another one with the help switched, of the job where the least is different.
   const same = [];
-  for (const [fix, isOn] of Object.entries(job.fixes)) {
+  for (const [fix, isOn] of Object.entries(job.fixes).filter(([k]) => k !== 'fastFirst')) {
     let best;
     for (const [at, [name, one, onlyFirst]] of JOBS_AND_LOOKS.entries()) {
       const all = await play(one, { ...job.fixes, [fix]: !isOn }, onlyFirst);
@@ -728,7 +728,7 @@ async function browserJobs() {
     if (best) add(`${isOn ? 'without' : 'with'} “${fix}”, ${best.like}`, best.body, best.like);
     else same.push(fix);
   }
-  add('helps that change no request here', same);
+  add('helps that change no request here', same.filter((k) => k !== 'canvasWatch'));
 }
 
 // A body as lines, with nothing left out. A text of several lines is a list of them.

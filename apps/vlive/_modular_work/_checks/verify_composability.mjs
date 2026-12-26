@@ -49,6 +49,7 @@ export const ITEMS = [
   { num: 20, dir: '20-multi-tab', optionalUntilPresent: true },
   { num: 21, dir: '21-fast-first-step', optionalUntilPresent: true },
   { num: 22, dir: '22-live-watch', optionalUntilPresent: true },
+  { num: 23, dir: '23-next-observation-duplex', optionalUntilPresent: true },
 ];
 const ITEM_BY_NUM = new Map(ITEMS.map((it) => [it.num, it]));
 
@@ -312,7 +313,7 @@ export async function runComposabilityGate({
   const recordHotspots = (files) => {
     for (const f of files) hotspotCounts.set(f, (hotspotCounts.get(f) ?? 0) + 1);
   };
-  const ACTIVE_ITEMS = ITEMS.filter((it) => !it.optionalUntilPresent || existsSync(path.join(baseD2, it.dir)) || deltaSet?.has(it.num));
+  const ACTIVE_ITEMS = ITEMS.filter((it) => !it.optionalUntilPresent || existsSync(path.join(baseD2, it.dir, 'change.patch')) || deltaSet?.has(it.num));
   const maxActiveNum = Math.max(...ACTIVE_ITEMS.map((it) => it.num));
   const dynPresetName = `all-${ACTIVE_ITEMS.length}`;
   const ACTIVE_PRESETS = maxActiveNum >= 20
@@ -507,11 +508,11 @@ export async function runComposabilityGate({
           { abs: path.join(all13Dir, 'apps/vlive/web/page_reader.js'), label: 'page_reader.js', strict: false },
           { abs: path.join(all13Dir, 'apps/vlive/web/page_user.js'), label: 'page_user.js', strict: false },
         ];
-        for (const extraDir of ['20-multi-tab', '21-fast-first-step', '22-live-watch']) {
+        for (const extraDir of ['20-multi-tab', '21-fast-first-step', '22-live-watch', '23-next-observation-duplex']) {
           const extraPatch = path.join(baseD2, extraDir, 'change.patch');
           if (!existsSync(extraPatch)) continue;
           const pTxt = readFileSync(extraPatch, 'utf8');
-          for (const m of pTxt.matchAll(/^---\s+\/dev\/null\n\+\+\+\s+b\/apps\/vlive\/web\/([^\n]+\.(?:mjs|js))$/gm)) {
+          for (const m of pTxt.matchAll(/^---\s+(?:\/dev\/null|a\/[^\n]+)\n\+\+\+\s+b\/apps\/vlive\/web\/([^\n]+\.(?:mjs|js))\n@@\s+-0,0\b/gm)) {
             const rel = m[1].trim();
             if (!zrTargets.some((t) => t.label === rel)) {
               zrTargets.push({ abs: path.join(all13Dir, 'apps/vlive/web', rel), label: rel, strict: true });

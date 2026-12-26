@@ -317,6 +317,7 @@ export class Session {
     this.ready = true;
     this.note('session_ready', this.run);
     this.status('Listening');
+    this.agent.setCapabilities?.(capabilities);
     if (this.#waiting) this.agent.restarted(() => this.#replay());
     else this.agent.start?.();
   }

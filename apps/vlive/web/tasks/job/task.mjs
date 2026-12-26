@@ -343,6 +343,7 @@ export const job = {
     stood: true, // what a drawn point covers
     pages: true, // which number is a page of results, and which sign leads to the next one
     rows: true, // which one of several links under each other
+    fastFirst: false, // overlap first-turn look + single-pass intake and concise first-step actions
     inall: true, // “3 items” are 3 in all
     count: true, // a worked example that counts one by one
     colour: true, // colours in words
@@ -428,6 +429,7 @@ export const job = {
     unsaid: true, // what was filled in without being said is told in that question too
     almost: true, // whether a field holds almost a word of a typed job
     spelled: true, // and whether an earlier page writes the name of a spoken job in another way
+    canvasWatch: false, // 16x16 visual luma watch for canvas/video changes during wait steps
     mends: true, // what the check finds goes to the model once before the user is asked
     asks: true, // whatever sends, pays or deletes needs a yes of the user
     leaves: true, // “but don't send it” and “I'll do the rest myself” end the job before that press, with `submit`

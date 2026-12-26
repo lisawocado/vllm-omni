@@ -9,6 +9,7 @@ import {
 } from './map/drawing.mjs';
 import { isNowhere, locating, placed, spotIn } from './map/index.mjs';
 import { isAboutPlace, saysWhereIAm } from './map/order.mjs';
+import { takeLiveWatchStep } from './live_watch.mjs';
 
 const [MOST_TOKENS, MOST_IN_DRAWING, DRAWING_TIMEOUT_MS] = [220, 1800, 90_000];
 const [MOST_DRAWINGS, MOST_CLOSE_UPS, AT_ONCE] = [5, 120, 12];
@@ -22,6 +23,7 @@ const withoutLetter = ({ on, ...step }) => step;
 export function boardOf(job, controls) {
   return job.board?.controls === controls ? job.board : { board: null };
 }
+boardOf.takeLiveWatch = takeLiveWatchStep;
 
 // Where a step goes to that names a cell, some words or something in a drawing. `why` says why it goes nowhere.
 export async function placedStep(ctx, job, wish, signal) {

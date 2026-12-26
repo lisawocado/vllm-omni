@@ -36,6 +36,7 @@ export const DELIVERY2_ITEMS = [
   { num: 20, dir: '20-multi-tab', title: 'Opt-in +multiTab multi-tab & cross-site navigation with zero-regex safety', switchHint: 'multiTab', optionalUntilPresent: true },
   { num: 21, dir: '21-fast-first-step', title: 'Race-free Turn-1 fork-join barrier, deduped ASR & Step-1 conciseAction', switchHint: 'fastFirst', optionalUntilPresent: true },
   { num: 22, dir: '22-live-watch', title: '16x16 canvas luma visual watch, fast sub-polls & bounded watch ceiling', switchHint: 'canvasWatch', optionalUntilPresent: true },
+  { num: 23, dir: '23-next-observation-duplex', title: 'Capability-driven next_observation duplex continuation (#12930 MiniCPM-o 5.5)', optionalUntilPresent: true },
 ];
 
 const { flags } = parseArgs(process.argv.slice(2));
@@ -46,7 +47,7 @@ const onlySet = flags.only
   : null;
 
 const selected = DELIVERY2_ITEMS.filter(
-  (it) => (!it.optionalUntilPresent || existsSync(path.join(d2Root, it.dir)) || onlySet?.has(it.num)) && (!onlySet || onlySet.has(it.num)),
+  (it) => (!it.optionalUntilPresent || existsSync(path.join(d2Root, it.dir, 'change.patch')) || onlySet?.has(it.num)) && (!onlySet || onlySet.has(it.num)),
 );
 const results = [];
 

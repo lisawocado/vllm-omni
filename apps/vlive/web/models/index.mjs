@@ -81,7 +81,7 @@ const qwenRoleCodec = {
       silent: Boolean(ctx.silent) || !ir.sound?.length,
       instructions: ctx.instructions || (qwenRoleWords.rules(fixes, false, '') + qwenRoleWords.examples(fixes, [])),
       after: [...(ir.screenshotUrl ? [{ type: 'image_url', image_url: { url: ir.screenshotUrl } }] : []), ...(ir.extraImages ?? []).map((url) => ({ type: 'image_url', image_url: { url } })), { type: 'text', text: promptText }],
-      maxTokens: ctx.maxTokens ?? 220,
+      maxTokens: ctx.maxTokens ?? (ctx.conciseAction ? 110 : 220),
     }, ir.sound ?? [], 16000);
   },
   decode(role, raw, ir = {}) {
@@ -163,11 +163,11 @@ const openAiJsonCodec = {
       ...(ir.screenshotUrl ? [{ type: 'image_url', image_url: { url: ir.screenshotUrl } }] : []),
       { type: 'text', text: JSON.stringify({ goal: ir.jobText, controls: (ir.controls ?? []).filter((c) => c.n && !c.out).map(({ n, kind, name, x, y }) => ({ id: n, kind, name, x, y })), proposals: (ir.proposals ?? []).map(({ op, targetId, targetLabel, text }) => ({ op, targetId, targetLabel, text })), critiques: (ir.critiques ?? []).map(({ verdict, issues }) => ({ verdict, issues })) }) },
     ];
-    const actionFirst = ctx.actionFirst ?? openAiJsonCodec.capabilities.actionFirst;
+    const actionFirst = Boolean(ctx.conciseAction || (ctx.actionFirst ?? openAiJsonCodec.capabilities.actionFirst));
     const sys = actionFirst
       ? 'Choose the next browser step as pure action-first JSON (emit "op" and target fields first; omit "rationale" unless needed): {"op":"click"|"type"|"scroll"|"key"|"wait"|"tell"|"done","targetId":1,"targetLabel":"","text":"","needsGrounding":false}.'
       : 'Choose the next browser step as pure JSON: {"op":"click"|"type"|"scroll"|"key"|"wait"|"tell"|"done","targetId":1,"targetLabel":"","text":"","needsGrounding":false,"rationale":""}.';
-    return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 200, messages: [{ role: 'system', content: sys }, { role: 'user', content }] };
+    return { model, temperature: 0, max_tokens: ctx.maxTokens ?? (ctx.conciseAction ? 120 : 200), messages: [{ role: 'system', content: sys }, { role: 'user', content }] };
   },
   decode(role, raw, ir = {}) {
     const obj = parseJsonLoose(raw) ?? {};

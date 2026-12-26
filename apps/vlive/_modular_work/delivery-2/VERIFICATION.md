@@ -1,10 +1,15 @@
 # Delivery 2 Automated Verification Report
 
-Every item in `delivery-2/` was verified independently against locked `delivery-1/` and composed across all pairs, presets, and the full 19-item stack.
+Every item in `delivery-2/` was verified independently against locked `delivery-1/` and composed across all pairs, presets, and the full 23-item stack.
 
 ```bash
 node _checks/verify_all_delivery2.mjs
 node _checks/verify_composability.mjs
+node _checks/verify_frontends_mv3.mjs
+node _checks/surgical_20_multitab.mjs --chromium
+node _checks/surgical_21_fast_first.mjs
+node _checks/surgical_22_live_watch.mjs
+node _checks/surgical_23_next_observation.mjs
 node _checks/redteam_item14.mjs
 node _checks/redteam_items_15_17.mjs --chromium
 node _checks/redteam_items_18_19.mjs --chromium
@@ -14,7 +19,7 @@ Environment: **Node v23.11.0**, **Playwright `1.63.0` + Chromium (`chromium-1243
 
 ---
 
-## 1. Standalone Item Matrix (19 / 19 PASS — 373 / 373 checks, 0 warnings, 0 failures)
+## 1. Standalone Item Matrix (23 / 23 PASS — 457 / 457 checks, 0 warnings, 0 failures)
 
 | # | Folder | Item | Patch Files | Switches / Settings (Default) | Quick Tests (vs 878) | Checks (P/W/F) | Status |
 |---:|---|---|---:|---|---|---|---|
@@ -37,8 +42,12 @@ Environment: **Node v23.11.0**, **Playwright `1.63.0` + Chromium (`chromium-1243
 | 17 | `17-fast-asr-escalation` | Fast `/v1/audio/transcriptions` ASR & conditional planner escalation | 4 | `fast_asr` adapter (`off` unless selected) | 883/883 (+5) | 21/0/0 | **PASS** |
 | 18 | `18-human-audio-resilience` | Push-to-Talk, zero-dep 3s voiceprint speaker/whisper gate & patient pause | 9 | `fixes.patientPause` (`false`), `#mic-mode` (`open`) | 884/884 (+6) | 20/0/0 | **PASS** |
 | 19 | `19-universal-language-intent` | Zero-regex TurnIntent/ControlRisk schemas & structural DOM commit guard | 11 | `fixes.universalIntent` (`false`), `fixes.stateUndo` (`false`) | 884/884 (+6) | 21/0/0 | **PASS** |
+| 20 | `20-multi-tab` | Opt-in `+multiTab` multi-tab & cross-site navigation with zero-regex safety | 11 | `fixes.multiTab` (`false`), MV3 `optional_permissions` | 882/882 (+4) | 21/0/0 | **PASS** |
+| 21 | `21-fast-first-step` | Race-free Turn-1 fork-join barrier, deduped ASR & Step-1 `conciseAction` | 7 | `fixes.fastFirst` (`false`) | 882/882 (+4) | 21/0/0 | **PASS** |
+| 22 | `22-live-watch` | `16x16` canvas luma visual watch, fast sub-polls & bounded spinner ceiling | 6 | `fixes.canvasWatch` (`false`), `fixes.liveWatch` (`false`) | 882/882 (+4) | 21/0/0 | **PASS** |
+| 23 | `23-next-observation-duplex` | Capability-driven `next_observation` duplex continuation (`#12930` `MiniCPM-o 5.5`) | 3 | `capabilities.function_call_output_continuation` (`"next_observation"`) | 881/881 (+3) | 21/0/0 | **PASS** |
 
-Total new automated tests across the 19 items: **+150 tests** (`878 -> 1,028` when all 19 are composed together, 0 failures).
+Total new automated tests across the 23 items: **+165 tests** (`878 -> 1,043` when all 23 are composed together, 0 failures).
 
 ---
 
@@ -48,15 +57,19 @@ Every combination was composed onto a fresh copy of V3 `delivery-1/` with strict
 
 | Gate | Scope | Result | Details |
 |---|---|---|---|
-| `COMP-HYGIENE` | All 19 `change.patch` files | **PASS (19 / 19)** | 0 leaked `/Users/`, `/home/`, or `/tmp/` machine paths |
-| `COMP-SINGLES` | All 19 single patches (`1..19`) | **PASS (19 / 19)** | Every patch applies cleanly at `patch -p1 --fuzz=0` |
-| `COMP-PAIRS` | All 171 pairwise combinations `(i, j)` | **PASS (171 / 171)** | **100% of pairs compose cleanly at `--fuzz=0` (0 conflicts)** |
-| `COMP-PRESETS` | `required-13`, `all-14`, `all-17`, `all-19`, `live-optimal`, `human-global`, `fixes-only`, `safety`, `speed-reader`, `models-voice`, `models-graph` | **PASS (11 / 11)** | All 11 presets compose cleanly at `--fuzz=0` (`live-optimal` pre-populates `#fixes-spec` with `+stateUndo,+liveWatch,+progressBudget,+large`) |
-| `COMP-ALL19` | Full all-19 stack (`1..19`) | **PASS (19 / 19)** | Unified tree builds cleanly (121 web files, 18,448 SLOC; `loop.mjs` `447L <= 450L`) |
-| `COMP-STRUCT` | `S1`–`S13` on composed all-19 tree | **PASS (14 / 14)** | 0 cycles, 0 layer violations, 0 unused exports, 0 micro-modules `<15 SLOC`, 0 Node globals |
-| `D2-ZERO-REGEX` | Active stack (`model_graph`, `ir`, `fast_asr`, `structured_io`, `universal_intent`, `molmoweb2`, `run_staged_pareto`) | **PASS (10 / 10)** | 0 forbidden `RegExp` literals, `new RegExp()`, `jobMatches`, or `structured_outputs.regex` |
-| `COMP-TESTS` | `4-check/quick-tests.sh` on all-19 tree | **PASS (1,028 / 1,028)** | Base 878 + all 150 new item tests pass simultaneously (0 fail) |
-| `COMP-TOGGLE` | Dynamic runtime switch & UI toggling | **PASS (65 switches)** | Toggled all 65 `fixes` switches + UI controls (`#fixes-spec`, `#topology-spec`, `#mic-mode`) with 0 errors |
+| `COMP-HYGIENE` | All 23 `change.patch` files | **PASS (23 / 23)** | 0 leaked `/Users/`, `/home/`, or `/tmp/` machine paths |
+| `COMP-SINGLES` | All 23 single patches (`1..23`) | **PASS (23 / 23)** | Every patch applies cleanly at `patch -p1 --fuzz=0` |
+| `COMP-PAIRS` | All 253 pairwise combinations `(i, j)` | **PASS (253 / 253)** | **100% of pairs compose cleanly at `--fuzz=0` (0 conflicts)** |
+| `COMP-PRESETS` | `required-13`, `all-14`, `all-17`, `all-19`, `live-optimal`, `human-global`, `fixes-only`, `safety`, `speed-reader`, `models-voice`, `models-graph`, `all-23` | **PASS (12 / 12)** | All 12 presets compose cleanly at `--fuzz=0` (`all-19` & `live-optimal` preserve locked `[1..19]` Pareto parity) |
+| `COMP-ALL23` | Full all-23 stack (`1..23`) | **PASS (23 / 23)** | Unified tree builds cleanly (124 web files, 19,340 SLOC; `loop.mjs` `448L <= 450L`, `molmoweb2.mjs` `449L <= 450L`) |
+| `COMP-STRUCT` | `S1`–`S13` on composed all-23 tree | **PASS (14 / 14)** | 0 cycles, 0 layer violations, 0 unused exports, 0 micro-modules `<15 SLOC`, 0 Node globals |
+| `D2-ZERO-REGEX` | Active stack (`model_graph`, `ir`, `fast_asr`, `structured_io`, `universal_intent`, `multi_tab`, `fast_first`, `live_watch`, `molmoweb2`, `run_staged_pareto`) | **PASS (13 / 13)** | 0 forbidden `RegExp` literals, `new RegExp()`, `jobMatches`, or `structured_outputs.regex` |
+| `COMP-TESTS` | `4-check/quick-tests.sh` on all-23 tree | **PASS (1,043 / 1,043)** | Base 878 + all 165 new item tests pass simultaneously (0 fail) |
+| `COMP-TOGGLE` | Dynamic runtime switch & UI toggling | **PASS (68 switches)** | Toggled all 68 `fixes` switches + UI controls (`#fixes-spec`, `#topology-spec`, `#mic-mode`) with 0 errors |
+| `SURGICAL-20` | Unpacked MV3 multi-tab capability & safety (`surgical_20_multitab.mjs --chromium`) | **PASS (4 / 4)** | `0/120` `compare.sh` diffs + 6 MV3 Chromium cases (`open_tab`, `switch_tab` `0` reload, `navigate`/`back`/`forward`, scheme/SSRF block, `0`-hit anti-exfiltration, `NOT_IN_FRONT`) |
+| `SURGICAL-21` | Turn-1 fork-join barrier & Mandarin `inEnglish` (`surgical_21_fast_first.mjs`) | **PASS (3 / 3)** | `2 -> 1` Turn-1 transcription, `zhPreservesInEnglish: true`, `0` planner leaks on `aside`/`stop` in both race orders, `conciseAction` prefill |
+| `SURGICAL-22` | `16x16` canvas luma watch & spinner ceiling (`surgical_22_live_watch.mjs`) | **PASS (3 / 3)** | Rising canvas luma triggers `visual frame updated` & resets `stallSteps=0`; `+/-1` jitter ignored; hard `MAX_LIVE_WATCH_POLLS` ceiling verified |
+| `SURGICAL-23` | `#12930` `next_observation` duplex continuation (`surgical_23_next_observation.mjs`) | **PASS (3 / 3)** | `1st click -> function_call_output -> moved frame -> 2nd click` completes with `0` client `response.create` messages (vs `2` in default mode) |
 | `RT-ITEM14` | Adversarial Item 14 & cross-item red-team (`redteam_item14.mjs`) | **PASS (7 / 7)** | Verified `[14]`, `[1,14]`, `[10,11,14]`, `[1,12,14]`, `[1..14]`, and authentic `allenai/molmoweb2_9B` `0..1000` `<tool_call>` wire protocol |
 | `RT-15-17` | Cross-item & real-Chromium DOM red-team (`redteam_items_15_17.mjs --chromium`) | **PASS (5 / 5)** | Verified `[15]`, `[16]`, `[17]`, `[1,16]`, `[14,16,17]`, `<15ms` 2-step `fast_asr` `json_schema` preemption, and real-Chromium slider/zoom/OutcomeIR |
 | `RT-18-19` | Human audio & zero-regex schema red-team (`redteam_items_18_19.mjs --chromium`) | **PASS (4 / 4)** | Verified PTT/3s voiceprint/whisper boost, `TURN_INTENT_SCHEMA` + `CONTROL_RISK_SCHEMA`, and real-Chromium Layer-A DOM checkout + DOM-clobber + PTT UI |
@@ -72,7 +85,7 @@ All 9 bugs documented in `delivery-1/OPINION.md` are resolved across `delivery-2
 1. **`D2-PATCH-CLEAN` & `D2-ISO (--fuzz=0)`:** Patches touch only `apps/`, `tests/`, or `tools/`. They contain zero junk or machine paths. Each applies cleanly at `--fuzz=0` onto V3 `delivery-1/`.
 2. **`STRUCT:S1`–`S13`:** There is no build step and no runtime dependency. V8 syntax passes on every file. Classic scripts `page_reader.js` and `page_user.js` parse with `vm.Script` and zero imports. MV3 manifest, HTML, asset links, and ESM/CJS symbols all resolve. There are zero cycles, layer leaks, dead exports, prompt leaks, Node globals (`S12`), or micro-modules `<15 SLOC` (`S13`). Every code module stays at `<= 450` lines and `fan-out <= 12`.
 3. **`D2-SW` & Item Gates:** Every new switch is actively read in web code. Item 10 (`D2-M10`) registers `[minicpm_o, qwen_omni]` in `models/index.mjs` and delegates all 44 exports live with zero leaks outside `models/`. Item 12 uses zero direct `fetch(` calls in `voice*.mjs` and passes RMS barge-in. Item 13 (`D2-TOOLS`) validates `tools/ablate_fixes.mjs` with McNemar mid-p, Holm-Bonferroni, BH-FDR, and Wilson 95% CIs. Item 14 (`D2-M14`) verifies `models/ir.mjs`, `models/molmoweb2.mjs`, and `runtime/model_graph.mjs` (`195L / 175 SLOC`, `0` raw `fetch(`, `0` dialect leaks). Item 15 (`D2-M15`) verifies `tasks/job/relational.mjs` (`215` SLOC) and the bilingual `"什么"`/`"what"` clause guard. Item 16 (`D2-M16`) verifies `vm.Script` classic-script purity, range-slider `drag` + track-click, `<canvas>` `WheelEvent` `zoom`, and `structured_io.mjs`. Item 17 (`D2-M17`) verifies `models/fast_asr.mjs` (`135` SLOC), `Questions.transcribe`, `29/29` stop idioms, and `0` dialect leaks. Item 18 (`D2-M18`) verifies Push-to-Talk outside `#settings`, zero-dep `speaker_gate.mjs` (`155` SLOC), and `+750 ms` patience. Item 19 (`D2-M19`) verifies `universal_intent.mjs` (`115` SLOC), `\p{Script}` code-switching, slang confirm/abort, and DOM-clobber-safe `elementActsByStructure`.
-4. **`D2-PLAIN`:** Every `NOTES.md` covers opinion, switches, iterations, tests, and honest live-model status. All 19 files obey plain English (`avg <= 20` words, `0` sentences `> 30` words).
+4. **`D2-PLAIN`:** Every `NOTES.md` covers opinion, switches, iterations, tests, and honest live-model status. All 23 files obey plain English (`avg <= 20` words, `0` sentences `> 30` words).
 5. **`delivery-1/` Immutability:** V3 `delivery-1/` stays untouched (103 web files, `12,121` SLOC = `-43` vs `3-now`, 24/24 checks pass).
 
 ---
@@ -92,7 +105,8 @@ Real Chromium suites (`4-check/browser-tests.sh` and MV3 extension/reader suites
 | **Composed `required-13` (`pick.mjs --preset required-13`)** | Extension, reader & page shard 1/4 (`job`, `tab`, `reader`, `site`, `page` 1/4) | **121 / 121 PASS** (65/65 + 56/56, 0 fail) |
 | **Composed `all-14` (`pick.mjs --preset all-14`)** | Full 4-shard `4-check/browser-tests.sh` (`287/287`) + live MV3 `#topology-spec` check | **287 / 287 PASS** (+ 1/1 MV3 graph, 0 fail) |
 | **Composed `all-17` (`pick.mjs --preset all-17`)** | Full 4-shard `4-check/browser-tests.sh` (`287/287`) + `redteam_items_15_17.mjs --chromium` DOM suite | **287 / 287 PASS** (+ 5/5 DOM/red-team, 0 fail) |
-| **Composed `all-19` (`pick.mjs --preset all-19`)** | Full 4-shard `4-check/browser-tests.sh` (`287/287`: `page` 222 + `reader` 22 + `tab` 21 + `site` 14 + `job` 8) + `redteam_items_18_19.mjs --chromium` + `verify_frontends_mv3.mjs` (all 5 tasks `squares`, `form`, `computer`, `practice`, `job` + unpacked Chrome MV3 `mmgcldiolbafjmclfhbpjefihfignino` `background.mjs`/`sidePanel`/`?topology=`/`?fixes=`) | **287 / 287 PASS** (+ 4/4 intl/PTT + **5/5** frontends & MV3, 0 fail) |
+| **Composed `all-19` (`pick.mjs --preset all-19`)** | Full 4-shard `4-check/browser-tests.sh` (`287/287`: `page` 222 + `reader` 22 + `tab` 21 + `site` 14 + `job` 8) + `redteam_items_18_19.mjs --chromium` + `verify_frontends_mv3.mjs --preset all-19` | **287 / 287 PASS** (+ 4/4 intl/PTT + **5/5** frontends & MV3, 0 fail) |
+| **Composed `all-23` (`pick.mjs --preset all`)** | `verify_frontends_mv3.mjs` (all 5 tasks `squares`, `form`, `computer`, `practice`, `job` + unpacked Chrome MV3 `mmgcldiolbafjmclfhbpjefihfignino` `background.mjs`/`sidePanel`/`?topology=`/`?fixes=`) + `surgical_20_multitab.mjs --chromium` (6 unpacked-MV3 multi-tab cases + `0/120` `compare.sh`) | **5 / 5 PASS** (+ **6 / 6** MV3 multi-tab + `0/120` `compare.sh`, 0 fail) |
 
 *(Full live 30B GPU logs, traces, and WAVs are in `_live_gpu/LIVE-RESULTS.md`.)*
 

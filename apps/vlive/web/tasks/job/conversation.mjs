@@ -13,6 +13,7 @@ const STEP = /\{\s*"/;
 const TYPED_YES = /^\W*(yes|yeah|yep|ok|okay|sure|go ahead|do it)( please)?\W*$/i;
 const STOPPED = 'I stopped. Say “go on”, or what to do instead.';
 export const NO_ANSWER = 'I stopped here because no answer came. Please say it again.';
+import { fastFirstListen, fastFirstWritten } from './fast_first.mjs';
 
 const text = (words) => ({ type: 'text', text: words });
 
@@ -40,6 +41,9 @@ function noted(ctx, [asSaid, inEnglish = asSaid], signal) {
 }
 
 async function written(ctx, sound, signal) {
+  if (ctx.fixes?.fastFirst) {
+    return fastFirstWritten(ctx, sound, signal, { dictating, translating, writeDownPrompt, talk, moments, isOtherScript, digits, noted, MOST_TOKENS });
+  }
   const ask = async ({ read: readAs = String, ...question }) => {
     const answer = await ctx.put({ ...question, sound, maxTokens: MOST_TOKENS }, signal);
     return answer && !STEP.test(answer) ? readAs(answer).trim() : '';
@@ -118,6 +122,9 @@ export async function listen(ctx, job, said, signal) {
       ctx.clearSaid();
       return ctx.work(job, signal, { asked: asks });
     }
+  }
+  if (ctx.fixes?.fastFirst && !asks && !job.written && !job.past?.length) {
+    return fastFirstListen(ctx, job, said, signal, { written, meant, rest, asWritten, STOPPED, NO_ANSWER });
   }
   // What comes right after a sentence is a stop, is meant for somebody else, or belongs to it. Then all of it is written
   // down together, meanwhile.

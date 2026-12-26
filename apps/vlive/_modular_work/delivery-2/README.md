@@ -1,7 +1,7 @@
 # Delivery 2: All 13 Required Items Plus Model Graph, Memory, Drag/IO, Fast ASR, Audio & Global Intent
 
-Every item from `required.md` (`01..13`), plus six architectural capabilities (`14-model-graph` through `19-universal-language-intent`), lives in its own folder below on top of V3 `delivery-1/`.
-You can apply any single item by itself, or combine any subset (`171 / 171` pairs verified at `--fuzz=0`) with `pick.mjs`.
+Every item from `required.md` (`01..13`), plus ten architectural capabilities (`14-model-graph` through `23-next-observation-duplex`), lives in its own folder below on top of V3 `delivery-1/`.
+You can apply any single item by itself, or combine any subset (`253 / 253` pairs verified at `--fuzz=0`) with `pick.mjs`.
 
 Each item folder holds two files:
 - `change.patch` — applies cleanly at `patch -p1 --fuzz=0` onto a fresh copy of `delivery-1/`.
@@ -9,7 +9,7 @@ Each item folder holds two files:
 
 ---
 
-## Index of All 19 Items
+## Index of All 23 Items
 
 | # | Folder | What it does | Switch / Setting (Default) | Automated Tests (vs 878) |
 |---:|---|---|---|---|
@@ -32,6 +32,10 @@ Each item folder holds two files:
 | 17 | [`17-fast-asr-escalation/`](17-fast-asr-escalation/NOTES.md) | Adds fast `/v1/audio/transcriptions` ASR adapter (`models/fast_asr.mjs`), `TURN_INTENT_SCHEMA` preemption, `left_click_drag`, and typed escalation | `fast_asr` adapter (`off` unless selected) | 883 / 883 (+5) |
 | 18 | [`18-human-audio-resilience/`](18-human-audio-resilience/NOTES.md) | Adds Push-to-Talk (`#mic-mode`/`#ptt-talk`/Space), zero-dep 3s 20-D voiceprint & whisper gate (`speaker_gate.mjs`), and `+750 ms` patient pause | `fixes.patientPause` (`false`), `#mic-mode` (`open`) | 884 / 884 (+6) |
 | 19 | [`19-universal-language-intent/`](19-universal-language-intent/NOTES.md) | Adds zero-regex `TURN_INTENT_SCHEMA` + `CONTROL_RISK_SCHEMA` guards, reversible `stateUndo` without prompting, and Layer-A DOM commit checks | `fixes.universalIntent` (`false`), `fixes.stateUndo` (`false`) | 884 / 884 (+6) |
+| 20 | [`20-multi-tab/`](20-multi-tab/NOTES.md) | Adds opt-in Chrome MV3 multi-tab (`open_tab`, `switch_tab`) and cross-origin navigation (`navigate`, `back`, `forward`) with zero-regex URL/intent seatbelts | `fixes.multiTab` (`false`) | 882 / 882 (+4) |
+| 21 | [`21-fast-first-step/`](21-fast-first-step/NOTES.md) | Cuts Turn-1 latency via single-pass audio intake + `screen.look()` fork-join barrier, concurrent `pairWords`+`findPage`, and Step-1 `conciseAction` | `fixes.fastFirst` (`false`) | 882 / 882 (+4) |
+| 22 | [`22-live-watch/`](22-live-watch/NOTES.md) | Adds `16x16` canvas/video luma visual live-watch polling that resets `stallSteps` on real motion while capping decorative spinners | `fixes.canvasWatch` / `fixes.liveWatch` (`false`) | 882 / 882 (+4) |
+| 23 | [`23-next-observation-duplex/`](23-next-observation-duplex/NOTES.md) | Supports capability-driven `function_call_output_continuation: "next_observation"` duplex tool loops (`MiniCPM-o 5.5` `#12930`) with `0` extra `response.create` frames | `session.capabilities` (`off` unless advertised) | 881 / 881 (+3) |
 
 ---
 
@@ -60,7 +64,8 @@ node delivery-2/pick.mjs --base delivery-1 --out full-build --preset all-19 --ve
 node delivery-2/pick.mjs --base delivery-1 --out live-build --preset live-optimal --verify
 ```
 
-Available presets: `all` / `all-19` (`1..19`), `live-optimal` (`1..19` with `#fixes-spec` pre-loaded), `human-global` (`12,18,19`), `all-17` (`1..17`), `all-14` (`1..14`), `required-13` (`1..13`), `fixes-only` (`1..8`), `safety` (`1,3,8,9`), `speed-reader` (`5,6`), `models-voice` (`10,11,12`), and `models-graph` (`10,11,12,14`).
+Full-stack presets: `all` / `all-23` (`1..23`), `all-22` (`1..22`), `all-21` (`1..21`), `all-20` (`1..20`), `all-19` (`1..19`), and `live-optimal` (`1..19` with `#fixes-spec` pre-loaded).
+Focused presets: `human-global` (`12,18,19`), `all-17` (`1..17`), `all-14` (`1..14`), `required-13` (`1..13`), `fixes-only` (`1..8`), `safety` (`1,3,8,9`), `speed-reader` (`5,6`), `models-voice` (`10,11,12`), and `models-graph` (`10,11,12,14`).
 At runtime, toggle any switch in Web or Chrome MV3 using `#fixes-spec` / `?fixes=`, and hot-swap model topologies using `#topology-spec` / `?topology=`.
 With defaults preserved, `4-check/compare.sh` shows **0 / 120** differing pages (`"different":0` x 4) for `delivery-1` vs `18..19` and for `all-17` vs `all-19`.
 

@@ -173,7 +173,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
     const jobLine = txts.split('\n').find((l) => l.startsWith('The job: '));
     if (!imgs.length || !hasRole('planner') || !Array.isArray(parts.after) || parts.form || !jobLine || (!txts.includes('\nWhat can be seen') && !txts.includes('\nSteps so far'))) return fallback(parts, signal);
     const [controls, cells] = [Array.isArray(screen?.controls) ? screen.controls : [], Array.isArray(screen?.cells) ? screen.cells : []];
-    return planToWireText(await run('planner', asObservation({ jobText: jobLine.slice(9).trim() || txts.slice(0, 200), sound: parts.sound ?? [], screenshotUrl: imgs[0] ?? '', extraImages: imgs.slice(1), controls, cells }), { signal, formattedMoment: txts, instructions: parts.instructions, screen }), controls);
+    return planToWireText(await run('planner', asObservation({ jobText: jobLine.slice(9).trim() || txts.slice(0, 200), sound: parts.sound ?? [], screenshotUrl: imgs[0] ?? '', extraImages: imgs.slice(1), controls, cells }), { signal, formattedMoment: txts, instructions: parts.instructions, conciseAction: Boolean(parts.conciseAction), screen }), controls);
   }
   return {
     isActive: Boolean(topologyIn && (Object.keys(topo.roles ?? {}).length || (topo.customRoles ?? []).length)), run, askParts,

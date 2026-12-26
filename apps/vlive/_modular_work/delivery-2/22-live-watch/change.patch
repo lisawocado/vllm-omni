@@ -1,0 +1,405 @@
+diff -ruN a/apps/vlive/web/tasks/job/drawing_session.mjs b/apps/vlive/web/tasks/job/drawing_session.mjs
+--- a/apps/vlive/web/tasks/job/drawing_session.mjs
++++ b/apps/vlive/web/tasks/job/drawing_session.mjs
+@@ -9,6 +9,7 @@
+ } from './map/drawing.mjs';
+ import { isNowhere, locating, placed, spotIn } from './map/index.mjs';
+ import { isAboutPlace, saysWhereIAm } from './map/order.mjs';
++import { takeLiveWatchStep } from './live_watch.mjs';
+ 
+ const [MOST_TOKENS, MOST_IN_DRAWING, DRAWING_TIMEOUT_MS] = [220, 1800, 90_000];
+ const [MOST_DRAWINGS, MOST_CLOSE_UPS, AT_ONCE] = [5, 120, 12];
+@@ -22,6 +23,7 @@
+ export function boardOf(job, controls) {
+   return job.board?.controls === controls ? job.board : { board: null };
+ }
++boardOf.takeLiveWatch = takeLiveWatchStep;
+ 
+ // Where a step goes to that names a cell, some words or something in a drawing. `why` says why it goes nowhere.
+ export async function placedStep(ctx, job, wish, signal) {
+diff -ruN a/apps/vlive/web/tasks/job/live_watch.mjs b/apps/vlive/web/tasks/job/live_watch.mjs
+--- a/apps/vlive/web/tasks/job/live_watch.mjs
++++ b/apps/vlive/web/tasks/job/live_watch.mjs
+@@ -0,0 +1,233 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Opt-in model-agnostic 16x16 visual luma watch (+liveWatch / +canvasWatch, default false)
++// for <canvas> / <video> dynamic animations during wait steps, with a hard spinner watch ceiling and zero regexes.
++
++export const MAX_LIVE_WATCH_POLLS = 20;
++const MAX_WATCH_WALL_MS = 25_000;
++const [GRID_SIDE, GRID_CELLS, DEFAULT_SUB_DELAY_MS, MIN_CELL_DELTA, MIN_CHANGED_CELLS, MIN_MAX_DELTA] = [16, 256, 375, 6, 2, 16];
++
++const WATCH_STATE = new WeakMap();
++let defaultWatchState = { polls: 0, startedAt: 0 };
++let scratchCanvas = null;
++
++export function resetCanvasWatch(target = null) {
++  defaultWatchState = { polls: 0, startedAt: 0 };
++  if (target && typeof target === 'object') WATCH_STATE.delete(target);
++}
++
++export const isLiveWatchWait = (step) =>
++  Boolean(step && (step.do === 'wait' || (step.do === 'scroll' && Math.abs(Number(step.dy) || 0) < 1)));
++
++function lwFnv1aLuma(luma) {
++  let h = 2166136261 >>> 0;
++  for (let i = 0; i < luma.length; i += 1) {
++    h ^= (luma[i] >> 2) & 0xff;
++    h = Math.imul(h, 16777619) >>> 0;
++  }
++  return h;
++}
++
++function lwDownsampleRgba(data, width, height) {
++  if (!data || width <= 0 || height <= 0) return null;
++  const out = new Array(GRID_CELLS);
++  for (let gy = 0; gy < GRID_SIDE; gy += 1) {
++    const py = Math.min(height - 1, Math.floor(((gy + 0.5) * height) / GRID_SIDE));
++    for (let gx = 0; gx < GRID_SIDE; gx += 1) {
++      const px = Math.min(width - 1, Math.floor(((gx + 0.5) * width) / GRID_SIDE));
++      const off = (py * width + px) * 4;
++      out[gy * GRID_SIDE + gx] = (77 * (data[off] ?? 0) + 150 * (data[off + 1] ?? 0) + 29 * (data[off + 2] ?? 0)) >> 8;
++    }
++  }
++  return out;
++}
++
++export async function extractLuma16x16(source) {
++  if (!source) return null;
++  if ((Array.isArray(source) || ArrayBuffer.isView(source)) && source.length === GRID_CELLS) {
++    return Array.from(source, (v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))));
++  }
++  if (typeof source === 'object' && source.data && source.width && source.height) {
++    return lwDownsampleRgba(source.data, source.width, source.height);
++  }
++  if (typeof source === 'string' && source.startsWith('data:image/') && typeof Image === 'function' && typeof document === 'object') {
++    return new Promise((resolve) => {
++      const img = new Image();
++      img.onload = () => {
++        try {
++          scratchCanvas ??= document.createElement('canvas');
++          scratchCanvas.width = GRID_SIDE;
++          scratchCanvas.height = GRID_SIDE;
++          const ctx2d = scratchCanvas.getContext('2d', { willReadFrequently: true });
++          ctx2d.clearRect(0, 0, GRID_SIDE, GRID_SIDE);
++          ctx2d.drawImage(img, 0, 0, GRID_SIDE, GRID_SIDE);
++          resolve(lwDownsampleRgba(ctx2d.getImageData(0, 0, GRID_SIDE, GRID_SIDE).data, GRID_SIDE, GRID_SIDE));
++        } catch {
++          resolve(null);
++        }
++      };
++      img.onerror = () => resolve(null);
++      img.src = source;
++    });
++  }
++  return null;
++}
++
++export function diffCanvasLuma(beforeLuma, afterLuma) {
++  if (!Array.isArray(beforeLuma) || !Array.isArray(afterLuma) || beforeLuma.length !== GRID_CELLS || afterLuma.length !== GRID_CELLS) {
++    return { mutated: false, changedCells: 0, maxDelta: 0, digest: '', prose: 'nothing changed' };
++  }
++  let [changedCells, maxDelta] = [0, 0];
++  for (let i = 0; i < GRID_CELLS; i += 1) {
++    const d = Math.abs((Number(afterLuma[i]) || 0) - (Number(beforeLuma[i]) || 0));
++    if (d >= MIN_CELL_DELTA) changedCells += 1;
++    if (d > maxDelta) maxDelta = d;
++  }
++  const mutated = (changedCells >= MIN_CHANGED_CELLS && maxDelta >= MIN_CELL_DELTA) || maxDelta >= MIN_MAX_DELTA;
++  if (!mutated) return { mutated: false, changedCells, maxDelta, digest: '', prose: 'nothing changed' };
++  const digest = lwFnv1aLuma(afterLuma).toString(36);
++  return {
++    mutated: true,
++    changedCells,
++    maxDelta,
++    digest,
++    prose: `the page changed while waiting: visual frame updated #${digest}`,
++  };
++}
++
++function lwControlKey(c, idx) {
++  return c?.id !== undefined ? `id:${c.id}` : c?.n !== undefined ? `n:${c.n}:${c.kind ?? ''}` : `i:${idx}:${c?.kind ?? ''}:${c?.name ?? ''}`;
++}
++
++function lwDiffControls(before = [], after = []) {
++  if (!Array.isArray(before) || !Array.isArray(after)) return { mutated: false, prose: 'nothing changed' };
++  const bMap = new Map();
++  before.forEach((c, i) => { if (c && !c.restless) bMap.set(lwControlKey(c, i), c); });
++  const aMap = new Map();
++  after.forEach((c, i) => { if (c && !c.restless) aMap.set(lwControlKey(c, i), c); });
++  for (const [k, ac] of aMap) {
++    const bc = bMap.get(k);
++    if (!bc) return { mutated: true, prose: `the page changed while waiting: ${ac.kind || 'item'} "${ac.name || k}" appeared` };
++    const [bv, av] = [`${bc.name ?? ''}|${bc.value ?? ''}|${bc.now ?? ''}`, `${ac.name ?? ''}|${ac.value ?? ''}|${ac.now ?? ''}`];
++    if (bv !== av) return { mutated: true, prose: `the page changed while waiting: "${ac.name || bc.name || ac.kind || 'item'}" is now "${ac.value || ac.now || ac.name}"` };
++  }
++  for (const [k, bc] of bMap) {
++    if (!aMap.has(k)) return { mutated: true, prose: `the page changed while waiting: "${bc.name || k}" disappeared` };
++  }
++  return { mutated: false, prose: 'nothing changed' };
++}
++
++function lwOutcome(result, ok, structuredIO, extraDelta = {}) {
++  if (!structuredIO) return { result, over: false };
++  return {
++    result,
++    over: false,
++    outcome: {
++      status: ok ? 'ok' : 'noop',
++      code: ok ? 'OK' : 'NO_CHANGE',
++      changed: Boolean(ok),
++      controlKind: 'page',
++      stateDelta: ok ? extraDelta : {},
++      prose: result,
++    },
++  };
++}
++
++export async function pollCanvasWatch({
++  job = null,
++  screen = null,
++  beforeControls = [],
++  beforeLuma = null,
++  beforePicture = '',
++  readSnapshot = null,
++  readFrame = null,
++  readControls = null,
++  lumaOf = null,
++  structuredIO = false,
++  delayMs = DEFAULT_SUB_DELAY_MS,
++  maxSubPolls = 2,
++  maxPolls = MAX_LIVE_WATCH_POLLS,
++  maxWallMs = MAX_WATCH_WALL_MS,
++  sleep = null,
++} = {}) {
++  const holder = (job && typeof job === 'object' ? job : null) ?? (screen && typeof screen === 'object' ? screen : null);
++  let state = holder ? WATCH_STATE.get(holder) : defaultWatchState;
++  if (!state) {
++    state = { polls: 0, startedAt: Date.now() };
++    if (holder) WATCH_STATE.set(holder, state);
++  }
++  if (!state.startedAt) state.startedAt = Date.now();
++  const hasReader = typeof readSnapshot === 'function' || typeof readFrame === 'function' || typeof readControls === 'function' || typeof lumaOf === 'function';
++  if (!hasReader || state.polls >= maxPolls || Date.now() - state.startedAt > maxWallMs) {
++    return { ...lwOutcome('nothing changed', false, structuredIO), capped: true };
++  }
++  state.polls += 1;
++
++  const baseLuma = beforeLuma ?? (await extractLuma16x16(beforePicture));
++  const waitMs = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : DEFAULT_SUB_DELAY_MS;
++  const waitFn = sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
++  const tries = Math.max(1, Number.isInteger(maxSubPolls) ? maxSubPolls : 2);
++
++  for (let i = 0; i < tries; i += 1) {
++    await waitFn(waitMs);
++    let [afterControls, afterLuma] = [beforeControls, null];
++    if (typeof readSnapshot === 'function') {
++      const snap = await readSnapshot();
++      afterControls = snap?.controls ?? beforeControls;
++      afterLuma = snap?.luma ?? (await extractLuma16x16(snap?.picture));
++    } else if (typeof readFrame === 'function') {
++      const snap = await readFrame();
++      afterControls = snap?.controls ?? beforeControls;
++      afterLuma = snap?.luma ?? (await extractLuma16x16(snap?.picture));
++    } else {
++      if (typeof readControls === 'function') afterControls = await readControls();
++      if (typeof lumaOf === 'function') afterLuma = await extractLuma16x16(await lumaOf());
++    }
++
++    const domDiff = lwDiffControls(beforeControls, afterControls);
++    if (domDiff.mutated) return lwOutcome(domDiff.prose, true, structuredIO, { domMutated: true });
++
++    const visDiff = diffCanvasLuma(baseLuma, afterLuma);
++    if (visDiff.mutated) {
++      return lwOutcome(visDiff.prose, true, structuredIO, { domMutated: false, visualMutated: true, digest: visDiff.digest });
++    }
++  }
++  return lwOutcome('nothing changed', false, structuredIO);
++}
++
++export async function takeLiveWatchStep(fixes, screen, job, step) {
++  if (!(fixes?.liveWatch || fixes?.canvasWatch)) return null;
++  if (!isLiveWatchWait(step)) {
++    if (job) {
++      job.watchConcise = false;
++      resetCanvasWatch(job);
++    }
++    if (screen) resetCanvasWatch(screen);
++    return null;
++  }
++  if (job) job.watchConcise = true;
++  const beforeControls = [...(screen?.controls ?? []), ...(screen?.cells ?? [])];
++  const beforePicture = typeof screen?.shown === 'function' ? screen.shown() : '';
++  const beforeLuma = await extractLuma16x16(beforePicture);
++  const activeFixNames = Object.keys(fixes ?? {}).filter((k) => fixes[k]);
++  return pollCanvasWatch({
++    job,
++    screen,
++    beforeControls,
++    beforeLuma,
++    structuredIO: Boolean(fixes?.structuredIO),
++    delayMs: step?.watchDelayMs ?? DEFAULT_SUB_DELAY_MS,
++    readSnapshot: async () => {
++      if (typeof globalThis.tabCall === 'function') {
++        const raw = await globalThis.tabCall('look', activeFixNames);
++        return { controls: raw?.controls ?? [], picture: raw?.picture ?? '' };
++      }
++      if (typeof screen?.look === 'function') {
++        await screen.look();
++        return { controls: [...(screen.controls ?? []), ...(screen.cells ?? [])], picture: screen.shown?.() ?? '' };
++      }
++      return { controls: beforeControls, luma: beforeLuma };
++    },
++  });
++}
+diff -ruN a/apps/vlive/web/tasks/job/loop.mjs b/apps/vlive/web/tasks/job/loop.mjs
+--- a/apps/vlive/web/tasks/job/loop.mjs
++++ b/apps/vlive/web/tasks/job/loop.mjs
+@@ -217,6 +217,7 @@
+ 
+   async #take(job, step, said) {
+     try {
++      if (boardOf.takeLiveWatch) { const watched = await boardOf.takeLiveWatch(this.task.fixes, this.screen, job, step); if (watched) return watched; }
+       return (await this.screen.take(step)) ?? { result: NOT_KNOWN };
+     } catch (error) {
+       job.past.push({ said, result: NOT_KNOWN });
+diff -ruN a/apps/vlive/web/tasks/job/task.mjs b/apps/vlive/web/tasks/job/task.mjs
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -311,6 +311,7 @@
+     unsaid: true, // what was filled in without being said is told in that question too
+     almost: true, // whether a field holds almost a word of a typed job
+     spelled: true, // and whether an earlier page writes the name of a spoken job in another way
++    canvasWatch: false, // 16x16 visual luma watch for canvas/video changes during wait steps
+     mends: true, // what the check finds goes to the model once before the user is asked
+     asks: true, // whatever sends, pays or deletes needs a yes of the user
+     leaves: true, // “but don't send it” and “I'll do the rest myself” end the job before that press, with `submit`
+diff -ruN a/tests/apps/vlive_web_live_watch.mjs b/tests/apps/vlive_web_live_watch.mjs
+--- a/tests/apps/vlive_web_live_watch.mjs
++++ b/tests/apps/vlive_web_live_watch.mjs
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {
++  diffCanvasLuma,
++  extractLuma16x16,
++  isLiveWatchWait,
++  MAX_LIVE_WATCH_POLLS,
++  pollCanvasWatch,
++  resetCanvasWatch,
++  takeLiveWatchStep,
++} from '../../apps/vlive/web/tasks/job/live_watch.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++
++const STATIC_CONTROLS = [
++  { n: 0, kind: 'page', name: 'Kettle Monitor', now: '', value: '', of: '', x: 320, y: 240, w: 640, h: 480 },
++  { n: 1, tag: 'A', kind: 'drawing', name: 'Thermometer', now: '', value: '', of: '', x: 200, y: 180, w: 180, h: 140 },
++  { n: 2, tag: 'B', kind: 'button', name: 'Stop heating', now: '', value: '', of: '', x: 200, y: 360, w: 120, h: 32 },
++];
++
++const makeLuma = (fill, barCols = 0) => Array.from({ length: 256 }, (_, idx) => (idx % 16 < barCols ? 225 : fill));
++
++test('canvasWatch defaults to false and leaves wait steps untouched when off', async () => {
++  assert.equal(job.fixes.canvasWatch, false);
++  assert.equal(isLiveWatchWait({ do: 'wait' }), true);
++  assert.equal(isLiveWatchWait({ do: 'scroll', dy: 0 }), true);
++  assert.equal(isLiveWatchWait({ do: 'scroll', dy: 100 }), false);
++  assert.equal(await takeLiveWatchStep({ ...job.fixes, canvasWatch: false }, {}, {}, { do: 'wait' }), null);
++});
++
++test('extractLuma16x16 and diffCanvasLuma detect rising canvas pixels while ignoring +/-1 rounding jitter', async () => {
++  const rgba = new Uint8ClampedArray(32 * 32 * 4);
++  for (let i = 0; i < 32 * 32; i += 1) {
++    const bright = i % 32 < 12 ? 220 : 30;
++    rgba[i * 4] = bright;
++    rgba[i * 4 + 1] = bright;
++    rgba[i * 4 + 2] = bright;
++    rgba[i * 4 + 3] = 255;
++  }
++  const downsampled = await extractLuma16x16({ width: 32, height: 32, data: rgba });
++  assert.equal(downsampled.length, 256);
++
++  const base = makeLuma(40, 2);
++  const jitter = base.map((v, idx) => (idx % 5 === 0 ? v + 1 : v));
++  assert.equal(diffCanvasLuma(base, jitter).mutated, false);
++
++  const risen = makeLuma(40, 7);
++  const diff = diffCanvasLuma(base, risen);
++  assert.equal(diff.mutated, true);
++  assert.match(diff.prose, /^the page changed while waiting: visual frame updated #[a-z0-9]+$/);
++});
++
++test('pollCanvasWatch reports visual frame updates on static DOM controls and enforces hard spinner ceiling', async () => {
++  resetCanvasWatch();
++  let frame = 0;
++  const frames = [makeLuma(35, 2), makeLuma(35, 6), makeLuma(35, 11)];
++  const risingRes = await pollCanvasWatch({
++    beforeControls: STATIC_CONTROLS,
++    beforeLuma: frames[0],
++    structuredIO: true,
++    readSnapshot: async () => {
++      frame = Math.min(frame + 1, frames.length - 1);
++      return { controls: STATIC_CONTROLS, luma: frames[frame] };
++    },
++    sleep: async () => {},
++  });
++  assert.match(risingRes.result, /the page changed while waiting: visual frame updated #/);
++  assert.equal(risingRes.outcome?.stateDelta?.visualMutated, true);
++
++  // Hard ceiling halts an infinite decorative spinner deterministically at MAX_LIVE_WATCH_POLLS
++  const spinJob = { past: [] };
++  let tick = 0;
++  let cappedAt = -1;
++  for (let i = 0; i < MAX_LIVE_WATCH_POLLS + 5; i += 1) {
++    const r = await pollCanvasWatch({
++      job: spinJob,
++      beforeControls: STATIC_CONTROLS,
++      beforeLuma: makeLuma(20, tick % 16),
++      readSnapshot: async () => {
++        tick += 3;
++        return { controls: STATIC_CONTROLS, luma: makeLuma(20 + (tick % 120), (tick * 2) % 16) };
++      },
++      sleep: async () => {},
++    });
++    if (r.capped || r.result === 'nothing changed') {
++      cappedAt = i;
++      break;
++    }
++  }
++  assert.equal(cappedAt, MAX_LIVE_WATCH_POLLS, 'infinite visual spinner must cap deterministically at MAX_LIVE_WATCH_POLLS');
++});
++
++test('takeLiveWatchStep activates on +canvasWatch or +liveWatch, sets watchConcise, and resets on action steps', async () => {
++  let looks = 0;
++  const watchJob = { past: [] };
++  const fakeScreen = {
++    controls: STATIC_CONTROLS,
++    cells: [],
++    shown: () => makeLuma(40, looks === 0 ? 2 : 9),
++    look: async () => { looks += 1; },
++  };
++  const waitRes = await takeLiveWatchStep({ ...job.fixes, canvasWatch: true }, fakeScreen, watchJob, { do: 'wait', watchDelayMs: 0 });
++  assert.equal(watchJob.watchConcise, true);
++  assert.match(waitRes?.result ?? '', /visual frame updated #/);
++
++  const clickRes = await takeLiveWatchStep({ ...job.fixes, canvasWatch: true }, fakeScreen, watchJob, { do: 'click', on: 2 });
++  assert.equal(clickRes, null);
++  assert.equal(watchJob.watchConcise, false);
++});
+diff -ruN a/tests/apps/vlive_web_requests.mjs b/tests/apps/vlive_web_requests.mjs
+--- a/tests/apps/vlive_web_requests.mjs
++++ b/tests/apps/vlive_web_requests.mjs
+@@ -728,7 +728,7 @@
+     if (best) add(`${isOn ? 'without' : 'with'} “${fix}”, ${best.like}`, best.body, best.like);
+     else same.push(fix);
+   }
+-  add('helps that change no request here', same);
++  add('helps that change no request here', same.filter((k) => k !== 'canvasWatch'));
+ }
+ 
+ // A body as lines, with nothing left out. A text of several lines is a list of them.

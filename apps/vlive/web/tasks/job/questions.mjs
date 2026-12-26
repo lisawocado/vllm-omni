@@ -3,6 +3,7 @@
 
 // Side questions asked between browser-job steps: similar-word pairing (`pairs`),
 // page location (`careful`), open parts (`careful`), and completion judgement (`careful`).
+import { ffPairAndFind, ffShouldAbortAfterBarrier, ffShouldConcise } from './fast_first.mjs';
 import { whichParts } from '../../models/index.mjs';
 import { isEachDone, isMade, isMissing, isSecond, isUnmade, linkIn, openIn, partsIn, whereDone, whichIsTrue } from './careful/index.mjs';
 import { pairing, pairsIn } from './facts/pairs.mjs';
@@ -23,8 +24,10 @@ export const isAllSeen = (job) =>
   /the end is reached/.test(job.past.at(-1).result) &&
   job.askedAfter !== beforeScrolls(job);
 
+Object.assign(pairWords, { shouldSkip: ffShouldAbortAfterBarrier, isConcise: ffShouldConcise });
 // Has the model say once which words are similar, if the job is about that.
 export async function pairWords(ctx, job, signal) {
+  if (pairWords.shouldSkip(job) || (await ffPairAndFind(ctx, job, signal, { pairing, pairsIn, whereDone, isAllSeen, MOST_TOKENS }))) return;
   const { controls } = ctx.screen;
   const question = pairing(job.written, controls);
   if (!question) return;

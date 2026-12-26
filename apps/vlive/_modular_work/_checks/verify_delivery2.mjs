@@ -258,8 +258,8 @@ export async function runDelivery2Gate(delivery1Dir, itemPath, opts = {}) {
       .filter((f) => f.endsWith('.mjs') || f.endsWith('.js') || f.endsWith('.html'))
       .map((f) => [f, readFileSync(path.join(webDir, f), 'utf8')]);
 
-    // Item 8 (small bug fix), Item 10 (model selector), Item 11 (split worker config), Item 13 (ablation runner), Item 14 (model graph topology), Item 17 (fast_asr adapter) may use UI/config/adapter rather than `fixes`
-    const switchOptionalItem = opts.item && ['8', '13', '17'].includes(String(opts.item));
+    // Item 8 (small bug fix), Item 10 (model selector), Item 11 (split worker config), Item 13 (ablation runner), Item 14 (model graph topology), Item 17 (fast_asr adapter), Item 23 (server capability next_observation) may use UI/config/capability rather than `fixes`
+    const switchOptionalItem = opts.item && ['8', '13', '17', '23'].includes(String(opts.item));
     if (expectedSwitches.length === 0) {
       if (switchOptionalItem) {
         rep.pass('D2-SW', 'Switch-gating check', `Item ${opts.item} does not require a new fixes switch`);
@@ -1108,6 +1108,30 @@ export async function runDelivery2Gate(delivery1Dir, itemPath, opts = {}) {
       const d1WebSet = new Set(walkFiles(path.join(d1, 'apps/vlive/web')));
       const newWeb22 = walkFiles(webDir).filter((f) => !d1WebSet.has(f) && (f.endsWith('.mjs') || f.endsWith('.js')));
       ZERO_REGEX_BY_ITEM['22'] = newWeb22.map((rel) => ({ rel, strict: true }));
+    }
+
+    // 4g5. Item 23 specific check: capability-driven `function_call_output_continuation === 'next_observation'` duplex continuation (#12930 MiniCPM-o 5.5) with 0 default golden diff.
+    if (String(opts.item) === '23') {
+      const m23Issues = [];
+      const sessSrc = readFileSync(path.join(webDir, 'runtime/session.mjs'), 'utf8');
+      const liveSrc = readFileSync(path.join(webDir, 'runtime/live_loop.mjs'), 'utf8');
+      if (!`${sessSrc}\n${liveSrc}`.includes('function_call_output_continuation') || !`${sessSrc}\n${liveSrc}`.includes('next_observation')) {
+        m23Issues.push('Expected capabilities.function_call_output_continuation === "next_observation" wiring in runtime/session.mjs + runtime/live_loop.mjs');
+      }
+      const d1Golden = readFileSync(path.join(d1, 'tests/apps/vlive_web_requests.txt'), 'utf8');
+      const itemGolden = readFileSync(path.join(workDir, 'tests/apps/vlive_web_requests.txt'), 'utf8');
+      const stripNoReqTail = (txt) => txt.split('## helps that change no request here')[0];
+      if (stripNoReqTail(d1Golden) !== stripNoReqTail(itemGolden)) {
+        m23Issues.push('tests/apps/vlive_web_requests.txt request sections were modified (Item 23 must preserve 100% default golden requests)');
+      }
+      if (m23Issues.length) {
+        rep.fail('D2-M23', 'Item 23 capability-driven next_observation duplex continuation', `${m23Issues.length} issue(s)`, m23Issues);
+      } else {
+        rep.pass('D2-M23', 'Item 23 capability-driven next_observation duplex continuation', 'function_call_output_continuation === "next_observation" wired + 0 golden request diffs verified');
+      }
+      const d1WebSet = new Set(walkFiles(path.join(d1, 'apps/vlive/web')));
+      const newWeb23 = walkFiles(webDir).filter((f) => !d1WebSet.has(f) && (f.endsWith('.mjs') || f.endsWith('.js')));
+      ZERO_REGEX_BY_ITEM['23'] = newWeb23.map((rel) => ({ rel, strict: true }));
     }
     if (ZERO_REGEX_BY_ITEM[String(opts.item)]) {
       const zrViolations = [];

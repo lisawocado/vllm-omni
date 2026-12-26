@@ -89,19 +89,20 @@ async function waitUntil(fn, label, timeoutMs = 8000) {
   throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ''}`);
 }
 
-export async function runFrontendsMv3Gate({ treeDir } = {}) {
-  const rep = new Reporter('verify_frontends_mv3', treeDir || 'isolated-all-19');
+export async function runFrontendsMv3Gate({ treeDir, preset = 'all' } = {}) {
+  const rep = new Reporter('verify_frontends_mv3', treeDir || `isolated-${preset}`);
   let ownedTmp = null;
   let baseTree = treeDir ? path.resolve(treeDir) : null;
   if (!baseTree) {
     ownedTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vlive-fe-mv3-'));
-    baseTree = path.join(ownedTmp, 'all-19');
+    baseTree = path.join(ownedTmp, preset);
     execFileSync(process.execPath, [
       path.join(WORKSPACE_ROOT, 'delivery-2/pick.mjs'),
       '--base',
       path.join(WORKSPACE_ROOT, 'delivery-1'),
       '--preset',
-      'all-19',
+      preset,
+      '--skip-golden',
       '--out',
       baseTree,
     ]);
@@ -714,7 +715,7 @@ export async function runFrontendsMv3Gate({ treeDir } = {}) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const { flags } = parseArgs(process.argv.slice(2));
-  const rep = await runFrontendsMv3Gate({ treeDir: flags.tree });
+  const rep = await runFrontendsMv3Gate({ treeDir: flags.tree, preset: flags.preset ? String(flags.preset) : 'all' });
   const data = rep.toJSON();
   if (flags.out) fs.writeFileSync(flags.out, `${JSON.stringify(data, null, 2)}\n`);
   console.log(flags.json ? JSON.stringify(data, null, 2) : rep.formatHuman());

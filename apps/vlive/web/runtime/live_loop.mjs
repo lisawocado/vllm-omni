@@ -32,9 +32,11 @@ export class Agent {
   #asked = false; #askWhenMoved = false; #busy = false; #called = false; #waited = false; #fruitless = 0;
   #shownLayout = null; #last = null; #request = null; #replayedMs = 0; #replayed = false; #restart = false;
   #passedOver = false; #askedAgain = false; #replay = null; #admittedLayout = null; #settled = true;
+  #nextObsContinuation = false; #awaitingNextObs = false;
 
-  constructor({ screen, task = screen?.task, send, screenshot, note, end, restart, askSend, askRecall, askWords }) {
+  constructor({ screen, task = screen?.task, send, screenshot, note, end, restart, askSend, askRecall, askWords, capabilities }) {
     Object.assign(this, { screen, task, send, screenshot, note, end, restart, askSend, askRecall, askWords, active: true });
+    if (capabilities) this.setCapabilities(capabilities);
     this.#clicks = new ClickTracker(task);
     this.#order = new OrderSettlement({
       agent: this, screen, task, note,
@@ -61,6 +63,11 @@ export class Agent {
     this.#refresh();
   }
 
+  setCapabilities(capabilities = {}) {
+    this.#nextObsContinuation = capabilities?.function_call_output_continuation === 'next_observation';
+    if (!this.#nextObsContinuation) this.#awaitingNextObs = false;
+  }
+
   restarted(replay) {
     this.#replay = replay;
     if (!this.screen.moving) this.#resume();
@@ -70,6 +77,7 @@ export class Agent {
     const replay = this.#replay;
     this.#replay = null;
     this.#busy = false;
+    this.#awaitingNextObs = false;
     this.#calls.clear();
     const isEarlier = this.#request?.goesOn && !this.#steps.done.length;
     const clicked = isEarlier ? this.#clicks.before : this.#clicks.goesOn ? this.#steps.done : [];
@@ -197,12 +205,17 @@ export class Agent {
 
   #follow(event) {
     switch (event.type) {
+      case 'session.created':
+      case 'session.updated':
+        if (event.session?.capabilities) this.setCapabilities(event.session.capabilities);
+        break;
       case 'conversation.item.created':
         this.#admittedLayout = this.#screenshots.get(event.item?.id) ?? this.#admittedLayout;
         break;
       case 'input_audio_buffer.speech_started':
         this.#replayed = event.audio_start_ms < this.#replayedMs;
         this.#askWhenMoved = false;
+        this.#awaitingNextObs = false;
         this.#order.comparing = false;
         clearTimeout(this.#timer);
         this.note('speech_started', { ms: event.audio_start_ms, replayed: this.#replayed });
@@ -239,6 +252,7 @@ export class Agent {
         clearTimeout(this.#timer);
         this.#asked = false;
         this.#askWhenMoved = false;
+        this.#awaitingNextObs = false;
         this.#busy = true;
         this.#plan += 1;
         this.#steps.begin(this.#plan, this.#admittedLayout);
@@ -296,6 +310,7 @@ export class Agent {
       type: 'conversation.item.create',
       item: { type: 'function_call_output', call_id: step.call_id, output: kept ? live.notApplied('kept') : output },
     });
+    if (this.#nextObsContinuation) this.#awaitingNextObs = true;
   }
 
   #fail({ code, message }) {
@@ -373,11 +388,16 @@ export class Agent {
   #ask() {
     this.#askWhenMoved = this.screen.moving;
     if (this.#askWhenMoved || this.#busy) return;
-    if (this.#finished() || this.#clicks.isStuck(this.screen.moving)) return this.#pause();
+    if (this.#finished() || this.#clicks.isStuck(this.screen.moving)) {
+      this.#awaitingNextObs = false;
+      return this.#pause();
+    }
     this.#show();
     this.#asked = true;
     this.#called = false;
-    this.send({ type: 'response.create' });
+    const suppressCreate = this.#nextObsContinuation && this.#awaitingNextObs;
+    this.#awaitingNextObs = false;
+    if (!suppressCreate) this.send({ type: 'response.create' });
     this.note('asked');
     clearTimeout(this.#timer);
     this.#timer = setTimeout(() => {

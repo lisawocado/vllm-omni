@@ -223,7 +223,7 @@ export class Agent extends Listening {
   //
   async #lookPage(job, needLook, signal) {
     if (needLook) await this.screen.look();
-    if (signal.aborted) return null;
+    if (signal.aborted || pairWords.shouldSkip?.(job)) return null;
     const { controls } = this.screen;
     if (this.task.fixes.check) remember(job.seen, controls);
     for (const { name } of entriesOn(controls)) job.entries.add(name);
@@ -340,6 +340,7 @@ export class Agent extends Listening {
 
   async #take(job, step, said) {
     try {
+      if (boardOf.takeLiveWatch) { const watched = await boardOf.takeLiveWatch(this.task.fixes, this.screen, job, step); if (watched) return watched; }
       return (await this.screen.take(step)) ?? { result: NOT_KNOWN };
     } catch (error) {
       job.past.push({ said, result: NOT_KNOWN });
@@ -411,7 +412,7 @@ export class Agent extends Listening {
       maxTokens: MOST_TOKENS,
     };
     const begins = fixes.begin ? begun(checked({ written, controls: screen.controls, seen, past, pairs }, fixes), past) : '';
-    const answer = await this.#put({ ...parts, silent: Boolean(typed), ...(begins && { begins }) }, signal);
+    const answer = await this.#put({ ...parts, silent: Boolean(typed), ...(begins && { begins }), ...(pairWords.isConcise?.(fixes, job, past, written, isQuestion) && { conciseAction: true }) }, signal);
     if (answer === undefined) return undefined;
     const { step, copied } = parseModelStep(answer, this.screen.controls, past, fixes);
     if (!job.isBare && copied) {
