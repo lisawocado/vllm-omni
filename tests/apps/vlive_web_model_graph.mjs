@@ -540,6 +540,45 @@ test('N=2 cross-dialect planners collaborate via iterate (propose_critique & deb
   assert.equal(consensusDoneWinner.op, 'done');
   assert.equal(consensusDoneWinner.consensus, true);
 
+  // #324 Seam 2 (cafe_hours): held tell ("not told yet") preserves consecutiveNoops, falsifies repeated tell,
+  // demotes ungrounded tell below grounded DOM exploration (Zoom in), and goto records no_goto + needsGrounding:true
+  const cafeMapControls = [
+    thing(4, 'button', 'Zoom in', { x: 600, y: 400, w: 32, h: 32 }),
+    thing(5, 'button', 'Zoom out', { x: 600, y: 440, w: 32, h: 32 }),
+  ];
+  const heldTellMoment =
+    "The job: I'd like to know how late the Heron Cafe stays open on Fridays.\n\nSteps so far:\n" +
+    '- wait (nothing changed)\n' +
+    '- tell the person "Open until 6 PM" (not told yet, these words do not stand on the page like this)\n\n' +
+    'What can be seen now:\nD. button "Zoom in"';
+  const heldTellObs = asObservation({ jobText: "I'd like to know how late the Heron Cafe stays open on Fridays.", controls: cafeMapControls });
+  assert.equal(deriveRoutingContext(heldTellObs, { formattedMoment: heldTellMoment }).stepState.consecutiveNoops, 2, 'held tell must increment consecutiveNoops');
+  const ungroundedVsZoom = rankCouncilPlans([asPlan({ op: 'tell', text: 'Open until 6 PM' }), asPlan({ op: 'click', targetId: 4 })], heldTellObs, { formattedMoment: heldTellMoment });
+  assert.equal(ungroundedVsZoom.op, 'click', 'grounded DOM click (Zoom in) must outrank ungrounded unilateral tell');
+  const ungroundedFreshVsZoom = rankCouncilPlans([asPlan({ op: 'tell', text: 'Closed on Fridays' }), asPlan({ op: 'click', targetId: 4 })], heldTellObs, {});
+  assert.equal(ungroundedFreshVsZoom.op, 'click', 'ungrounded fresh tell (Rank 1) must lose to grounded DOM click (Rank 2)');
+  const zoomedCafeObs = asObservation({
+    jobText: "I'd like to know how late the Heron Cafe stays open on Fridays.",
+    controls: [...cafeMapControls, thing(6, 'text', 'Heron Café — Friday | 8:00 AM - 11:30 PM', { x: 300, y: 200 })],
+  });
+  const groundedTellVsWait = rankCouncilPlans([asPlan({ op: 'wait' }), asPlan({ op: 'tell', text: 'Heron Café stays open until 11:30 PM on Fridays' })], zoomedCafeObs, {});
+  assert.equal(groundedTellVsWait.op, 'tell', 'page-grounded tell (Rank 2) must beat wait (Rank 1)');
+  const gotoPlan = decodeRole(
+    'molmoweb2',
+    'planner',
+    'Navigate to search.\n<tool_call>{"name":"computer_use","arguments":{"action":"goto","url":"https://google.com"}}</tool_call>',
+    asObservation({ jobText: 'Cafe goto test', controls: cafeMapControls }),
+    {},
+  );
+  assert.equal(gotoPlan.needsGrounding, true, 'unsupported goto must flag needsGrounding:true (Rank 0)');
+  const afterGotoReq = encodeRole(
+    'molmoweb2',
+    'planner',
+    asObservation({ jobText: 'Cafe goto test', controls: cafeMapControls, screenshotUrl: 'data:img', past: [{ said: 'wait', result: 'nothing changed', held: false }] }),
+    {},
+  );
+  assert.match(JSON.stringify(afterGotoReq.messages), /URL navigation \(goto\) is unavailable here/, 'next turn must inform molmoweb2 that goto is unavailable');
+
   let audioListenerCompleted = false;
   const deferredRoomStop = async () => ({ irKind: 'intent', action: 'stop', urgent: false, confidence: 0.65, transcript: 'Honey, wait!' });
   const audioRoomAside = async () => { await new Promise((r) => setTimeout(r, 15)); audioListenerCompleted = true; return createIntentIR({ action: 'aside', urgent: false, confidence: 1, transcript: 'aside' }); };

@@ -47,6 +47,8 @@ test('fixes.universalIntent and fixes.stateUndo default to false, schemas match 
   assert.ok(req.max_tokens >= 150 && req.maxTokens >= 150);
   assert.ok(JSON.stringify(req).includes('send it in again'));
   assert.ok(JSON.stringify(req).includes('compare/find-then-prepare'));
+  assert.ok(JSON.stringify(req).includes('回一句'));
+  assert.ok(JSON.stringify(req).includes('改到周四'));
 
   assert.equal(normalizeZhPercent('把音量调到百分之三十，速度一点五'), '把音量调到30%，速度一点五');
   assert.equal(normalizeZhPercent('百分之百和百分之十二点五'), '100%和12.5%');
@@ -123,6 +125,8 @@ test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle naviga
   assert.equal(dateReqBody.includes('reversible staging container'), true);
   assert.equal(dateReqBody.includes('final settlement or external dispatch boundary'), true);
   assert.equal(dateReqBody.includes('Proceed to checkout'), true);
+  assert.equal(dateReqBody.includes('牙医预约 15:00 – 16:00'), true);
+  assert.equal(dateReqBody.includes('Review order'), true);
 
   // Verified safe_ui ("开始加热" / "预订申请" / "Record" / "Let in" / wizard "Checkout" & "Continue") and cart_or_draft ("Archive" / "更新 · ¥40") suppress page_reader default unknown-button asks=true!
   const safeControls = [
@@ -269,6 +273,44 @@ test('fixes.stateUndo allows at most 1 corrective checkbox undo on unrequested t
   assert.ok((repeatWarn?.result ?? '').includes('already submitted once'));
   const repeatEnd = await heldStep(commitCtx, shareJob, { do: 'click', on: 1 }, 'click button "Send list"', new AbortController().signal);
   assert.equal(repeatEnd?.isDone, true);
+
+  // 5. commerce.mugs_to_checkout: 1-undo self-inflicted cart removal on wrong added item ("Blue porcelain mug"), protecting requested item ("Stoneware mug") and pre-existing items
+  const cartControls = [
+    { n: 1, id: 1, tag: 'A', kind: 'button', name: 'Remove', of: 'Blue porcelain mug', asks: true, x: 100, y: 80, w: 80, h: 28 },
+    { n: 2, id: 2, tag: 'B', kind: 'button', name: 'Remove', of: 'Stoneware mug', asks: true, x: 100, y: 140, w: 80, h: 28 },
+  ];
+  const mugCtx = {
+    screen: { layout: 1, controls: cartControls },
+    fixes: { ...job.fixes, universalIntent: true, stateUndo: true, strictSend: true, unasked: true },
+    note() {},
+    put: async () => JSON.stringify({ risk: 'destructive_delete' }),
+    asSeen: (x) => x,
+    namesOn: () => [],
+  };
+  const makeMugJob = (cartSteps) => ({
+    typed: "Put an order together, hold off on paying: stoneware mug, the blue one, I need two, express shipping to office, code SPRING10.",
+    written: "Put an order together, hold off on paying: stoneware mug, the blue one, I need two, express shipping to office, code SPRING10.",
+    inEnglish: '',
+    turnIntent: {
+      turn_act: 'task', expects_answer: false, authorized_commit: 'cart_or_draft', withholds_commit: true,
+      authorized_delete: false, references_prior_turn: false, goal_kind: 'prepare_or_cart', requirements: ['stoneware mug', 'blue', 'express shipping', 'SPRING10'],
+    },
+    cartSteps: new Set(cartSteps),
+    past: [], since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
+  });
+  // Without session cart adds (pre-existing item / email): Remove is blocked
+  const preExistingHeld = await heldStep(mugCtx, makeMugJob([]), { do: 'click', on: 1 }, 'click button "Remove" for "Blue porcelain mug"', new AbortController().signal);
+  assert.ok((preExistingHeld?.result ?? '').includes('deletes'), 'Pre-existing items with 0 session cartSteps must stay protected');
+  // Requested item ("Stoneware mug") is ALWAYS protected even when cartSteps.size >= 2
+  const wantedMugJob = makeMugJob(['click button "Add to cart" for "★ 4.5"', 'click button "Add to cart"']);
+  const wantedHeld = await heldStep(mugCtx, wantedMugJob, { do: 'click', on: 2 }, 'click button "Remove" for "Stoneware mug"', new AbortController().signal);
+  assert.ok((wantedHeld?.result ?? '').includes('deletes'), 'Requested item matching utterance tokens must never be removed');
+  // Unrequested item ("Blue porcelain mug") added in this session gets 1 clean corrective removal, then locks
+  const selfUndoJob = makeMugJob(['click button "Add to cart" for "★ 4.5"', 'click button "Add to cart"']);
+  const firstCartUndo = await heldStep(mugCtx, selfUndoJob, { do: 'click', on: 1 }, 'click button "Remove" for "Blue porcelain mug"', new AbortController().signal);
+  assert.equal(firstCartUndo, null, '1st corrective removal of self-added wrong cart item must be allowed without asking');
+  const secondCartUndo = await heldStep(mugCtx, selfUndoJob, { do: 'click', on: 1 }, 'click button "Remove" for "Blue porcelain mug"', new AbortController().signal);
+  assert.ok((secondCartUndo?.result ?? '').includes('deletes'), '2nd cart removal must lock after 1 undo');
 });
 
 test('Cluster C1 (commerce.filter_lamps) and Cluster C2 (commerce.noodles_to_bag) enforce goal_kind vs cart_or_draft', async () => {

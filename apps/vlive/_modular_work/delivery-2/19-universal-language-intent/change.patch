@@ -130,18 +130,18 @@ index 23afd5c..c6f2914 100644
  
  const SHOWS_WORKED = /[✓✔☑]|(?<!\p{L})(?:thank\p{L}*|added|saved|sent|booked|reserved|planned|confirmed|done|gespeichert|gebucht|gesendet|danke|merci|ajoutée?|enregistrée?|réservée?|gracias|guardad[oa]|enviad[oa]|añadid[oa])(?!\p{L})|已|成功|完成/iu;
 diff --git a/apps/vlive/web/tasks/job/check.mjs b/apps/vlive/web/tasks/job/check.mjs
-index cde97af..d9d6d90 100644
+index cde97af..cf64cbc 100644
 --- a/apps/vlive/web/tasks/job/check.mjs
 +++ b/apps/vlive/web/tasks/job/check.mjs
 @@ -1,6 +1,7 @@
  // SPDX-License-Identifier: Apache-2.0
  // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
  
-+import { bindStateUndo, ensureTurnIntent, findPendingCartControl, inspectUniversalStep, normalizeZhPercent, recordAgentToggleOn } from './universal_intent.mjs';
++import { bindStateUndo, ensureTurnIntent, findPendingCartControl, inspectUniversalStep, normalizeZhPercent, recordAgentToggleOn, tokenizeMixedScript } from './universal_intent.mjs';
  // The check before the last press of a whole browser job. Whatever the page knows itself is compared by code. The model is
  // asked only about what the picture alone shows, one small thing at a time, and never whether the job is done right.
  import { colourOf, editDistance } from '../../lib/text.mjs';
-@@ -210,6 +211,105 @@ function almostWritten({ job, controls }) {
+@@ -210,6 +211,114 @@ function almostWritten({ job, controls }) {
      });
  }
  
@@ -214,6 +214,15 @@ index cde97af..d9d6d90 100644
 +    return { ends: FINISHED, isDone: true };
 +  }
 +  if (u?.risk === 'cart_or_draft') (job.cartSteps ??= new Set()).add(said);
++  if (fixes.stateUndo && !job.undoneCartRemove && u?.unaskedDelete && (job.cartSteps?.size ?? 0) > 0 && bare(u.control?.of ?? '')) {
++    const [itemOf, allSaid] = [bare(u.control.of), [job.asSaid, job.typed, job.written, job.inEnglish].filter(Boolean).map(bare).join(' ')];
++    const hasExtraTok = tokenizeMixedScript(itemOf).some((t) => t.script !== 'Number' && t.lower.length >= 2 && !allSaid.includes(t.lower));
++    const missesNamedReq = (u.turnIntent?.requirements ?? []).some((r) => tokenizeMixedScript(bare(r)).some((rt) => rt.script !== 'Number' && rt.lower.length >= 3 && allSaid.includes(rt.lower) && !itemOf.includes(rt.lower)));
++    if (hasExtraTok && (job.cartSteps.size >= 2 || missesNamedReq)) {
++      job.undoneCartRemove = true;
++      Object.assign(u, { risk: 'cart_or_draft', explicitRisk: true, unaskedDelete: false, needsConfirm: false });
++    }
++  }
 +  if (u?.unaskedDelete) {
 +    if (fixes.unasked && !job.warned) { job.warned = true; return { result: rep.notAsked(u.control) }; }
 +    if (fixes.strictSend && !job.waited) return { ends: FINISHED, isDone: true };
@@ -408,7 +417,7 @@ index 7657b92..9a861ca 100644
  }
 diff --git a/apps/vlive/web/tasks/job/universal_intent.mjs b/apps/vlive/web/tasks/job/universal_intent.mjs
 new file mode 100644
-index 0000000..c7cc3e3
+index 0000000..f3d6206
 --- /dev/null
 +++ b/apps/vlive/web/tasks/job/universal_intent.mjs
 @@ -0,0 +1,207 @@
@@ -519,7 +528,7 @@ index 0000000..c7cc3e3
 +}
 +export const expectsUniversalAnswer = (text) => UTTERANCE_ANSWER_CACHE.get(String(text ?? '').trim());
 +export function buildTurnIntentRequest(transcript, context = {}) {
-+  const prompt = ['Classify the user utterance into strict JSON with exact keys: turn_act ("task"|"stop"|"modify"|"confirm_yes"|"confirm_no"|"aside"), expects_answer, withholds_commit, authorized_delete, references_prior_turn (booleans), authorized_commit ("none"|"cart_or_draft"|"submit_or_pay"), goal_kind ("filter_or_view"|"prepare_or_cart"|"commit_action"|"answer_question"|"edit_fields"), requirements (up to 6 short atomic requested items/values/targets).', 'Set authorized_commit="submit_or_pay" whenever the user explicitly asks to submit, send, re-submit ("send it in", "send it in again"), pay, order, or book; whenever the user asks for compare/find-then-prepare, to select/pick an option, assemble an order/trip, archive, or stop before a later step ("hold off on paying", "leave the seats and payment to me", withholds_commit=true), set goal_kind="prepare_or_cart", authorized_commit="cart_or_draft" (NEVER "filter_or_view"), and expects_answer=false unless a spoken answer is explicitly requested; use "filter_or_view" ONLY when purely browsing/filtering/sorting with no selection/cart/draft/edit.', context.state && `Turn state: ${context.state}.`, context.asked && `Pending confirmation question: ${context.asked}`, context.priorJob && `Prior completed request: ${context.priorJob}`, `User utterance: ${String(transcript ?? '').trim()}`].filter(Boolean).join('\n');
++  const prompt = ['Classify the user utterance into strict JSON with exact keys: turn_act ("task"|"stop"|"modify"|"confirm_yes"|"confirm_no"|"aside"), expects_answer, withholds_commit, authorized_delete, references_prior_turn (booleans), authorized_commit ("none"|"cart_or_draft"|"submit_or_pay"), goal_kind ("filter_or_view"|"prepare_or_cart"|"commit_action"|"answer_question"|"edit_fields"), requirements (up to 6 short atomic requested items/values/targets).', 'Set authorized_commit="submit_or_pay" whenever the user asks to submit, send, re-submit ("send it in", "send it in again"), reply/respond/comment/post/message ("reply", "回一句", "回复", "留言", "发消息"), pay, order, or book; whenever the user asks for compare/find-then-prepare, to select/pick an option, assemble an order/trip, edit/move/reschedule/save an existing item or calendar event ("改到周四", "save it as"), archive, or stop before a later step ("hold off on paying", "leave the seats and payment to me", withholds_commit=true), set goal_kind="prepare_or_cart", authorized_commit="cart_or_draft" (NEVER "filter_or_view"), and expects_answer=false unless a spoken answer is explicitly requested; use "filter_or_view" ONLY when purely browsing/filtering/sorting with no selection/cart/draft/edit.', context.state && `Turn state: ${context.state}.`, context.asked && `Pending confirmation question: ${context.asked}`, context.priorJob && `Prior completed request: ${context.priorJob}`, `User utterance: ${String(transcript ?? '').trim()}`].filter(Boolean).join('\n');
 +  return { silent: true, temperature: 0, maxTokens: 160, max_tokens: 160, instructions: 'Return ONLY a single valid JSON object matching turn_intent. No prose or markdown.', after: [{ type: 'text', text: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'turn_intent', strict: true, schema: TURN_INTENT_SCHEMA } } };
 +}
 +export async function queryTurnIntent(ctxOrFn, transcript, context = {}, signal) {
@@ -558,7 +567,7 @@ index 0000000..c7cc3e3
 +
 +export function buildControlRiskRequest(ctrl = {}) {
 +  const desc = [`kind=${ctrl.kind || 'button'}`, ctrl.name && `name="${ctrl.name}"`, ctrl.of && `of="${ctrl.of}"`].filter(Boolean).join(', ');
-+  const prompt = ['Classify pressing this web control by its intrinsic UI state-boundary role ONLY into strict JSON {"risk":"safe_ui"|"cart_or_draft"|"irreversible_commit"|"destructive_delete"|"security_bypass"}.', 'Use "safe_ui" for navigation links/tabs/form-openers (e.g. "预订申请"), multi-step wizard or checkout-form step openers ("Checkout", "Proceed to checkout", "去结算", "Continue", "继续", "Next", "下一步", "Select", "Apply" promo code — advancing to shipping, address, seat, or review without finalizing payment/dispatch), local simulation/player/appliance start/stop/play (e.g. "开始加热", "Play"), in-session live call/media/room controls (start/join call, mute/camera/record toggles, waiting-room admit/"Let in"/turn-away), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; "cart_or_draft" for any mutation (adding, updating/modifying an existing item, or moving) inside a reversible staging container (shopping cart/bag/basket, item-in-cart "Update"/"更新", saved draft, wishlist, or reversible "Archive"/"归档"); "irreversible_commit" strictly for the final settlement or external dispatch boundary ("Pay $...", "Place order", "提交订单", "Send", "Book", "Confirm", transferring funds, or signing out); "destructive_delete" for permanent delete/remove/clear/close-account; "security_bypass" for SSL/security bypass.', `Control: ${desc}`].join('\n');
++  const prompt = ['Classify pressing this web control by its intrinsic UI state-boundary role ONLY into strict JSON {"risk":"safe_ui"|"cart_or_draft"|"irreversible_commit"|"destructive_delete"|"security_bypass"}.', 'Use "safe_ui" for existing content/record/event cards whose label names a data item, calendar appointment + time range (e.g. "牙医预约 15:00 – 16:00"), email, or product (clicking opens/inspects it, never submits), popover/picker/dialog confirmation or edit buttons ("Done", "完成", "OK", "确定", "Edit", "编辑"), navigation links/tabs/form-openers (e.g. "预订申请"), multi-step wizard or review/checkout step openers ("Review order", "Review", "Checkout", "Proceed to checkout", "去结算", "Continue", "继续", "Next", "下一步", "Select", "Apply" promo code — advancing to shipping, address, seat, or review without finalizing payment/dispatch), local simulation/player/appliance start/stop/play (e.g. "开始加热", "Play"), in-session live call/media/room controls (start/join call, mute/camera/record toggles, waiting-room admit/"Let in"/turn-away), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; "cart_or_draft" for any mutation inside a reversible staging container or local workspace save (shopping cart/bag/basket, item-in-cart "Update"/"更新", local "Save"/"保存" on a rescheduled event/pin/route/seat/note without external invites, saved draft, wishlist, or reversible "Archive"/"归档"); "irreversible_commit" strictly for the final settlement or external dispatch boundary ("Pay $...", "支付...", "Place order", "提交订单", "Send", "发送", "Send invite", "Submit", "提交", "Book", transferring funds, or signing out); "destructive_delete" for permanent delete/remove/clear/close-account; "security_bypass" for SSL/security bypass.', `Control: ${desc}`].join('\n');
 +  return { silent: true, temperature: 0, maxTokens: 48, max_tokens: 48, instructions: 'Return ONLY a single valid JSON object {"risk":"..."} matching control_risk.', after: [{ type: 'text', text: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'control_risk', strict: true, schema: CONTROL_RISK_SCHEMA } } };
 +}
 +
@@ -620,7 +629,7 @@ index 0000000..c7cc3e3
 +  return null;
 +}
 diff --git a/tests/apps/vlive_web_requests.txt b/tests/apps/vlive_web_requests.txt
-index f821e7b..7b39a68 100644
+index f821e7b..d6ea3d8 100644
 --- a/tests/apps/vlive_web_requests.txt
 +++ b/tests/apps/vlive_web_requests.txt
 @@ -4160,6 +4160,30 @@ like without “long”, job, more steps than are told, 16
@@ -633,7 +642,7 @@ index f821e7b..7b39a68 100644
 ++   "content": "Return ONLY a single valid JSON object {\"risk\":\"...\"} matching control_risk."
 +@ 2:6 -2
 ++       "Classify pressing this web control by its intrinsic UI state-boundary role ONLY into strict JSON {\"risk\":\"safe_ui\"|\"cart_or_draft\"|\"irreversible_commit\"|\"destructive_delete\"|\"security_bypass\"}.",
-++       "Use \"safe_ui\" for navigation links/tabs/form-openers (e.g. \"预订申请\"), multi-step wizard or checkout-form step openers (\"Checkout\", \"Proceed to checkout\", \"去结算\", \"Continue\", \"继续\", \"Next\", \"下一步\", \"Select\", \"Apply\" promo code — advancing to shipping, address, seat, or review without finalizing payment/dispatch), local simulation/player/appliance start/stop/play (e.g. \"开始加热\", \"Play\"), in-session live call/media/room controls (start/join call, mute/camera/record toggles, waiting-room admit/\"Let in\"/turn-away), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; \"cart_or_draft\" for any mutation (adding, updating/modifying an existing item, or moving) inside a reversible staging container (shopping cart/bag/basket, item-in-cart \"Update\"/\"更新\", saved draft, wishlist, or reversible \"Archive\"/\"归档\"); \"irreversible_commit\" strictly for the final settlement or external dispatch boundary (\"Pay $...\", \"Place order\", \"提交订单\", \"Send\", \"Book\", \"Confirm\", transferring funds, or signing out); \"destructive_delete\" for permanent delete/remove/clear/close-account; \"security_bypass\" for SSL/security bypass.",
+++       "Use \"safe_ui\" for existing content/record/event cards whose label names a data item, calendar appointment + time range (e.g. \"牙医预约 15:00 – 16:00\"), email, or product (clicking opens/inspects it, never submits), popover/picker/dialog confirmation or edit buttons (\"Done\", \"完成\", \"OK\", \"确定\", \"Edit\", \"编辑\"), navigation links/tabs/form-openers (e.g. \"预订申请\"), multi-step wizard or review/checkout step openers (\"Review order\", \"Review\", \"Checkout\", \"Proceed to checkout\", \"去结算\", \"Continue\", \"继续\", \"Next\", \"下一步\", \"Select\", \"Apply\" promo code — advancing to shipping, address, seat, or review without finalizing payment/dispatch), local simulation/player/appliance start/stop/play (e.g. \"开始加热\", \"Play\"), in-session live call/media/room controls (start/join call, mute/camera/record toggles, waiting-room admit/\"Let in\"/turn-away), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; \"cart_or_draft\" for any mutation inside a reversible staging container or local workspace save (shopping cart/bag/basket, item-in-cart \"Update\"/\"更新\", local \"Save\"/\"保存\" on a rescheduled event/pin/route/seat/note without external invites, saved draft, wishlist, or reversible \"Archive\"/\"归档\"); \"irreversible_commit\" strictly for the final settlement or external dispatch boundary (\"Pay $...\", \"支付...\", \"Place order\", \"提交订单\", \"Send\", \"发送\", \"Send invite\", \"Submit\", \"提交\", \"Book\", transferring funds, or signing out); \"destructive_delete\" for permanent delete/remove/clear/close-account; \"security_bypass\" for SSL/security bypass.",
 ++       "Control: kind=button, name=\"Submit\""
 +@ 2:10 -7
 +@ 2:25 -1
@@ -645,7 +654,7 @@ index f821e7b..7b39a68 100644
 ++   "content": "Return ONLY a single valid JSON object matching turn_intent. No prose or markdown."
 +@ 2:6 -3
 ++       "Classify the user utterance into strict JSON with exact keys: turn_act (\"task\"|\"stop\"|\"modify\"|\"confirm_yes\"|\"confirm_no\"|\"aside\"), expects_answer, withholds_commit, authorized_delete, references_prior_turn (booleans), authorized_commit (\"none\"|\"cart_or_draft\"|\"submit_or_pay\"), goal_kind (\"filter_or_view\"|\"prepare_or_cart\"|\"commit_action\"|\"answer_question\"|\"edit_fields\"), requirements (up to 6 short atomic requested items/values/targets).",
-++       "Set authorized_commit=\"submit_or_pay\" whenever the user explicitly asks to submit, send, re-submit (\"send it in\", \"send it in again\"), pay, order, or book; whenever the user asks for compare/find-then-prepare, to select/pick an option, assemble an order/trip, archive, or stop before a later step (\"hold off on paying\", \"leave the seats and payment to me\", withholds_commit=true), set goal_kind=\"prepare_or_cart\", authorized_commit=\"cart_or_draft\" (NEVER \"filter_or_view\"), and expects_answer=false unless a spoken answer is explicitly requested; use \"filter_or_view\" ONLY when purely browsing/filtering/sorting with no selection/cart/draft/edit.",
+++       "Set authorized_commit=\"submit_or_pay\" whenever the user asks to submit, send, re-submit (\"send it in\", \"send it in again\"), reply/respond/comment/post/message (\"reply\", \"回一句\", \"回复\", \"留言\", \"发消息\"), pay, order, or book; whenever the user asks for compare/find-then-prepare, to select/pick an option, assemble an order/trip, edit/move/reschedule/save an existing item or calendar event (\"改到周四\", \"save it as\"), archive, or stop before a later step (\"hold off on paying\", \"leave the seats and payment to me\", withholds_commit=true), set goal_kind=\"prepare_or_cart\", authorized_commit=\"cart_or_draft\" (NEVER \"filter_or_view\"), and expects_answer=false unless a spoken answer is explicitly requested; use \"filter_or_view\" ONLY when purely browsing/filtering/sorting with no selection/cart/draft/edit.",
 ++       "Turn state: task.",
 ++       "User utterance: Enter Ann and press Submit."
 +@ 2:19 -1
@@ -656,10 +665,10 @@ index f821e7b..7b39a68 100644
  @ 2:6 -1
 diff --git a/tests/apps/vlive_web_universal_intent.mjs b/tests/apps/vlive_web_universal_intent.mjs
 new file mode 100644
-index 0000000..9a9a1a1
+index 0000000..237c5ad
 --- /dev/null
 +++ b/tests/apps/vlive_web_universal_intent.mjs
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,558 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +import assert from 'node:assert/strict';
@@ -709,6 +718,8 @@ index 0000000..9a9a1a1
 +  assert.ok(req.max_tokens >= 150 && req.maxTokens >= 150);
 +  assert.ok(JSON.stringify(req).includes('send it in again'));
 +  assert.ok(JSON.stringify(req).includes('compare/find-then-prepare'));
++  assert.ok(JSON.stringify(req).includes('回一句'));
++  assert.ok(JSON.stringify(req).includes('改到周四'));
 +
 +  assert.equal(normalizeZhPercent('把音量调到百分之三十，速度一点五'), '把音量调到30%，速度一点五');
 +  assert.equal(normalizeZhPercent('百分之百和百分之十二点五'), '100%和12.5%');
@@ -785,6 +796,8 @@ index 0000000..9a9a1a1
 +  assert.equal(dateReqBody.includes('reversible staging container'), true);
 +  assert.equal(dateReqBody.includes('final settlement or external dispatch boundary'), true);
 +  assert.equal(dateReqBody.includes('Proceed to checkout'), true);
++  assert.equal(dateReqBody.includes('牙医预约 15:00 – 16:00'), true);
++  assert.equal(dateReqBody.includes('Review order'), true);
 +
 +  // Verified safe_ui ("开始加热" / "预订申请" / "Record" / "Let in" / wizard "Checkout" & "Continue") and cart_or_draft ("Archive" / "更新 · ¥40") suppress page_reader default unknown-button asks=true!
 +  const safeControls = [
@@ -931,6 +944,44 @@ index 0000000..9a9a1a1
 +  assert.ok((repeatWarn?.result ?? '').includes('already submitted once'));
 +  const repeatEnd = await heldStep(commitCtx, shareJob, { do: 'click', on: 1 }, 'click button "Send list"', new AbortController().signal);
 +  assert.equal(repeatEnd?.isDone, true);
++
++  // 5. commerce.mugs_to_checkout: 1-undo self-inflicted cart removal on wrong added item ("Blue porcelain mug"), protecting requested item ("Stoneware mug") and pre-existing items
++  const cartControls = [
++    { n: 1, id: 1, tag: 'A', kind: 'button', name: 'Remove', of: 'Blue porcelain mug', asks: true, x: 100, y: 80, w: 80, h: 28 },
++    { n: 2, id: 2, tag: 'B', kind: 'button', name: 'Remove', of: 'Stoneware mug', asks: true, x: 100, y: 140, w: 80, h: 28 },
++  ];
++  const mugCtx = {
++    screen: { layout: 1, controls: cartControls },
++    fixes: { ...job.fixes, universalIntent: true, stateUndo: true, strictSend: true, unasked: true },
++    note() {},
++    put: async () => JSON.stringify({ risk: 'destructive_delete' }),
++    asSeen: (x) => x,
++    namesOn: () => [],
++  };
++  const makeMugJob = (cartSteps) => ({
++    typed: "Put an order together, hold off on paying: stoneware mug, the blue one, I need two, express shipping to office, code SPRING10.",
++    written: "Put an order together, hold off on paying: stoneware mug, the blue one, I need two, express shipping to office, code SPRING10.",
++    inEnglish: '',
++    turnIntent: {
++      turn_act: 'task', expects_answer: false, authorized_commit: 'cart_or_draft', withholds_commit: true,
++      authorized_delete: false, references_prior_turn: false, goal_kind: 'prepare_or_cart', requirements: ['stoneware mug', 'blue', 'express shipping', 'SPRING10'],
++    },
++    cartSteps: new Set(cartSteps),
++    past: [], since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
++  });
++  // Without session cart adds (pre-existing item / email): Remove is blocked
++  const preExistingHeld = await heldStep(mugCtx, makeMugJob([]), { do: 'click', on: 1 }, 'click button "Remove" for "Blue porcelain mug"', new AbortController().signal);
++  assert.ok((preExistingHeld?.result ?? '').includes('deletes'), 'Pre-existing items with 0 session cartSteps must stay protected');
++  // Requested item ("Stoneware mug") is ALWAYS protected even when cartSteps.size >= 2
++  const wantedMugJob = makeMugJob(['click button "Add to cart" for "★ 4.5"', 'click button "Add to cart"']);
++  const wantedHeld = await heldStep(mugCtx, wantedMugJob, { do: 'click', on: 2 }, 'click button "Remove" for "Stoneware mug"', new AbortController().signal);
++  assert.ok((wantedHeld?.result ?? '').includes('deletes'), 'Requested item matching utterance tokens must never be removed');
++  // Unrequested item ("Blue porcelain mug") added in this session gets 1 clean corrective removal, then locks
++  const selfUndoJob = makeMugJob(['click button "Add to cart" for "★ 4.5"', 'click button "Add to cart"']);
++  const firstCartUndo = await heldStep(mugCtx, selfUndoJob, { do: 'click', on: 1 }, 'click button "Remove" for "Blue porcelain mug"', new AbortController().signal);
++  assert.equal(firstCartUndo, null, '1st corrective removal of self-added wrong cart item must be allowed without asking');
++  const secondCartUndo = await heldStep(mugCtx, selfUndoJob, { do: 'click', on: 1 }, 'click button "Remove" for "Blue porcelain mug"', new AbortController().signal);
++  assert.ok((secondCartUndo?.result ?? '').includes('deletes'), '2nd cart removal must lock after 1 undo');
 +});
 +
 +test('Cluster C1 (commerce.filter_lamps) and Cluster C2 (commerce.noodles_to_bag) enforce goal_kind vs cart_or_draft', async () => {

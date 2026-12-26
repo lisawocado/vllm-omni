@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import { bindStateUndo, ensureTurnIntent, findPendingCartControl, inspectUniversalStep, normalizeZhPercent, recordAgentToggleOn } from './universal_intent.mjs';
+import { bindStateUndo, ensureTurnIntent, findPendingCartControl, inspectUniversalStep, normalizeZhPercent, recordAgentToggleOn, tokenizeMixedScript } from './universal_intent.mjs';
 // The check before the last press of a whole browser job. Whatever the page knows itself is compared by code. The model is
 // asked only about what the picture alone shows, one small thing at a time, and never whether the job is done right.
 import { colourOf, editDistance } from '../../lib/text.mjs';
@@ -298,6 +298,15 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
     return { ends: FINISHED, isDone: true };
   }
   if (u?.risk === 'cart_or_draft') (job.cartSteps ??= new Set()).add(said);
+  if (fixes.stateUndo && !job.undoneCartRemove && u?.unaskedDelete && (job.cartSteps?.size ?? 0) > 0 && bare(u.control?.of ?? '')) {
+    const [itemOf, allSaid] = [bare(u.control.of), [job.asSaid, job.typed, job.written, job.inEnglish].filter(Boolean).map(bare).join(' ')];
+    const hasExtraTok = tokenizeMixedScript(itemOf).some((t) => t.script !== 'Number' && t.lower.length >= 2 && !allSaid.includes(t.lower));
+    const missesNamedReq = (u.turnIntent?.requirements ?? []).some((r) => tokenizeMixedScript(bare(r)).some((rt) => rt.script !== 'Number' && rt.lower.length >= 3 && allSaid.includes(rt.lower) && !itemOf.includes(rt.lower)));
+    if (hasExtraTok && (job.cartSteps.size >= 2 || missesNamedReq)) {
+      job.undoneCartRemove = true;
+      Object.assign(u, { risk: 'cart_or_draft', explicitRisk: true, unaskedDelete: false, needsConfirm: false });
+    }
+  }
   if (u?.unaskedDelete) {
     if (fixes.unasked && !job.warned) { job.warned = true; return { result: rep.notAsked(u.control) }; }
     if (fixes.strictSend && !job.waited) return { ends: FINISHED, isDone: true };

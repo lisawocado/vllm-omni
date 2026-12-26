@@ -22,7 +22,7 @@ We deleted every `RegExp` from `apps/vlive/web/tasks/job/universal_intent.mjs` a
 
 - Replaced regex intent rules with `TURN_INTENT_SCHEMA` (`response_format` `json_schema`, `max_tokens: 160`) covering `turn_act`, `goal_kind`, `authorized_commit` (`"none"|"cart_or_draft"|"submit_or_pay"`), `references_prior_turn`, and atomic `requirements`.
 - Built two zero-regex webpage risk layers. Layer-A checks pure DOM attributes in `elementActsByStructure` and `aria-pressed` toggles, while Layer-B `CONTROL_RISK_SCHEMA` separates live-session controls and reversible staging mutations from external commits without `dom_asks` leakage.
-- Added `fixes.stateUndo` allowing at most one corrective `ON -> OFF` checkbox undo on unrequested agent toggles while protecting `requirements` items and locking to one confirmed commit per user turn.
+- Added `fixes.stateUndo` allowing at most one corrective undo on unrequested checkbox toggles or self-added cart items while protecting `requirements` items and locking to one confirmed commit per turn.
 - Filtered decorative `aria-hidden` and presentational `<svg>` thumbnails from `drawing` emission in `page_reader.js` while preserving interactive `<svg>` diagrams and `<canvas>` elements.
 - Normalized Chinese `"百分之"` percentages (`"百分之三十"` to `"30%"`) and rewrote `tokenizeMixedScript` using pure Unicode code-point integer ranges.
 

@@ -233,6 +233,7 @@ function parseAtCoords(said) {
 function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallbackPt = null) {
   const { said = '', result = '', outcome = null } = step ?? {}, lowSaid = said.toLowerCase(), saved = noteKey ? SELECT_NOTES.get(noteKey) : null;
   if (saved?.type === 'select_all') return { did: `I pressed the following keys: ${saved.chord}. All text in the focused field is selected; call action="type" with the full replacement text directly.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'key', keys: [saved.chord] } })}</tool_call>` };
+  if (saved?.type === 'no_goto') return { did: `URL navigation (${saved.act}) is unavailable here; stay on this page and use its visible controls (such as Zoom in/out, tabs, buttons, or markers).`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: saved.act, ...(saved.url && { url: saved.url }) } })}</tool_call>` };
   let [did, args] = ['I waited for the page to change.', { action: 'wait' }];
   if (lowSaid.startsWith('type "')) { const typed = firstQuoted(said); [did, args] = [`I typed '${typed}'.`, { action: 'type', text: typed }]; }
   else if (lowSaid.startsWith('press ')) {
@@ -413,7 +414,12 @@ function decode(role, rawText, ir = {}, ctx = {}) {
       if (allowTell && ans && callArgs.status !== 'failure') return asPlan({ op: 'tell', text: ans, rationale: thought });
       return asPlan({ op: 'done', rationale: ans || thought });
     }
-    return asPlan({ op: 'wait', rationale: thought });
+    if (act === 'goto' || act === 'navigate' || act === 'open_url') {
+      const hist = extractHistory(ir, ctx);
+      if (SELECT_NOTES.size > 128) SELECT_NOTES.clear();
+      SELECT_NOTES.set(`${ir.jobText}|${hist.length}`, { type: 'no_goto', act, url: String(callArgs.url ?? '') });
+    }
+    return asPlan({ op: 'wait', rationale: thought, needsGrounding: true });
   }
 
   const pt = parsePoint(text), viewPt = pt ? normalizePointToView(pt.point, pt.coordSpace, view) : null;

@@ -11,7 +11,7 @@ export const PERSONAL_REFUSAL = 'nothing was done: only the person types a passw
 
 const SENSITIVE_PHRASES = ['password', 'passcode', 'cvv', 'cvc', 'card number', 'security code', 'one time code', 'otp'];
 const NON_TARGET_KINDS = new Set(['scroll area', 'drawing', 'corners']);
-const NOOP_PREFIXES = ['nothing changed', 'nothing was done', 'refused', 'not clicked', 'not pressed', 'not typed', 'not chosen', 'not done yet', 'there is no such'];
+const NOOP_PREFIXES = ['nothing changed', 'nothing was done', 'refused', 'not clicked', 'not pressed', 'not typed', 'not chosen', 'not done yet', 'not told', 'the job asks to be told', 'it could not be reached', 'there is no such'];
 const FALSIFIED_CODES = new Set(['NO_CHANGE', 'REFUSED', 'SELECT_NEEDS_VALUE', 'SCROLL_AT_BOUND']);
 export const ROUTE_PRED_KEYS = new Set(['all', 'any', 'not', 'irKind', 'taskIn', 'languageIn', 'hasDrawing', 'hasCanvas', 'hasSelect', 'hasSlider', 'hasTable', 'hasPostForm', 'pageCaps', 'turnPhase', 'turnPhaseIn', 'stepState', 'minConsecutiveNoops', 'consecutiveNoopsMin', 'minSteps', 'totalStepsMin', 'lastOutcomeCode', 'lastOutcomeIn', 'needsGrounding', 'minControls', 'opIn']);
 const isNonTargetKind = (k = '') => NON_TARGET_KINDS.has(k) || String(k).startsWith('drawn');
@@ -223,11 +223,23 @@ export function isPlanFalsified(p, failed = [], controls = [], view = VIEW_BOX) 
     const fPt = parseAtPoint(said);
     if (p.op === 'click' && vp && fPt && Math.hypot(vp[0] - fPt[0], vp[1] - fPt[1]) <= 16) return true;
     if (p.op === 'scroll' && low.startsWith(p.dy < 0 ? 'scroll up' : 'scroll down')) return true;
+    if (p.op === 'tell') return low.startsWith('tell ') && bare(p.text) === bare(firstQuotedText(said));
     if (p.value !== undefined || p.text) return false;
     if (f?.on != null && tid != null && f.on === tid && (f.do ?? p.op) === p.op) return true;
     const qName = firstQuotedText(said);
     return Boolean(low.startsWith(`${p.op} `) && ctrl?.name && qName && bare(ctrl.name) === bare(qName) && !fPt);
   });
+}
+
+function isTellOnPage(text, ctrls) {
+  const want = bare(text ?? '');
+  if (!want) return false;
+  const page = ` ${bare(ctrls.map((c) => `${c.full ?? c.name ?? ''} ${c.now ?? ''} ${c.value ?? ''}`).join(' '))} `;
+  if (page.includes(` ${want} `)) return true;
+  const toks = want.split(' ').filter(Boolean), nums = toks.filter((t) => [...t].some((c) => c >= '0' && c <= '9'));
+  if (nums.some((n) => !page.includes(` ${n} `))) return false;
+  if (hasCjkCodepoint(want)) { const cjk = [...want].filter(hasCjkCodepoint); return cjk.filter((c) => page.includes(c)).length * 2 >= cjk.length; }
+  return toks.length > 0 && toks.filter((t) => page.includes(` ${t} `)).length * 2 >= toks.length;
 }
 
 export function rankCouncilPlans(plans = [], ir = {}, ctx = {}) {
@@ -249,8 +261,8 @@ export function rankCouncilPlans(plans = [], ir = {}, ctx = {}) {
     const vp = p?.point ? normalizePointToView(p.point, p.coordSpace || 'view', view) : null;
     const tid = p?.targetId ?? (vp ? resolvePointToControl(vp, ctrls).control?.n ?? null : null);
     const onCv = Boolean(vp && ctrls.some((c) => !c.out && (c.kind === 'drawing' || c.kind === 'canvas') && (p.targetId === c.n || (Math.abs(vp[0] - c.x) <= c.w / 2 && Math.abs(vp[1] - c.y) <= c.h / 2))));
-    const isPix = Boolean(p?.pixelGrounder ?? p?.capabilities?.pixelGrounder);
-    const rank = p?.needsGrounding ? 0 : (p?.value !== undefined || (p?.op === 'type' && tid != null) || (!stuck && onCv && isPix)) ? 3 : (p?.op === 'wait' || (vp && tid == null && ctrls.length && !onCv)) ? 1 : 2;
+    const [isPix, ungroundedTell] = [Boolean(p?.pixelGrounder ?? p?.capabilities?.pixelGrounder), p?.op === 'tell' && !isTellOnPage(p.text, ctrls)];
+    const rank = p?.needsGrounding ? 0 : (p?.value !== undefined || (p?.op === 'type' && tid != null) || (!stuck && onCv && isPix)) ? 3 : (p?.op === 'wait' || ungroundedTell || (vp && tid == null && ctrls.length && !onCv)) ? 1 : 2;
     const sig = planSignature(p, ctrls), votes = (counts.get(sig) ?? 0) + 1, score = votes * 10 + rank;
     counts.set(sig, votes);
     if (score > top) [top, best] = [score, p];
