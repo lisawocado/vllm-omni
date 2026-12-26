@@ -432,8 +432,17 @@ test('N=2 cross-dialect planners collaborate via iterate (propose_critique & deb
   const decorativeSvgDomTie = await parallel([symCanvasLeaf, pixDomButtonLeaf], votePlans, { earlyExitWhen: null })(obs);
   assert.equal(decorativeSvgDomTie.targetId, 1, 'decorative SVG elsewhere on page must not override planners[0] on DOM buttons');
 
-  // Empirical falsification + discrete rank 3 (slider value) > rank 2 (DOM tag) > rank 1 (dead whitespace) > rank 0 (needsGrounding)
+  // Empirical falsification + discrete rank 3 (slider value) > rank 2 (DOM tag) > rank 1 (dead whitespace / wait) > rank 0 (needsGrounding)
   assert.equal(isPlanFalsified(asPlan({ op: 'click', point: [342, 189] }), [{ said: 'click the free place at 340,187', result: 'nothing changed' }], controls), true);
+  assert.equal(isPlanFalsified(asPlan({ op: 'wait' }), [{ said: 'wait', result: 'nothing changed' }], controls), true, 'wait -> NO_CHANGE must falsify repeated static wait');
+  assert.equal(isPlanFalsified(asPlan({ op: 'wait' }), [{ said: 'wait', result: 'the page changed while waiting: "75°C"' }], controls), false, 'ticking liveWatch wait must stay unfalsified');
+  const helpControls = [thing(1, 'button', '家庭版：和家人一起用', { x: 320, y: 240, w: 220, h: 36 })];
+  const hoverLink = decodeRole('molmoweb2', 'planner', 'Open result.\n<tool_call>{"name":"computer_use","arguments":{"action":"mouse_move","coordinates":[500,500]}}</tool_call>', { controls: helpControls });
+  assert.equal(hoverLink.op, 'click');
+  assert.equal(hoverLink.targetId, 1, 'mouse_move + coordinates on interactive control must activate control');
+  const namedClickFallback = decodeRole('molmoweb2', 'planner', 'Search returned one result: "家庭版：和家人一起用". Click it.\n<tool_call>{"name":"computer_use","arguments":{"action":"left_click"}}</tool_call>', { controls: helpControls });
+  assert.equal(namedClickFallback.op, 'click');
+  assert.equal(namedClickFallback.targetId, 1);
   const stuckBalloonCtx = { formattedMoment: 'The job: Recolor\n\nSteps so far:\n- Try fill. So: 2 times: click the free place at 320,300 (nothing changed)\n\nWhat can be seen now:\nA. button "Fill"' };
   assert.equal(deriveRoutingContext(obs, stuckBalloonCtx).stepState.consecutiveNoops, 2, '"2 times:" collapsed noop must count as 2 noops');
   assert.equal(deriveRoutingContext(obs, { formattedMoment: 'Steps so far:\n- click A (not clicked again: it is on already)\n\nWhat can be seen' }).stepState.consecutiveNoops, 1);
@@ -465,6 +474,17 @@ test('N=2 cross-dialect planners collaborate via iterate (propose_critique & deb
   });
   assert.deepEqual(kvTurn2.messages.slice(0, 3), kvTurn1.messages.slice(0, 3), 'messages[0..2] must stay bit-for-bit immutable after Desk lamps scrolls away');
   assert.match(kvTurn2.messages[3].content, /\(158\.0, 197\.0\)/, 'frozen turn 0 must keep (158.0, 197.0) instead of mutating to (320.0, 240.0)');
+
+  // #298 Causal Chronology across mid-job user change: Turn 0 order stays immutable ("Martin"), and "Julia" appears at the exact chronological turn where changed!
+  encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Martin', controls: kvPage1Controls, screenshotUrl: 'data:t0' }), { formattedMoment: 'The job: Send my reading list to Martin\n\nSteps so far:\nnone\n\nWhat can be seen now:\nA. button' });
+  const martinTurn1 = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Martin', controls: kvPage1Controls, screenshotUrl: 'data:t1' }), { formattedMoment: 'The job: Send my reading list to Martin\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
+  const juliaChangeTurn = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Julia', controls: kvPage1Controls, screenshotUrl: 'data:t2' }), { formattedMoment: 'The job: Send my reading list to Julia\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
+  assert.equal(juliaChangeTurn.messages[1].content, martinTurn1.messages[1].content, 'Turn 0 user order must never be retroactively rewritten on mid-job change');
+  assert.match(juliaChangeTurn.messages.at(-1).content[1].text, /Updated user request: Send my reading list to Julia/, 'mid-job change must surface chronologically on the turn where changed');
+  const juliaAfterStep = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Julia', controls: kvPage1Controls, screenshotUrl: 'data:t3' }), { formattedMoment: 'The job: Send my reading list to Julia\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n- Switch recipient. So: type "Julia" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
+  assert.equal(juliaAfterStep.messages[1].content, 'Send my reading list to Martin');
+  assert.match(juliaAfterStep.messages[3].content, /Updated user request: Send my reading list to Julia/, 'Updated user request stays frozen at its exact historical turn');
+
   assert.equal(adapterCapabilities('molmoweb2').actionFirst, false);
   assert.equal(adapterCapabilities('openai_json').actionFirst, true);
   assert.equal(adapterCapabilities('minicpm_o').actionFirst, true);

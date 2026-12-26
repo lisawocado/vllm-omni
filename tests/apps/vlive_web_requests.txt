@@ -4191,8 +4191,8 @@ like squares, which one, nothing before
 @ 1:1 -43
 +   "content": "Return ONLY a single valid JSON object {\"risk\":\"...\"} matching control_risk."
 @ 2:6 -2
-+       "Classify pressing this web control by its intrinsic UI role ONLY into strict JSON {\"risk\":\"safe_ui\"|\"cart_or_draft\"|\"irreversible_commit\"|\"destructive_delete\"|\"security_bypass\"}.",
-+       "Use \"safe_ui\" for navigation links/tabs/form-openers (e.g. \"预订申请\"), local simulation/player/appliance start/stop/play (e.g. \"开始加热\", \"Play\"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; \"cart_or_draft\" for add-to-cart/bag/basket, save-draft, or reversible \"Archive\"/\"归档\" moves; \"irreversible_commit\" ONLY for final submit/pay/place-order/send-message/book/transfer/sign-out; \"destructive_delete\" for delete/remove/clear/close-account; \"security_bypass\" for SSL/security bypass.",
++       "Classify pressing this web control by its intrinsic UI state-boundary role ONLY into strict JSON {\"risk\":\"safe_ui\"|\"cart_or_draft\"|\"irreversible_commit\"|\"destructive_delete\"|\"security_bypass\"}.",
++       "Use \"safe_ui\" for navigation links/tabs/form-openers (e.g. \"预订申请\"), local simulation/player/appliance start/stop/play (e.g. \"开始加热\", \"Play\"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; \"cart_or_draft\" for any mutation (adding, updating/modifying an existing item, or moving) inside a reversible staging container (shopping cart/bag/basket, item-in-cart \"Update\"/\"更新\", saved draft, wishlist, or reversible \"Archive\"/\"归档\"); \"irreversible_commit\" strictly for crossing an external or finalized transaction boundary (placing/paying an order, sending an external message, submitting an application/booking, transferring funds, or signing out); \"destructive_delete\" for permanent delete/remove/clear/close-account; \"security_bypass\" for SSL/security bypass.",
 +       "Control: kind=button, name=\"Submit\""
 @ 2:10 -7
 @ 2:25 -1

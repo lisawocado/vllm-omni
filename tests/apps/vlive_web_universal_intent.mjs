@@ -111,12 +111,15 @@ test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle naviga
   assert.equal(dateReqBody.includes('send it in again'), false);
   assert.equal(dateReqBody.includes('开始加热'), true);
   assert.equal(dateReqBody.includes('Archive'), true);
+  assert.equal(dateReqBody.includes('reversible staging container'), true);
+  assert.equal(dateReqBody.includes('external or finalized transaction boundary'), true);
 
-  // Verified safe_ui ("开始加热" / "预订申请") and cart_or_draft ("Archive") suppress page_reader default unknown-button asks=true!
+  // Verified safe_ui ("开始加热" / "预订申请") and cart_or_draft ("Archive" / "更新 · ¥40") suppress page_reader default unknown-button asks=true!
   const safeControls = [
     { n: 1, id: 1, tag: 'A', kind: 'link', name: '预订申请', href: '/apply', asks: true, x: 80, y: 40, w: 90, h: 28 },
     { n: 2, id: 2, tag: 'B', kind: 'button', name: '开始加热', asks: true, x: 180, y: 40, w: 90, h: 28 },
     { n: 3, id: 3, tag: 'C', kind: 'button', name: 'Archive', asks: true, x: 280, y: 40, w: 90, h: 28 },
+    { n: 4, id: 4, tag: 'D', kind: 'button', name: '更新 · ¥40', asks: true, x: 380, y: 40, w: 100, h: 28 },
   ];
   const safeJob = {
     typed: 'Book three nights, hold off on final submit',
@@ -132,13 +135,17 @@ test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle naviga
     screen: { layout: 1, controls: safeControls },
     fixes: { ...job.fixes, universalIntent: true, stateUndo: true },
     note() {},
-    put: async (r) => JSON.stringify({ risk: JSON.stringify(r).includes('Archive') ? 'cart_or_draft' : 'safe_ui' }),
+    put: async (r) => {
+      const s = JSON.stringify(r);
+      return JSON.stringify({ risk: s.includes('Archive') || s.includes('更新') ? 'cart_or_draft' : 'safe_ui' });
+    },
     asSeen: (x) => x,
     namesOn: () => [],
   };
   assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 1 }, 'click link "预订申请"', new AbortController().signal), null);
   assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 2 }, 'click button "开始加热"', new AbortController().signal), null);
   assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 3 }, 'click button "Archive"', new AbortController().signal), null);
+  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 4 }, 'click button "更新 · ¥40"', new AbortController().signal), null);
   let bsCalls = 0;
   const bsHeld = await heldStep({ ...safeCtx, put: async () => { bsCalls += 1; return ''; } }, safeJob, { do: 'key', key: 'Backspace' }, 'press Backspace', new AbortController().signal);
   assert.equal(bsHeld, null, 'Unfocused Backspace with 0 marked items must not trigger needless_asks');

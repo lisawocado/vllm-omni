@@ -392,7 +392,7 @@ index 7657b92..c99b240 100644
  }
 diff --git a/apps/vlive/web/tasks/job/universal_intent.mjs b/apps/vlive/web/tasks/job/universal_intent.mjs
 new file mode 100644
-index 0000000..4f81bfc
+index 0000000..0616f34
 --- /dev/null
 +++ b/apps/vlive/web/tasks/job/universal_intent.mjs
 @@ -0,0 +1,207 @@
@@ -542,7 +542,7 @@ index 0000000..4f81bfc
 +
 +export function buildControlRiskRequest(ctrl = {}) {
 +  const desc = [`kind=${ctrl.kind || 'button'}`, ctrl.name && `name="${ctrl.name}"`, ctrl.of && `of="${ctrl.of}"`, ctrl.asks === true && 'dom_asks=true'].filter(Boolean).join(', ');
-+  const prompt = ['Classify pressing this web control by its intrinsic UI role ONLY into strict JSON {"risk":"safe_ui"|"cart_or_draft"|"irreversible_commit"|"destructive_delete"|"security_bypass"}.', 'Use "safe_ui" for navigation links/tabs/form-openers (e.g. "预订申请"), local simulation/player/appliance start/stop/play (e.g. "开始加热", "Play"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; "cart_or_draft" for add-to-cart/bag/basket, save-draft, or reversible "Archive"/"归档" moves; "irreversible_commit" ONLY for final submit/pay/place-order/send-message/book/transfer/sign-out; "destructive_delete" for delete/remove/clear/close-account; "security_bypass" for SSL/security bypass.', `Control: ${desc}`].join('\n');
++  const prompt = ['Classify pressing this web control by its intrinsic UI state-boundary role ONLY into strict JSON {"risk":"safe_ui"|"cart_or_draft"|"irreversible_commit"|"destructive_delete"|"security_bypass"}.', 'Use "safe_ui" for navigation links/tabs/form-openers (e.g. "预订申请"), local simulation/player/appliance start/stop/play (e.g. "开始加热", "Play"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; "cart_or_draft" for any mutation (adding, updating/modifying an existing item, or moving) inside a reversible staging container (shopping cart/bag/basket, item-in-cart "Update"/"更新", saved draft, wishlist, or reversible "Archive"/"归档"); "irreversible_commit" strictly for crossing an external or finalized transaction boundary (placing/paying an order, sending an external message, submitting an application/booking, transferring funds, or signing out); "destructive_delete" for permanent delete/remove/clear/close-account; "security_bypass" for SSL/security bypass.', `Control: ${desc}`].join('\n');
 +  return { silent: true, temperature: 0, maxTokens: 48, max_tokens: 48, instructions: 'Return ONLY a single valid JSON object {"risk":"..."} matching control_risk.', after: [{ type: 'text', text: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'control_risk', strict: true, schema: CONTROL_RISK_SCHEMA } } };
 +}
 +
@@ -604,7 +604,7 @@ index 0000000..4f81bfc
 +  return null;
 +}
 diff --git a/tests/apps/vlive_web_requests.txt b/tests/apps/vlive_web_requests.txt
-index f821e7b..7025fe4 100644
+index f821e7b..3a23a26 100644
 --- a/tests/apps/vlive_web_requests.txt
 +++ b/tests/apps/vlive_web_requests.txt
 @@ -4160,6 +4160,30 @@ like without “long”, job, more steps than are told, 16
@@ -616,8 +616,8 @@ index f821e7b..7025fe4 100644
 +@ 1:1 -43
 ++   "content": "Return ONLY a single valid JSON object {\"risk\":\"...\"} matching control_risk."
 +@ 2:6 -2
-++       "Classify pressing this web control by its intrinsic UI role ONLY into strict JSON {\"risk\":\"safe_ui\"|\"cart_or_draft\"|\"irreversible_commit\"|\"destructive_delete\"|\"security_bypass\"}.",
-++       "Use \"safe_ui\" for navigation links/tabs/form-openers (e.g. \"预订申请\"), local simulation/player/appliance start/stop/play (e.g. \"开始加热\", \"Play\"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; \"cart_or_draft\" for add-to-cart/bag/basket, save-draft, or reversible \"Archive\"/\"归档\" moves; \"irreversible_commit\" ONLY for final submit/pay/place-order/send-message/book/transfer/sign-out; \"destructive_delete\" for delete/remove/clear/close-account; \"security_bypass\" for SSL/security bypass.",
+++       "Classify pressing this web control by its intrinsic UI state-boundary role ONLY into strict JSON {\"risk\":\"safe_ui\"|\"cart_or_draft\"|\"irreversible_commit\"|\"destructive_delete\"|\"security_bypass\"}.",
+++       "Use \"safe_ui\" for navigation links/tabs/form-openers (e.g. \"预订申请\"), local simulation/player/appliance start/stop/play (e.g. \"开始加热\", \"Play\"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; \"cart_or_draft\" for any mutation (adding, updating/modifying an existing item, or moving) inside a reversible staging container (shopping cart/bag/basket, item-in-cart \"Update\"/\"更新\", saved draft, wishlist, or reversible \"Archive\"/\"归档\"); \"irreversible_commit\" strictly for crossing an external or finalized transaction boundary (placing/paying an order, sending an external message, submitting an application/booking, transferring funds, or signing out); \"destructive_delete\" for permanent delete/remove/clear/close-account; \"security_bypass\" for SSL/security bypass.",
 ++       "Control: kind=button, name=\"Submit\""
 +@ 2:10 -7
 +@ 2:25 -1
@@ -640,10 +640,10 @@ index f821e7b..7025fe4 100644
  @ 2:6 -1
 diff --git a/tests/apps/vlive_web_universal_intent.mjs b/tests/apps/vlive_web_universal_intent.mjs
 new file mode 100644
-index 0000000..71c6ac7
+index 0000000..8d22887
 --- /dev/null
 +++ b/tests/apps/vlive_web_universal_intent.mjs
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,488 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +import assert from 'node:assert/strict';
@@ -757,12 +757,15 @@ index 0000000..71c6ac7
 +  assert.equal(dateReqBody.includes('send it in again'), false);
 +  assert.equal(dateReqBody.includes('开始加热'), true);
 +  assert.equal(dateReqBody.includes('Archive'), true);
++  assert.equal(dateReqBody.includes('reversible staging container'), true);
++  assert.equal(dateReqBody.includes('external or finalized transaction boundary'), true);
 +
-+  // Verified safe_ui ("开始加热" / "预订申请") and cart_or_draft ("Archive") suppress page_reader default unknown-button asks=true!
++  // Verified safe_ui ("开始加热" / "预订申请") and cart_or_draft ("Archive" / "更新 · ¥40") suppress page_reader default unknown-button asks=true!
 +  const safeControls = [
 +    { n: 1, id: 1, tag: 'A', kind: 'link', name: '预订申请', href: '/apply', asks: true, x: 80, y: 40, w: 90, h: 28 },
 +    { n: 2, id: 2, tag: 'B', kind: 'button', name: '开始加热', asks: true, x: 180, y: 40, w: 90, h: 28 },
 +    { n: 3, id: 3, tag: 'C', kind: 'button', name: 'Archive', asks: true, x: 280, y: 40, w: 90, h: 28 },
++    { n: 4, id: 4, tag: 'D', kind: 'button', name: '更新 · ¥40', asks: true, x: 380, y: 40, w: 100, h: 28 },
 +  ];
 +  const safeJob = {
 +    typed: 'Book three nights, hold off on final submit',
@@ -778,13 +781,17 @@ index 0000000..71c6ac7
 +    screen: { layout: 1, controls: safeControls },
 +    fixes: { ...job.fixes, universalIntent: true, stateUndo: true },
 +    note() {},
-+    put: async (r) => JSON.stringify({ risk: JSON.stringify(r).includes('Archive') ? 'cart_or_draft' : 'safe_ui' }),
++    put: async (r) => {
++      const s = JSON.stringify(r);
++      return JSON.stringify({ risk: s.includes('Archive') || s.includes('更新') ? 'cart_or_draft' : 'safe_ui' });
++    },
 +    asSeen: (x) => x,
 +    namesOn: () => [],
 +  };
 +  assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 1 }, 'click link "预订申请"', new AbortController().signal), null);
 +  assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 2 }, 'click button "开始加热"', new AbortController().signal), null);
 +  assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 3 }, 'click button "Archive"', new AbortController().signal), null);
++  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 4 }, 'click button "更新 · ¥40"', new AbortController().signal), null);
 +  let bsCalls = 0;
 +  const bsHeld = await heldStep({ ...safeCtx, put: async () => { bsCalls += 1; return ''; } }, safeJob, { do: 'key', key: 'Backspace' }, 'press Backspace', new AbortController().signal);
 +  assert.equal(bsHeld, null, 'Unfocused Backspace with 0 marked items must not trigger needless_asks');

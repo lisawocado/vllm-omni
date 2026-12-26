@@ -266,7 +266,7 @@ diff -ruN a/apps/vlive/web/models/index.mjs b/apps/vlive/web/models/index.mjs
 diff -ruN a/apps/vlive/web/models/ir.mjs b/apps/vlive/web/models/ir.mjs
 --- a/apps/vlive/web/models/ir.mjs
 +++ b/apps/vlive/web/models/ir.mjs
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,301 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +
@@ -488,6 +488,7 @@ diff -ruN a/apps/vlive/web/models/ir.mjs b/apps/vlive/web/models/ir.mjs
 +  const ctrl = tid != null ? controls.find((c) => c.n === tid) : null;
 +  return failed.some((f) => {
 +    const [said, low] = [String(f?.said ?? ''), String(f?.said ?? '').toLowerCase()];
++    if (p.op === 'wait' && (low === 'wait' || f?.do === 'wait' || (f?.do === 'scroll' && Math.abs(Number(f?.dy)) < 1)) && outcomeCodeOf(f) === 'NO_CHANGE') return true;
 +    const fPt = parseAtPoint(said);
 +    if (p.op === 'click' && vp && fPt && Math.hypot(vp[0] - fPt[0], vp[1] - fPt[1]) <= 16) return true;
 +    if (p.op === 'scroll' && low.startsWith(p.dy < 0 ? 'scroll up' : 'scroll down')) return true;
@@ -518,7 +519,7 @@ diff -ruN a/apps/vlive/web/models/ir.mjs b/apps/vlive/web/models/ir.mjs
 +    const tid = p?.targetId ?? (vp ? resolvePointToControl(vp, ctrls).control?.n ?? null : null);
 +    const onCv = Boolean(vp && ctrls.some((c) => !c.out && (c.kind === 'drawing' || c.kind === 'canvas') && (p.targetId === c.n || (Math.abs(vp[0] - c.x) <= c.w / 2 && Math.abs(vp[1] - c.y) <= c.h / 2))));
 +    const isPix = Boolean(p?.pixelGrounder ?? p?.capabilities?.pixelGrounder);
-+    const rank = p?.needsGrounding ? 0 : (p?.value !== undefined || (p?.op === 'type' && tid != null) || (!stuck && onCv && isPix)) ? 3 : (vp && tid == null && ctrls.length && !onCv) ? 1 : 2;
++    const rank = p?.needsGrounding ? 0 : (p?.value !== undefined || (p?.op === 'type' && tid != null) || (!stuck && onCv && isPix)) ? 3 : (p?.op === 'wait' || (vp && tid == null && ctrls.length && !onCv)) ? 1 : 2;
 +    const sig = planSignature(p, ctrls), votes = (counts.get(sig) ?? 0) + 1, score = votes * 10 + rank;
 +    counts.set(sig, votes);
 +    if (score > top) [top, best] = [score, p];
@@ -570,7 +571,7 @@ diff -ruN a/apps/vlive/web/models/ir.mjs b/apps/vlive/web/models/ir.mjs
 diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb2.mjs
 --- a/apps/vlive/web/models/molmoweb2.mjs
 +++ b/apps/vlive/web/models/molmoweb2.mjs
-@@ -0,0 +1,444 @@
+@@ -0,0 +1,445 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +
@@ -579,18 +580,15 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +import { asIntent, asPlan, asSpeech, asVerify, isSensitiveControl, normalizePointToView, PERSONAL_REFUSAL, resolvePointToControl, VIEW_BOX } from './ir.mjs';
 +
 +const NEXT_TURN = 'Here is the next screenshot. Think about what to do next.';
-+const CLICK_ACTS = new Set(['click', 'left_click', 'right_click', 'double_click', 'triple_click']);
++const [CLICK_ACTS, MOVE_ACTS] = [new Set(['click', 'left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'tap']), new Set(['mouse_move', 'move', 'hover', 'cursor_move'])];
 +const TYPABLE_KINDS = new Set(['text field', 'number field', 'date field', 'time field', 'search field', 'field', 'dropdown', 'list', 'slider']);
 +const SELECT_ALL_CHORDS = new Set(['control+a', 'ctrl+a', 'controlormeta+a', 'meta+a', 'cmd+a', 'command+a']);
 +const PLACEHOLDER_OPTS = new Set(['', 'nothing', 'select', 'select...', 'select…', 'choose', 'choose...', 'choose…', '请选择']);
 +const SEARCH_TERMS = ['search', 'query', 'find', 'filter', '搜索', '查找', '筛选'];
 +const LEAD_VERBS = ['click ', 'press ', 'tap ', 'select ', 'open ', 'type ', 'scroll ', 'find '];
-+const KEYS = {
-+  enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete',
-+  up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight',
-+  home: 'Home', end: 'End', pageup: 'PageUp', page_up: 'PageUp', pgup: 'PageUp', pagedown: 'PageDown', page_down: 'PageDown', pgdn: 'PageDown', space: 'Space', ' ': 'Space',
-+};
++const KEYS = { enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight', home: 'Home', end: 'End', pageup: 'PageUp', page_up: 'PageUp', pgup: 'PageUp', pagedown: 'PageDown', page_down: 'PageDown', pgdn: 'PageDown', space: 'Space', ' ': 'Space' };
 +const [SELECT_NOTES, HIST_MEM, TURN_MEM, LAST_PT] = [new Map(), new Map(), new Map(), new Map()];
++let [activeSession, lastHist] = [null, null];
 +
 +function collapseSpaces(raw) {
 +  let [out, sp] = ['', true];
@@ -744,7 +742,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +
 +function stitchHistory(key, out, isCut) {
 +  if (!key) return out;
-+  const prev = isCut ? HIST_MEM.get(key) : null;
++  const prev = isCut ? (HIST_MEM.get(key) ?? lastHist) : null;
 +  let merged = out;
 +  if (prev?.length && out.length) {
 +    for (let s = Math.max(0, prev.length - out.length - 2); s < prev.length; s += 1) {
@@ -755,7 +753,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +    }
 +  }
 +  if (HIST_MEM.size >= 16 && !HIST_MEM.has(key)) HIST_MEM.delete(HIST_MEM.keys().next().value);
-+  HIST_MEM.set(key, merged);
++  HIST_MEM.set(key, merged); lastHist = merged;
 +  return merged;
 +}
 +
@@ -764,7 +762,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  const fm = String(ctx?.formattedMoment ?? ''), i = fm.indexOf('Steps so far'), j = fm.indexOf('\n\nWhat can be seen');
 +  if (i === -1 || j <= i) return [];
 +  const nl = fm.indexOf('\n', i), head = fm.slice(i, nl), block = fm.slice(nl + 1, j).trim();
-+  if (!block || block === 'none') { if (ir.jobText) { HIST_MEM.delete(ir.jobText); TURN_MEM.delete(ir.jobText); } return []; }
++  if (!block || block === 'none') { if (ir.jobText) { HIST_MEM.delete(ir.jobText); TURN_MEM.delete(ir.jobText); } activeSession = null; lastHist = null; return []; }
 +  const out = [];
 +  for (const rawLine of block.split('\n')) {
 +    const t = rawLine.trim();
@@ -790,35 +788,22 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +}
 +
 +function parseAtCoords(said) {
-+  const idx = said.lastIndexOf(' at ');
-+  if (idx === -1) return null;
-+  const parts = said.slice(idx + 4).split(',');
++  const idx = said.lastIndexOf(' at '), parts = idx === -1 ? [] : said.slice(idx + 4).split(',');
 +  if (parts.length < 2) return null;
 +  const [x, y] = [Number(parts[0].trim()), Number(parts[1].trim().split(' ')[0])];
 +  return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
 +}
 +
 +function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallbackPt = null) {
-+  const { said = '', result = '', outcome = null } = step ?? {}, lowSaid = said.toLowerCase();
-+  const saved = noteKey ? SELECT_NOTES.get(noteKey) : null;
-+  if (saved?.type === 'select_all') {
-+    return {
-+      did: `I pressed the following keys: ${saved.chord}. All text in the focused field is selected; call action="type" with the full replacement text directly.`,
-+      answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'key', keys: [saved.chord] } })}</tool_call>`,
-+    };
-+  }
++  const { said = '', result = '', outcome = null } = step ?? {}, lowSaid = said.toLowerCase(), saved = noteKey ? SELECT_NOTES.get(noteKey) : null;
++  if (saved?.type === 'select_all') return { did: `I pressed the following keys: ${saved.chord}. All text in the focused field is selected; call action="type" with the full replacement text directly.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'key', keys: [saved.chord] } })}</tool_call>` };
 +  let [did, args] = ['I waited for the page to change.', { action: 'wait' }];
-+  if (lowSaid.startsWith('type "')) {
-+    const typed = firstQuoted(said);
-+    [did, args] = [`I typed '${typed}'.`, { action: 'type', text: typed }];
-+  } else if (lowSaid.startsWith('press ')) {
-+    const k = said.slice(6).trim();
-+    const extra = SELECT_ALL_CHORDS.has(k.toLowerCase()) || outcome?.code === 'MODIFIER_SELECT_ALL' ? ' All text in the focused field is selected; call action="type" with the full replacement text directly.' : '';
++  if (lowSaid.startsWith('type "')) { const typed = firstQuoted(said); [did, args] = [`I typed '${typed}'.`, { action: 'type', text: typed }]; }
++  else if (lowSaid.startsWith('press ')) {
++    const k = said.slice(6).trim(), extra = SELECT_ALL_CHORDS.has(k.toLowerCase()) || outcome?.code === 'MODIFIER_SELECT_ALL' ? ' All text in the focused field is selected; call action="type" with the full replacement text directly.' : '';
 +    [did, args] = [`I pressed the following keys: ${k}.${extra}`, { action: 'key', keys: [k] }];
-+  } else if (lowSaid.startsWith('scroll ')) {
-+    const up = lowSaid.startsWith('scroll up');
-+    [did, args] = [`I scrolled ${up ? 'up' : 'down'}.`, { action: 'scroll', pixels: up ? 400 : -400 }];
-+  } else if (lowSaid.startsWith('click ')) {
++  } else if (lowSaid.startsWith('scroll ')) { const up = lowSaid.startsWith('scroll up'); [did, args] = [`I scrolled ${up ? 'up' : 'down'}.`, { action: 'scroll', pixels: up ? 400 : -400 }]; }
++  else if (lowSaid.startsWith('click ')) {
 +    const named = firstQuoted(said).toLowerCase(), hit = named ? controls.find((c) => String(c.name ?? '').toLowerCase() === named) : null;
 +    const [vx, vy] = parseAtCoords(said) ?? (hit ? [Math.round(hit.x), Math.round(hit.y)] : (fallbackPt ?? [320, 240]));
 +    const [gx, gy] = [Math.round((vx / view.width) * 1000), Math.round((vy / view.height) * 1000)];
@@ -834,15 +819,26 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  return { did, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: args })}</tool_call>` };
 +}
 +
-+function freezeTurns(key, hist, controls, view) {
-+  let slot = key ? TURN_MEM.get(key) : null;
-+  if (key && !slot) { if (TURN_MEM.size >= 16) TURN_MEM.delete(TURN_MEM.keys().next().value); slot = []; TURN_MEM.set(key, slot); }
-+  const lastPt = key ? LAST_PT.get(key) : null;
++function resolveSession(order, hist) {
++  const sig0 = hist.length ? `${hist[0].said ?? ''}\0${hist[0].result ?? ''}` : '', fresh = () => ({ turn0Order: order, activeOrder: order, notes: new Map(), slot: [] });
++  const save = (k, v) => { if (k) { if (TURN_MEM.size >= 16 && !TURN_MEM.has(k)) TURN_MEM.delete(TURN_MEM.keys().next().value); TURN_MEM.set(k, v); } return v; };
++  if (!hist.length) { activeSession = save(order, fresh()); return activeSession; }
++  let s = order ? TURN_MEM.get(order) : null;
++  if (s && s.slot.length && s.slot[0].sig !== sig0) s = null;
++  if (!s) { const match = activeSession?.slot[0]?.sig === sig0 ? activeSession : [...TURN_MEM.values()].find((v) => v?.slot?.[0]?.sig === sig0); if (match) s = save(order, match); }
++  if (!s) s = save(order, fresh());
++  if (order && order !== s.activeOrder) { s.activeOrder = order; s.notes.set(hist.length, order); }
++  activeSession = s; return s;
++}
++
++function freezeTurns(sess, key, hist, controls, view) {
++  const [slot, lastPt] = [sess.slot, (key && LAST_PT.get(key)) || LAST_PT.get(sess.turn0Order) || null];
 +  return hist.map((s, idx) => {
 +    const sig = `${s.said ?? ''}\0${s.result ?? ''}`;
-+    if (slot?.[idx]?.sig === sig) return slot[idx].turn;
-+    const turn = Object.freeze(stepToTurn(s, controls, view, `${key}|${idx}`, idx === hist.length - 1 ? lastPt : null));
-+    if (slot) { if (slot.length > idx) slot.length = idx; slot[idx] = { sig, turn }; }
++    if (slot[idx]?.sig === sig) return slot[idx].turn;
++    const turn = Object.freeze(stepToTurn(s, controls, view, `${sess.turn0Order}|${idx}`, idx === hist.length - 1 ? lastPt : null));
++    if (slot.length > idx) slot.length = idx;
++    slot[idx] = { sig, turn };
 +    return turn;
 +  });
 +}
@@ -865,16 +861,16 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  const notes = (ir.critiques ?? []).length ? `\nHint: ${ir.critiques.flatMap((c) => c.issues).join('; ')}` : '';
 +  const [hint, hist] = [`${peers}${notes}`, role === 'planner' ? extractHistory(ir, ctx) : []];
 +  if (!hist.length) {
-+    if (ir.jobText) TURN_MEM.delete(ir.jobText);
++    if (role === 'planner') resolveSession(order, []);
 +    return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 600 };
 +  }
-+  const steps = freezeTurns(ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
-+  const turns = steps.map((st, idx) => ({ user: idx === 0 ? order : `${steps[idx - 1].did}\n${NEXT_TURN}`, answer: st.answer }));
++  const sess = resolveSession(order, hist), steps = freezeTurns(sess, ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
++  const noteAt = (k) => (sess.notes.has(k) ? `\nUpdated user request: ${sess.notes.get(k)}` : '');
++  const asLow = String(ir.asSaid ?? '').toLowerCase();
++  const tailNote = noteAt(hist.length) || (!sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : '');
++  const turns = steps.map((st, idx) => ({ user: idx === 0 ? sess.turn0Order : `${steps[idx - 1].did}${noteAt(idx)}\n${NEXT_TURN}`, answer: st.answer }));
 +  const trimmed = turns.length > 61 ? [turns[0], ...turns.slice(-60)] : turns;
-+  return {
-+    model, temperature: 0, max_tokens: ctx.maxTokens ?? 600,
-+    messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${hint}\n${NEXT_TURN}` }] }],
-+  };
++  return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 600, messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${tailNote}${hint}\n${NEXT_TURN}` }] }] };
 +}
 +
 +function lastClickedDropdown(hist, controls) {
@@ -908,14 +904,19 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  return { control: sole, sensitive: isSensitiveControl(sole) };
 +}
 +
-+function resolveClickOrDropdown(viewPt, hit, ir, thought) {
-+  if (!viewPt) return asPlan({ op: 'wait', rationale: thought, needsGrounding: true });
-+  if (!hit.sensitive && hit.control?.kind === 'dropdown' && !String(hit.control.now ?? '').startsWith('switched off')) {
-+    const { options, chosen } = getDropdownInfo(hit.control);
-+    const matched = pickUniqueOption(options, chosen, thought) ?? pickUniqueOption(options, chosen, ir.jobText);
-+    if (matched) return asPlan({ op: 'type', targetId: hit.control.n, point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view', text: matched, rationale: thought });
++function resolveClickOrDropdown(viewPt, hit, ir, thought, hintName = '') {
++  let [pt, h] = [viewPt, hit];
++  if (!pt) {
++    const q = norm(hintName || firstQuoted(thought)), matches = q ? (ir.controls ?? []).filter((c) => c.n > 0 && !c.out && norm(c.name) === q) : [];
++    if (matches.length === 1) [pt, h] = [[matches[0].x, matches[0].y], { control: matches[0], sensitive: isSensitiveControl(matches[0]) }];
 +  }
-+  return asPlan({ op: 'click', targetId: hit.control?.n ?? null, point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view', rationale: thought, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
++  if (!pt) return asPlan({ op: 'wait', rationale: thought, needsGrounding: true });
++  if (!h.sensitive && h.control?.kind === 'dropdown' && !String(h.control.now ?? '').startsWith('switched off')) {
++    const { options, chosen } = getDropdownInfo(h.control);
++    const matched = pickUniqueOption(options, chosen, thought) ?? pickUniqueOption(options, chosen, ir.jobText);
++    if (matched) return asPlan({ op: 'type', targetId: h.control.n, point: [Math.round(pt[0]), Math.round(pt[1])], coordSpace: 'view', text: matched, rationale: thought });
++  }
++  return asPlan({ op: 'click', targetId: h.control?.n ?? null, point: [Math.round(pt[0]), Math.round(pt[1])], coordSpace: 'view', rationale: thought, blockedReason: h.sensitive ? PERSONAL_REFUSAL : '' });
 +}
 +
 +function decodeVerifier(vtxt, viewPt, hit) {
@@ -930,13 +931,14 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  if (callArgs) {
 +    const tcIdx = text.toLowerCase().indexOf('<tool_call>'), thought = clean(tcIdx === -1 ? '' : text.slice(0, tcIdx));
 +    const act = String(callArgs.action ?? callArgs.do ?? '').toLowerCase();
-+    const coord = Array.isArray(callArgs.coordinate) && callArgs.coordinate.length >= 2 ? [Number(callArgs.coordinate[0]), Number(callArgs.coordinate[1])] : null;
++    const rawPt = callArgs.coordinate ?? callArgs.coordinates ?? callArgs.point ?? callArgs.start_coordinate ?? (callArgs.x != null && callArgs.y != null ? [callArgs.x, callArgs.y] : null);
++    const coord = Array.isArray(rawPt) && rawPt.length >= 2 ? [Number(rawPt[0]), Number(rawPt[1])] : null;
 +    const viewPt = coord && coord.every(Number.isFinite) ? normalizePointToView(coord, 'norm1000', view) : null;
 +    if (ir.jobText && viewPt) { if (LAST_PT.size >= 16 && !LAST_PT.has(ir.jobText)) LAST_PT.delete(LAST_PT.keys().next().value); LAST_PT.set(ir.jobText, [Math.round(viewPt[0]), Math.round(viewPt[1])]); }
 +    const hit = viewPt ? resolvePointToControl(viewPt, controls) : { control: null, sensitive: false };
 +    if (role === 'grounder') return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: ir.targetQuery || '', point: viewPt ? [Math.round(viewPt[0]), Math.round(viewPt[1])] : null, coordSpace: 'view', rationale: thought, needsGrounding: !viewPt, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
 +    if (role === 'verifier') return act === 'terminate' ? asVerify({ verdict: 'approve' }) : decodeVerifier(`${thought} ${text}`.trim(), viewPt, hit);
-+    if (CLICK_ACTS.has(act)) return resolveClickOrDropdown(viewPt, hit, ir, thought);
++    if (CLICK_ACTS.has(act) || (MOVE_ACTS.has(act) && (hit?.control || !viewPt))) return resolveClickOrDropdown(viewPt, hit, ir, thought, String(callArgs.text ?? callArgs.target ?? ''));
 +    if (act === 'type') {
 +      const resolved = resolveTypeTarget(viewPt, hit, ir, ctx, thought);
 +      return asPlan({ op: 'type', targetId: resolved.control?.n ?? null, ...(viewPt && { point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view' }), text: snapDropdownOption(String(callArgs.text ?? ''), resolved.control), rationale: thought, needsGrounding: !resolved.control && !viewPt, blockedReason: resolved.sensitive ? PERSONAL_REFUSAL : '' });
@@ -1370,7 +1372,7 @@ diff -ruN a/apps/vlive/web/tasks/job/website.mjs b/apps/vlive/web/tasks/job/webs
 diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_graph.mjs
 --- a/tests/apps/vlive_web_model_graph.mjs
 +++ b/tests/apps/vlive_web_model_graph.mjs
-@@ -0,0 +1,743 @@
+@@ -0,0 +1,763 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +import assert from 'node:assert/strict';
@@ -1805,8 +1807,17 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +  const decorativeSvgDomTie = await parallel([symCanvasLeaf, pixDomButtonLeaf], votePlans, { earlyExitWhen: null })(obs);
 +  assert.equal(decorativeSvgDomTie.targetId, 1, 'decorative SVG elsewhere on page must not override planners[0] on DOM buttons');
 +
-+  // Empirical falsification + discrete rank 3 (slider value) > rank 2 (DOM tag) > rank 1 (dead whitespace) > rank 0 (needsGrounding)
++  // Empirical falsification + discrete rank 3 (slider value) > rank 2 (DOM tag) > rank 1 (dead whitespace / wait) > rank 0 (needsGrounding)
 +  assert.equal(isPlanFalsified(asPlan({ op: 'click', point: [342, 189] }), [{ said: 'click the free place at 340,187', result: 'nothing changed' }], controls), true);
++  assert.equal(isPlanFalsified(asPlan({ op: 'wait' }), [{ said: 'wait', result: 'nothing changed' }], controls), true, 'wait -> NO_CHANGE must falsify repeated static wait');
++  assert.equal(isPlanFalsified(asPlan({ op: 'wait' }), [{ said: 'wait', result: 'the page changed while waiting: "75°C"' }], controls), false, 'ticking liveWatch wait must stay unfalsified');
++  const helpControls = [thing(1, 'button', '家庭版：和家人一起用', { x: 320, y: 240, w: 220, h: 36 })];
++  const hoverLink = decodeRole('molmoweb2', 'planner', 'Open result.\n<tool_call>{"name":"computer_use","arguments":{"action":"mouse_move","coordinates":[500,500]}}</tool_call>', { controls: helpControls });
++  assert.equal(hoverLink.op, 'click');
++  assert.equal(hoverLink.targetId, 1, 'mouse_move + coordinates on interactive control must activate control');
++  const namedClickFallback = decodeRole('molmoweb2', 'planner', 'Search returned one result: "家庭版：和家人一起用". Click it.\n<tool_call>{"name":"computer_use","arguments":{"action":"left_click"}}</tool_call>', { controls: helpControls });
++  assert.equal(namedClickFallback.op, 'click');
++  assert.equal(namedClickFallback.targetId, 1);
 +  const stuckBalloonCtx = { formattedMoment: 'The job: Recolor\n\nSteps so far:\n- Try fill. So: 2 times: click the free place at 320,300 (nothing changed)\n\nWhat can be seen now:\nA. button "Fill"' };
 +  assert.equal(deriveRoutingContext(obs, stuckBalloonCtx).stepState.consecutiveNoops, 2, '"2 times:" collapsed noop must count as 2 noops');
 +  assert.equal(deriveRoutingContext(obs, { formattedMoment: 'Steps so far:\n- click A (not clicked again: it is on already)\n\nWhat can be seen' }).stepState.consecutiveNoops, 1);
@@ -1838,6 +1849,17 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +  });
 +  assert.deepEqual(kvTurn2.messages.slice(0, 3), kvTurn1.messages.slice(0, 3), 'messages[0..2] must stay bit-for-bit immutable after Desk lamps scrolls away');
 +  assert.match(kvTurn2.messages[3].content, /\(158\.0, 197\.0\)/, 'frozen turn 0 must keep (158.0, 197.0) instead of mutating to (320.0, 240.0)');
++
++  // #298 Causal Chronology across mid-job user change: Turn 0 order stays immutable ("Martin"), and "Julia" appears at the exact chronological turn where changed!
++  encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Martin', controls: kvPage1Controls, screenshotUrl: 'data:t0' }), { formattedMoment: 'The job: Send my reading list to Martin\n\nSteps so far:\nnone\n\nWhat can be seen now:\nA. button' });
++  const martinTurn1 = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Martin', controls: kvPage1Controls, screenshotUrl: 'data:t1' }), { formattedMoment: 'The job: Send my reading list to Martin\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
++  const juliaChangeTurn = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Julia', controls: kvPage1Controls, screenshotUrl: 'data:t2' }), { formattedMoment: 'The job: Send my reading list to Julia\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
++  assert.equal(juliaChangeTurn.messages[1].content, martinTurn1.messages[1].content, 'Turn 0 user order must never be retroactively rewritten on mid-job change');
++  assert.match(juliaChangeTurn.messages.at(-1).content[1].text, /Updated user request: Send my reading list to Julia/, 'mid-job change must surface chronologically on the turn where changed');
++  const juliaAfterStep = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Julia', controls: kvPage1Controls, screenshotUrl: 'data:t3' }), { formattedMoment: 'The job: Send my reading list to Julia\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n- Switch recipient. So: type "Julia" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
++  assert.equal(juliaAfterStep.messages[1].content, 'Send my reading list to Martin');
++  assert.match(juliaAfterStep.messages[3].content, /Updated user request: Send my reading list to Julia/, 'Updated user request stays frozen at its exact historical turn');
++
 +  assert.equal(adapterCapabilities('molmoweb2').actionFirst, false);
 +  assert.equal(adapterCapabilities('openai_json').actionFirst, true);
 +  assert.equal(adapterCapabilities('minicpm_o').actionFirst, true);

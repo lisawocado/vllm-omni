@@ -219,6 +219,7 @@ export function isPlanFalsified(p, failed = [], controls = [], view = VIEW_BOX) 
   const ctrl = tid != null ? controls.find((c) => c.n === tid) : null;
   return failed.some((f) => {
     const [said, low] = [String(f?.said ?? ''), String(f?.said ?? '').toLowerCase()];
+    if (p.op === 'wait' && (low === 'wait' || f?.do === 'wait' || (f?.do === 'scroll' && Math.abs(Number(f?.dy)) < 1)) && outcomeCodeOf(f) === 'NO_CHANGE') return true;
     const fPt = parseAtPoint(said);
     if (p.op === 'click' && vp && fPt && Math.hypot(vp[0] - fPt[0], vp[1] - fPt[1]) <= 16) return true;
     if (p.op === 'scroll' && low.startsWith(p.dy < 0 ? 'scroll up' : 'scroll down')) return true;
@@ -249,7 +250,7 @@ export function rankCouncilPlans(plans = [], ir = {}, ctx = {}) {
     const tid = p?.targetId ?? (vp ? resolvePointToControl(vp, ctrls).control?.n ?? null : null);
     const onCv = Boolean(vp && ctrls.some((c) => !c.out && (c.kind === 'drawing' || c.kind === 'canvas') && (p.targetId === c.n || (Math.abs(vp[0] - c.x) <= c.w / 2 && Math.abs(vp[1] - c.y) <= c.h / 2))));
     const isPix = Boolean(p?.pixelGrounder ?? p?.capabilities?.pixelGrounder);
-    const rank = p?.needsGrounding ? 0 : (p?.value !== undefined || (p?.op === 'type' && tid != null) || (!stuck && onCv && isPix)) ? 3 : (vp && tid == null && ctrls.length && !onCv) ? 1 : 2;
+    const rank = p?.needsGrounding ? 0 : (p?.value !== undefined || (p?.op === 'type' && tid != null) || (!stuck && onCv && isPix)) ? 3 : (p?.op === 'wait' || (vp && tid == null && ctrls.length && !onCv)) ? 1 : 2;
     const sig = planSignature(p, ctrls), votes = (counts.get(sig) ?? 0) + 1, score = votes * 10 + rank;
     counts.set(sig, votes);
     if (score > top) [top, best] = [score, p];

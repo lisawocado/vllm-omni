@@ -6,18 +6,15 @@
 import { asIntent, asPlan, asSpeech, asVerify, isSensitiveControl, normalizePointToView, PERSONAL_REFUSAL, resolvePointToControl, VIEW_BOX } from './ir.mjs';
 
 const NEXT_TURN = 'Here is the next screenshot. Think about what to do next.';
-const CLICK_ACTS = new Set(['click', 'left_click', 'right_click', 'double_click', 'triple_click']);
+const [CLICK_ACTS, MOVE_ACTS] = [new Set(['click', 'left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'tap']), new Set(['mouse_move', 'move', 'hover', 'cursor_move'])];
 const TYPABLE_KINDS = new Set(['text field', 'number field', 'date field', 'time field', 'search field', 'field', 'dropdown', 'list', 'slider']);
 const SELECT_ALL_CHORDS = new Set(['control+a', 'ctrl+a', 'controlormeta+a', 'meta+a', 'cmd+a', 'command+a']);
 const PLACEHOLDER_OPTS = new Set(['', 'nothing', 'select', 'select...', 'select…', 'choose', 'choose...', 'choose…', '请选择']);
 const SEARCH_TERMS = ['search', 'query', 'find', 'filter', '搜索', '查找', '筛选'];
 const LEAD_VERBS = ['click ', 'press ', 'tap ', 'select ', 'open ', 'type ', 'scroll ', 'find '];
-const KEYS = {
-  enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete',
-  up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight',
-  home: 'Home', end: 'End', pageup: 'PageUp', page_up: 'PageUp', pgup: 'PageUp', pagedown: 'PageDown', page_down: 'PageDown', pgdn: 'PageDown', space: 'Space', ' ': 'Space',
-};
+const KEYS = { enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight', home: 'Home', end: 'End', pageup: 'PageUp', page_up: 'PageUp', pgup: 'PageUp', pagedown: 'PageDown', page_down: 'PageDown', pgdn: 'PageDown', space: 'Space', ' ': 'Space' };
 const [SELECT_NOTES, HIST_MEM, TURN_MEM, LAST_PT] = [new Map(), new Map(), new Map(), new Map()];
+let [activeSession, lastHist] = [null, null];
 
 function collapseSpaces(raw) {
   let [out, sp] = ['', true];
@@ -171,7 +168,7 @@ function extractCallArg(raw, fnName) {
 
 function stitchHistory(key, out, isCut) {
   if (!key) return out;
-  const prev = isCut ? HIST_MEM.get(key) : null;
+  const prev = isCut ? (HIST_MEM.get(key) ?? lastHist) : null;
   let merged = out;
   if (prev?.length && out.length) {
     for (let s = Math.max(0, prev.length - out.length - 2); s < prev.length; s += 1) {
@@ -182,7 +179,7 @@ function stitchHistory(key, out, isCut) {
     }
   }
   if (HIST_MEM.size >= 16 && !HIST_MEM.has(key)) HIST_MEM.delete(HIST_MEM.keys().next().value);
-  HIST_MEM.set(key, merged);
+  HIST_MEM.set(key, merged); lastHist = merged;
   return merged;
 }
 
@@ -191,7 +188,7 @@ function extractHistory(ir, ctx) {
   const fm = String(ctx?.formattedMoment ?? ''), i = fm.indexOf('Steps so far'), j = fm.indexOf('\n\nWhat can be seen');
   if (i === -1 || j <= i) return [];
   const nl = fm.indexOf('\n', i), head = fm.slice(i, nl), block = fm.slice(nl + 1, j).trim();
-  if (!block || block === 'none') { if (ir.jobText) { HIST_MEM.delete(ir.jobText); TURN_MEM.delete(ir.jobText); } return []; }
+  if (!block || block === 'none') { if (ir.jobText) { HIST_MEM.delete(ir.jobText); TURN_MEM.delete(ir.jobText); } activeSession = null; lastHist = null; return []; }
   const out = [];
   for (const rawLine of block.split('\n')) {
     const t = rawLine.trim();
@@ -217,35 +214,22 @@ function extractHistory(ir, ctx) {
 }
 
 function parseAtCoords(said) {
-  const idx = said.lastIndexOf(' at ');
-  if (idx === -1) return null;
-  const parts = said.slice(idx + 4).split(',');
+  const idx = said.lastIndexOf(' at '), parts = idx === -1 ? [] : said.slice(idx + 4).split(',');
   if (parts.length < 2) return null;
   const [x, y] = [Number(parts[0].trim()), Number(parts[1].trim().split(' ')[0])];
   return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
 }
 
 function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallbackPt = null) {
-  const { said = '', result = '', outcome = null } = step ?? {}, lowSaid = said.toLowerCase();
-  const saved = noteKey ? SELECT_NOTES.get(noteKey) : null;
-  if (saved?.type === 'select_all') {
-    return {
-      did: `I pressed the following keys: ${saved.chord}. All text in the focused field is selected; call action="type" with the full replacement text directly.`,
-      answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'key', keys: [saved.chord] } })}</tool_call>`,
-    };
-  }
+  const { said = '', result = '', outcome = null } = step ?? {}, lowSaid = said.toLowerCase(), saved = noteKey ? SELECT_NOTES.get(noteKey) : null;
+  if (saved?.type === 'select_all') return { did: `I pressed the following keys: ${saved.chord}. All text in the focused field is selected; call action="type" with the full replacement text directly.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'key', keys: [saved.chord] } })}</tool_call>` };
   let [did, args] = ['I waited for the page to change.', { action: 'wait' }];
-  if (lowSaid.startsWith('type "')) {
-    const typed = firstQuoted(said);
-    [did, args] = [`I typed '${typed}'.`, { action: 'type', text: typed }];
-  } else if (lowSaid.startsWith('press ')) {
-    const k = said.slice(6).trim();
-    const extra = SELECT_ALL_CHORDS.has(k.toLowerCase()) || outcome?.code === 'MODIFIER_SELECT_ALL' ? ' All text in the focused field is selected; call action="type" with the full replacement text directly.' : '';
+  if (lowSaid.startsWith('type "')) { const typed = firstQuoted(said); [did, args] = [`I typed '${typed}'.`, { action: 'type', text: typed }]; }
+  else if (lowSaid.startsWith('press ')) {
+    const k = said.slice(6).trim(), extra = SELECT_ALL_CHORDS.has(k.toLowerCase()) || outcome?.code === 'MODIFIER_SELECT_ALL' ? ' All text in the focused field is selected; call action="type" with the full replacement text directly.' : '';
     [did, args] = [`I pressed the following keys: ${k}.${extra}`, { action: 'key', keys: [k] }];
-  } else if (lowSaid.startsWith('scroll ')) {
-    const up = lowSaid.startsWith('scroll up');
-    [did, args] = [`I scrolled ${up ? 'up' : 'down'}.`, { action: 'scroll', pixels: up ? 400 : -400 }];
-  } else if (lowSaid.startsWith('click ')) {
+  } else if (lowSaid.startsWith('scroll ')) { const up = lowSaid.startsWith('scroll up'); [did, args] = [`I scrolled ${up ? 'up' : 'down'}.`, { action: 'scroll', pixels: up ? 400 : -400 }]; }
+  else if (lowSaid.startsWith('click ')) {
     const named = firstQuoted(said).toLowerCase(), hit = named ? controls.find((c) => String(c.name ?? '').toLowerCase() === named) : null;
     const [vx, vy] = parseAtCoords(said) ?? (hit ? [Math.round(hit.x), Math.round(hit.y)] : (fallbackPt ?? [320, 240]));
     const [gx, gy] = [Math.round((vx / view.width) * 1000), Math.round((vy / view.height) * 1000)];
@@ -261,15 +245,26 @@ function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallback
   return { did, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: args })}</tool_call>` };
 }
 
-function freezeTurns(key, hist, controls, view) {
-  let slot = key ? TURN_MEM.get(key) : null;
-  if (key && !slot) { if (TURN_MEM.size >= 16) TURN_MEM.delete(TURN_MEM.keys().next().value); slot = []; TURN_MEM.set(key, slot); }
-  const lastPt = key ? LAST_PT.get(key) : null;
+function resolveSession(order, hist) {
+  const sig0 = hist.length ? `${hist[0].said ?? ''}\0${hist[0].result ?? ''}` : '', fresh = () => ({ turn0Order: order, activeOrder: order, notes: new Map(), slot: [] });
+  const save = (k, v) => { if (k) { if (TURN_MEM.size >= 16 && !TURN_MEM.has(k)) TURN_MEM.delete(TURN_MEM.keys().next().value); TURN_MEM.set(k, v); } return v; };
+  if (!hist.length) { activeSession = save(order, fresh()); return activeSession; }
+  let s = order ? TURN_MEM.get(order) : null;
+  if (s && s.slot.length && s.slot[0].sig !== sig0) s = null;
+  if (!s) { const match = activeSession?.slot[0]?.sig === sig0 ? activeSession : [...TURN_MEM.values()].find((v) => v?.slot?.[0]?.sig === sig0); if (match) s = save(order, match); }
+  if (!s) s = save(order, fresh());
+  if (order && order !== s.activeOrder) { s.activeOrder = order; s.notes.set(hist.length, order); }
+  activeSession = s; return s;
+}
+
+function freezeTurns(sess, key, hist, controls, view) {
+  const [slot, lastPt] = [sess.slot, (key && LAST_PT.get(key)) || LAST_PT.get(sess.turn0Order) || null];
   return hist.map((s, idx) => {
     const sig = `${s.said ?? ''}\0${s.result ?? ''}`;
-    if (slot?.[idx]?.sig === sig) return slot[idx].turn;
-    const turn = Object.freeze(stepToTurn(s, controls, view, `${key}|${idx}`, idx === hist.length - 1 ? lastPt : null));
-    if (slot) { if (slot.length > idx) slot.length = idx; slot[idx] = { sig, turn }; }
+    if (slot[idx]?.sig === sig) return slot[idx].turn;
+    const turn = Object.freeze(stepToTurn(s, controls, view, `${sess.turn0Order}|${idx}`, idx === hist.length - 1 ? lastPt : null));
+    if (slot.length > idx) slot.length = idx;
+    slot[idx] = { sig, turn };
     return turn;
   });
 }
@@ -292,16 +287,16 @@ function encode(role, ir = {}, ctx = {}) {
   const notes = (ir.critiques ?? []).length ? `\nHint: ${ir.critiques.flatMap((c) => c.issues).join('; ')}` : '';
   const [hint, hist] = [`${peers}${notes}`, role === 'planner' ? extractHistory(ir, ctx) : []];
   if (!hist.length) {
-    if (ir.jobText) TURN_MEM.delete(ir.jobText);
+    if (role === 'planner') resolveSession(order, []);
     return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 600 };
   }
-  const steps = freezeTurns(ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
-  const turns = steps.map((st, idx) => ({ user: idx === 0 ? order : `${steps[idx - 1].did}\n${NEXT_TURN}`, answer: st.answer }));
+  const sess = resolveSession(order, hist), steps = freezeTurns(sess, ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
+  const noteAt = (k) => (sess.notes.has(k) ? `\nUpdated user request: ${sess.notes.get(k)}` : '');
+  const asLow = String(ir.asSaid ?? '').toLowerCase();
+  const tailNote = noteAt(hist.length) || (!sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : '');
+  const turns = steps.map((st, idx) => ({ user: idx === 0 ? sess.turn0Order : `${steps[idx - 1].did}${noteAt(idx)}\n${NEXT_TURN}`, answer: st.answer }));
   const trimmed = turns.length > 61 ? [turns[0], ...turns.slice(-60)] : turns;
-  return {
-    model, temperature: 0, max_tokens: ctx.maxTokens ?? 600,
-    messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${hint}\n${NEXT_TURN}` }] }],
-  };
+  return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 600, messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${tailNote}${hint}\n${NEXT_TURN}` }] }] };
 }
 
 function lastClickedDropdown(hist, controls) {
@@ -335,14 +330,19 @@ function resolveTypeTarget(viewPt, hit, ir, ctx, thought = '') {
   return { control: sole, sensitive: isSensitiveControl(sole) };
 }
 
-function resolveClickOrDropdown(viewPt, hit, ir, thought) {
-  if (!viewPt) return asPlan({ op: 'wait', rationale: thought, needsGrounding: true });
-  if (!hit.sensitive && hit.control?.kind === 'dropdown' && !String(hit.control.now ?? '').startsWith('switched off')) {
-    const { options, chosen } = getDropdownInfo(hit.control);
-    const matched = pickUniqueOption(options, chosen, thought) ?? pickUniqueOption(options, chosen, ir.jobText);
-    if (matched) return asPlan({ op: 'type', targetId: hit.control.n, point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view', text: matched, rationale: thought });
+function resolveClickOrDropdown(viewPt, hit, ir, thought, hintName = '') {
+  let [pt, h] = [viewPt, hit];
+  if (!pt) {
+    const q = norm(hintName || firstQuoted(thought)), matches = q ? (ir.controls ?? []).filter((c) => c.n > 0 && !c.out && norm(c.name) === q) : [];
+    if (matches.length === 1) [pt, h] = [[matches[0].x, matches[0].y], { control: matches[0], sensitive: isSensitiveControl(matches[0]) }];
   }
-  return asPlan({ op: 'click', targetId: hit.control?.n ?? null, point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view', rationale: thought, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
+  if (!pt) return asPlan({ op: 'wait', rationale: thought, needsGrounding: true });
+  if (!h.sensitive && h.control?.kind === 'dropdown' && !String(h.control.now ?? '').startsWith('switched off')) {
+    const { options, chosen } = getDropdownInfo(h.control);
+    const matched = pickUniqueOption(options, chosen, thought) ?? pickUniqueOption(options, chosen, ir.jobText);
+    if (matched) return asPlan({ op: 'type', targetId: h.control.n, point: [Math.round(pt[0]), Math.round(pt[1])], coordSpace: 'view', text: matched, rationale: thought });
+  }
+  return asPlan({ op: 'click', targetId: h.control?.n ?? null, point: [Math.round(pt[0]), Math.round(pt[1])], coordSpace: 'view', rationale: thought, blockedReason: h.sensitive ? PERSONAL_REFUSAL : '' });
 }
 
 function decodeVerifier(vtxt, viewPt, hit) {
@@ -357,13 +357,14 @@ function decode(role, rawText, ir = {}, ctx = {}) {
   if (callArgs) {
     const tcIdx = text.toLowerCase().indexOf('<tool_call>'), thought = clean(tcIdx === -1 ? '' : text.slice(0, tcIdx));
     const act = String(callArgs.action ?? callArgs.do ?? '').toLowerCase();
-    const coord = Array.isArray(callArgs.coordinate) && callArgs.coordinate.length >= 2 ? [Number(callArgs.coordinate[0]), Number(callArgs.coordinate[1])] : null;
+    const rawPt = callArgs.coordinate ?? callArgs.coordinates ?? callArgs.point ?? callArgs.start_coordinate ?? (callArgs.x != null && callArgs.y != null ? [callArgs.x, callArgs.y] : null);
+    const coord = Array.isArray(rawPt) && rawPt.length >= 2 ? [Number(rawPt[0]), Number(rawPt[1])] : null;
     const viewPt = coord && coord.every(Number.isFinite) ? normalizePointToView(coord, 'norm1000', view) : null;
     if (ir.jobText && viewPt) { if (LAST_PT.size >= 16 && !LAST_PT.has(ir.jobText)) LAST_PT.delete(LAST_PT.keys().next().value); LAST_PT.set(ir.jobText, [Math.round(viewPt[0]), Math.round(viewPt[1])]); }
     const hit = viewPt ? resolvePointToControl(viewPt, controls) : { control: null, sensitive: false };
     if (role === 'grounder') return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: ir.targetQuery || '', point: viewPt ? [Math.round(viewPt[0]), Math.round(viewPt[1])] : null, coordSpace: 'view', rationale: thought, needsGrounding: !viewPt, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
     if (role === 'verifier') return act === 'terminate' ? asVerify({ verdict: 'approve' }) : decodeVerifier(`${thought} ${text}`.trim(), viewPt, hit);
-    if (CLICK_ACTS.has(act)) return resolveClickOrDropdown(viewPt, hit, ir, thought);
+    if (CLICK_ACTS.has(act) || (MOVE_ACTS.has(act) && (hit?.control || !viewPt))) return resolveClickOrDropdown(viewPt, hit, ir, thought, String(callArgs.text ?? callArgs.target ?? ''));
     if (act === 'type') {
       const resolved = resolveTypeTarget(viewPt, hit, ir, ctx, thought);
       return asPlan({ op: 'type', targetId: resolved.control?.n ?? null, ...(viewPt && { point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view' }), text: snapDropdownOption(String(callArgs.text ?? ''), resolved.control), rationale: thought, needsGrounding: !resolved.control && !viewPt, blockedReason: resolved.sensitive ? PERSONAL_REFUSAL : '' });
