@@ -618,4 +618,84 @@ test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader e
   assert.equal(structuralControlRisk({ kind: 'button', name: '退出登录', inNav: true }), null, '退出 button inside <nav> must NOT fast-path to safe_ui');
   assert.ok(buildControlRiskRequest({ kind: 'button', name: '清空回收站', hasClosedDialog: true }, '文件').after[0].text.includes('in_dialog=false, page_has_closed_dialog=true'));
   assert.ok(buildControlRiskRequest({ kind: 'button', name: '彻底删除', inDialog: true }, '文件').after[0].text.includes('in_dialog=true'));
+
+  // 6. nursery.order_money_tree: once an irreversible_commit ("Place order") is confirmed, block post-checkout cart_or_draft ("Add to basket") re-pollution
+  const nurseryCtrls = [
+    { n: 1, id: 1, tag: 'A', kind: 'button', name: 'Place order', asks: true, x: 200, y: 300, w: 120, h: 36 },
+    { n: 2, id: 2, tag: 'B', kind: 'button', name: 'Add to basket', asks: false, x: 200, y: 180, w: 120, h: 32 },
+  ];
+  const nurseryCtx = {
+    screen: { layout: 1, controls: nurseryCtrls },
+    fixes: { ...job.fixes, universalIntent: true, stateUndo: true, strictSend: true },
+    note() {},
+    put: async (req) => JSON.stringify({ risk: JSON.stringify(req).includes('Place order') ? 'irreversible_commit' : 'cart_or_draft' }),
+    asSeen: (x) => x, namesOn: () => [],
+  };
+  const nurseryJob = {
+    typed: 'Order me one money tree, delivery on Tuesday, leave at front door.',
+    written: 'Order me one money tree, delivery on Tuesday, leave at front door.',
+    inEnglish: '',
+    turnIntent: {
+      turn_act: 'task', expects_answer: false, authorized_commit: 'submit_or_pay', withholds_commit: false,
+      authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_action', requirements: ['money tree', 'Tuesday', 'front door'],
+    },
+    past: [], since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
+  };
+  const placeAsk = await heldStep(nurseryCtx, nurseryJob, { do: 'click', on: 1 }, 'click button "Place order"', new AbortController().signal);
+  assert.ok((placeAsk?.asks?.words ?? '').includes('Say yes if “Place order” should be pressed'));
+  nurseryJob.pressed.push(placeAsk.asks.about);
+  const postCommitAdd = await heldStep(nurseryCtx, nurseryJob, { do: 'click', on: 2 }, 'click button "Add to basket"', new AbortController().signal);
+  assert.ok((postCommitAdd?.result ?? '').includes('already submitted once'), 'Post-checkout Add to basket must be blocked once irreversible_commit succeeded');
+  const postCommitAdd2 = await heldStep(nurseryCtx, nurseryJob, { do: 'click', on: 2 }, 'click button "Add to basket"', new AbortController().signal);
+  assert.equal(postCommitAdd2?.isDone, true, '2nd post-checkout cart_or_draft attempt must finish cleanly');
+
+  // 7. clinic.late_message: English translation forwarding + goal_kind="commit_action" schema-order resilience + "发条消息" & "edit_fields" boundary
+  const zhReq = buildTurnIntentRequest('给郭医生发条消息，主题写今天的预约', { inEnglish: 'Send a message to Doctor Guo, subject Today appointment' }).after[0].text;
+  assert.ok(zhReq.includes('English translation: Send a message to Doctor Guo') && zhReq.includes('发条消息') && zhReq.includes('"edit_fields"'));
+  assert.ok(!buildTurnIntentRequest('Enter Ann and press Submit.').after[0].text.includes('English translation:'));
+  const sendMsgBtn = { n: 1, id: 1, tag: 'A', kind: 'button', name: '发送消息', asks: true, x: 200, y: 560, w: 110, h: 36 };
+  const lateCtx = {
+    screen: { layout: 1, controls: [sendMsgBtn] },
+    fixes: { ...job.fixes, universalIntent: true, stateUndo: true, strictSend: true },
+    note() {}, put: async () => JSON.stringify({ risk: 'irreversible_commit' }), asSeen: (x) => x, namesOn: () => [],
+  };
+  const lateJob = {
+    typed: '给郭医生发条消息，主题写今天的预约，内容写路上堵车，我会晚到十分钟。',
+    written: '给郭医生发条消息，主题写今天的预约，内容写路上堵车，我会晚到十分钟。',
+    inEnglish: 'Send a message to Doctor Guo, subject Today appointment, body Stuck in traffic, 10 minutes late.',
+    turnIntent: {
+      turn_act: 'task', expects_answer: false, authorized_commit: 'cart_or_draft', withholds_commit: false,
+      authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_action', requirements: ['郭医生', '今天的预约'],
+    },
+    past: [], since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
+  };
+  const lateAsk = await heldStep(lateCtx, lateJob, { do: 'click', on: 1 }, 'click button "发送消息"', new AbortController().signal);
+  assert.ok((lateAsk?.asks?.words ?? '').includes('Say yes if “发送消息” should be pressed'), 'goal_kind=commit_action without withhold must prompt confirmation rather than holding unaskedCommit');
+
+  // 8. centre.swap_pottery: "放进我的清单" mid-job cartSteps continuity + colon-suffixed 1-undo self-removal ("移除: 晨间瑜伽")
+  assert.ok(buildTurnIntentRequest('把水彩画放进我的清单').after[0].text.includes('放进我的清单'));
+  const potteryCtrls = [
+    { n: 1, id: 1, tag: 'A', kind: 'button', name: '加入清单: 水彩画', asks: false, x: 120, y: 200, w: 110, h: 32 },
+    { n: 2, id: 2, tag: 'B', kind: 'button', name: '移除: 晨间瑜伽', of: '', asks: true, x: 920, y: 180, w: 96, h: 28 },
+  ];
+  const potteryJob = {
+    typed: '把水彩画、书法、摄影和散步放进我的清单，换成西班牙语入门。',
+    written: '把水彩画、书法、摄影和散步放进我的清单，换成西班牙语入门。',
+    inEnglish: 'Put watercolour, calligraphy, and photography walk onto my list, swap for Spanish.',
+    turnIntent: {
+      turn_act: 'modify', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
+      authorized_delete: false, references_prior_turn: false, goal_kind: 'filter_or_view', requirements: ['水彩画', '西班牙语入门'],
+    },
+    cartSteps: new Set(['click button "加入清单: 晨间瑜伽"']),
+    past: [], since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
+  };
+  const potteryCtx = {
+    screen: { layout: 2, controls: potteryCtrls },
+    fixes: { ...job.fixes, universalIntent: true, stateUndo: true, strictSend: true, unasked: true },
+    note() {},
+    put: async (req) => JSON.stringify({ risk: JSON.stringify(req).includes('加入清单') ? 'cart_or_draft' : 'destructive_delete' }),
+    asSeen: (x) => x, namesOn: () => [],
+  };
+  assert.equal(await heldStep(potteryCtx, potteryJob, { do: 'click', on: 1 }, 'click button "加入清单: 水彩画"', new AbortController().signal), null, 'Mid-job cartSteps continuity must allow 加入清单 even if turnIntent drifted to filter_or_view');
+  assert.equal(await heldStep(potteryCtx, potteryJob, { do: 'click', on: 2 }, 'click button "移除: 晨间瑜伽"', new AbortController().signal), null, 'Colon-suffixed self-added list item must be removable once without asking');
 });

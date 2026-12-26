@@ -175,11 +175,11 @@ export async function listen(ctx, job, said, signal) {
         // Its steps stay.
         Object.assign(job, { asks: null, changed: true, since: job.past.length });
       }
-      Object.assign(job, { commitConsumed: false, warnedRepeatCommit: false, commitBase: job.pressed?.length ?? 0 });
+      Object.assign(job, { commitConsumed: false, warnedRepeatCommit: false, hadCommitAsk: false, commitAskBase: undefined, undoneCartRemove: false, commitBase: job.pressed?.length ?? 0 });
       return ctx.start(job, signal, now);
     case 'new': {
       const ti = ctx.fixes?.universalIntent && job.written && itself.written
-        ? (said.turnIntent ?? (await queryTurnIntent(ctx, itself.asSaid || itself.written, { state: 'new', priorJob: job.written }, signal)))
+        ? (said.turnIntent ?? (await queryTurnIntent(ctx, itself.asSaid || itself.written, { state: 'new', priorJob: job.written, inEnglish: itself.inEnglish }, signal)))
         : said.turnIntent;
       if (signal.aborted) return '';
       const nextWords = ti?.references_prior_turn && job.written ? withPriorTurnContext(itself, job.written) : itself;

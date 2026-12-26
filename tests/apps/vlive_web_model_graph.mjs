@@ -205,12 +205,14 @@ test('Canonical IR zero-copy contracts, MolmoWeb2 mimicry codec, and custom adap
       past: [
         { said: 'click button "去冰"', result: 'the page changed', held: false },
         { said: 'click button "+"', result: 'the page changed', held: false },
-        { said: 'click button "大杯"', result: 'the page changed', held: false },
+        { said: 'click button "Place order"', result: 'the page changed: "Basket (1)" became "Basket (0)"; in sight now: "Thank you for your order", "Your basket is empty."', held: false },
       ],
     }),
     {},
   );
-  assert.doesNotMatch(teaAfterCommit.messages.at(-1).content.find((p) => p.type === 'text').text, /USER CORRECTION|Updated user request/, 'post-commit turn k+2 must not re-inject USER CORRECTION on thank-you screens');
+  const receiptLiveText = teaAfterCommit.messages.at(-1).content.find((p) => p.type === 'text').text;
+  assert.doesNotMatch(receiptLiveText, /USER CORRECTION|Updated user request/, 'post-checkout receipt turn must not re-inject USER CORRECTION on thank-you screens');
+  assert.match(receiptLiveText, /Order\/submission succeeded \(the basket\/form resets after checkout\)/, 'post-checkout receipt must clarify empty basket');
   assert.equal(
     decodeRole('molmoweb2', 'verifier', 'Clicking Branches is logical.\nReply APPROVE.', authObs).verdict,
     'approve',
@@ -599,6 +601,28 @@ test('N=2 cross-dialect planners collaborate via iterate (propose_critique & deb
   assert.doesNotMatch(afterGotoReq.messages[2].content, /"goto"/, 'assistant history must replay wait instead of self-priming goto');
   const heldVerbatimReq = encodeRole('molmoweb2', 'planner', heldTellObs, { formattedMoment: heldTellMoment });
   assert.match(heldVerbatimReq.messages.at(-1).content.at(-1).text, /Reply with ONLY the exact requested words from the page/, 'held tell must prompt exact page words without intro/summary');
+  // #384/#386 (clinic.switch_doctor): model-agnostic dropdown option snapping in canonicalizePointStep/planToWireText + same-text type falsification
+  const docControls = [
+    thing(7, 'dropdown', 'Doctor', {
+      x: 320, y: 220, w: 200, h: 28,
+      options: ['Please choose', 'Dr. Martin Brooks, General medicine', 'Dr. Helen Carter, General medicine'],
+      now: 'chosen: Please choose; options: Please choose, Dr. Martin Brooks, General medicine, Dr. Helen Carter, General medicine',
+    }),
+  ];
+  const qwenDocPlan = decodeRole('qwen_omni', 'planner', 'Select Dr. Brooks.\n{"do":"type","on":"G","text":"Dr. Martin Brooks"}', { controls: [...cafeMapControls, ...docControls] });
+  docControls[0].tag = 'G';
+  assert.equal(planToJobStep({ ...qwenDocPlan, targetId: 7 }, docControls).text, 'Dr. Martin Brooks, General medicine', 'qwen_omni dropdown prefix must snap to unique full option');
+  assert.equal(planToJobStep(asPlan({ op: 'type', targetId: 7, text: 'Doctor Brooks' }), docControls).text, 'Dr. Martin Brooks, General medicine', 'Doctor Brooks token match must snap uniquely');
+  assert.equal(
+    isPlanFalsified(asPlan({ op: 'type', targetId: 7, text: 'Dr. Martin Brooks' }), [{ said: 'type "Dr. Martin Brooks" into dropdown "Doctor"', result: 'nothing was done: there is no option "Dr. Martin Brooks"' }], docControls),
+    true,
+    'repeated failing same-text type on same dropdown must be falsified',
+  );
+  assert.equal(
+    isPlanFalsified(asPlan({ op: 'type', targetId: 7, text: 'Dr. Martin Brooks, General medicine' }), [{ said: 'type "Dr. Martin Brooks" into dropdown "Doctor"', result: 'nothing was done' }], docControls),
+    false,
+    'different option text on same dropdown must NOT be falsified',
+  );
 
   let audioListenerCompleted = false;
   const deferredRoomStop = async () => ({ irKind: 'intent', action: 'stop', urgent: false, confidence: 0.65, transcript: 'Honey, wait!' });

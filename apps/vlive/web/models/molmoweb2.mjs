@@ -10,7 +10,7 @@ const [CLICK_ACTS, MOVE_ACTS] = [new Set(['click', 'left_click', 'right_click', 
 const TYPABLE_KINDS = new Set(['text field', 'number field', 'date field', 'time field', 'search field', 'field', 'dropdown', 'list', 'slider']);
 const SELECT_ALL_CHORDS = new Set(['control+a', 'ctrl+a', 'controlormeta+a', 'meta+a', 'cmd+a', 'command+a']);
 const PLACEHOLDER_OPTS = new Set(['', 'nothing', 'select', 'select...', 'select…', 'choose', 'choose...', 'choose…', '请选择']);
-const SEARCH_TERMS = ['search', 'query', 'find', 'filter', '搜索', '查找', '筛选'];
+const [SEARCH_TERMS, RECEIPT_CUES] = [['search', 'query', 'find', 'filter', '搜索', '查找', '筛选'], ['thank you for your order', 'your order is placed', '订单已生成', '预订成功']];
 const LEAD_VERBS = ['click ', 'press ', 'tap ', 'select ', 'open ', 'type ', 'scroll ', 'find '];
 const CLAUSE_STOP = '，。；：！？、,.;:!?\n';
 const KEYS = { enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight', home: 'Home', end: 'End', pageup: 'PageUp', page_up: 'PageUp', pgup: 'PageUp', pagedown: 'PageDown', page_down: 'PageDown', pgdn: 'PageDown', space: 'Space', ' ': 'Space' };
@@ -250,7 +250,7 @@ function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallback
       if (opts.length) did += ` The dropdown "${hit?.name || named}"${info.chosen ? ` already has "${info.chosen}" chosen and` : ''} has options: [${opts.join(', ')}]. Use action="type" with coordinate=[${gx}, ${gy}] and text="<exact option>" to select a different option.`;
     } else if (hit?.kind === 'slider' && hit.range) did += ` Slider "${hit.name}" has numeric range ${hit.range.min}..${hit.range.max} (now ${hit.value || hit.now}); use action="type" with the exact number.`;
   }
-  if (said || result) did += ` (${said}${result ? ` -> ${result}` : ''})`;
+  if (said || result) did += ` (${said}${result ? ` -> ${result}` : ''})${RECEIPT_CUES.some((c) => result.toLowerCase().includes(c)) ? ' Order/submission succeeded (the basket/form resets after checkout); call action="terminate" if nothing else was requested.' : ''}`;
   return { did, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: args })}</tool_call>` };
 }
 
@@ -275,7 +275,7 @@ function freezeTurns(sess, key, hist, controls, view) {
   return hist.map((s, idx) => {
     const sig = `${s.said ?? ''}\0${s.result ?? ''}`;
     if (slot[idx]?.sig === sig) return slot[idx].turn;
-    const turn = Object.freeze(stepToTurn(s, controls, view, `${sess.turn0Order}|${idx}`, idx === hist.length - 1 ? lastPt : null));
+    const turn = Object.freeze(stepToTurn(s, controls, view, SELECT_NOTES.has(`${key}|${idx}`) ? `${key}|${idx}` : `${sess.turn0Order}|${idx}`, idx === hist.length - 1 ? lastPt : null));
     if (slot.length > idx) slot.length = idx;
     return (slot[idx] = { sig, turn }).turn;
   });
@@ -301,8 +301,8 @@ function encode(role, ir = {}, ctx = {}) {
     return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 600 };
   }
   const asLow = String(ir.asSaid ?? '').toLowerCase(), sess = resolveSession(order, hist, asLow), steps = freezeTurns(sess, ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
-  const noteAt = (k) => (sess.notes.has(k) ? `\n${sess.notes.get(k)}` : '');
-  const tailNote = noteAt(hist.length) || (sess.lastNote && hist.length <= sess.lastNoteAt + 1 ? `\n${sess.lastNote}` : (!sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : ''));
+  const noteAt = (k) => (sess.notes.has(k) ? `\n${sess.notes.get(k)}` : ''), doneReceipt = hist.slice(Math.max(0, sess.lastNoteAt)).some((s) => RECEIPT_CUES.some((c) => String(s?.result ?? '').toLowerCase().includes(c)));
+  const tailNote = noteAt(hist.length) || (!doneReceipt && sess.lastNote ? `\n${sess.lastNote}` : (!doneReceipt && !sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : ''));
   const turns = steps.map((st, idx) => ({ user: idx === 0 ? sess.turn0Order : `${steps[idx - 1].did}${noteAt(idx)}\n${NEXT_TURN}`, answer: st.answer }));
   const trimmed = turns.length > 61 ? [turns[0], ...turns.slice(-60)] : turns;
   return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 600, messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${tailNote}${hint}\n${NEXT_TURN}` }] }] };

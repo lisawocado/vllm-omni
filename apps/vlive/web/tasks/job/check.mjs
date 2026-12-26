@@ -337,11 +337,15 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
     return { ends: FINISHED, isDone: true };
   }
   if (u?.risk === 'cart_or_draft') (job.cartSteps ??= new Set()).add(said);
-  if (fixes.stateUndo && !job.undoneCartRemove && u?.unaskedDelete && (job.cartSteps?.size ?? 0) > 0 && bare(u.control?.of ?? '')) {
-    const [itemOf, allSaid] = [bare(u.control.of), [job.asSaid, job.typed, job.written, job.inEnglish].filter(Boolean).map(bare).join(' ')];
+  const cName = String(u?.control?.name ?? '');
+  const colAt = [cName.indexOf(':'), cName.indexOf('：')].filter((i) => i > 0).sort((a, b) => a - b)[0];
+  const rawCartItem = bare(u?.control?.of || (colAt !== undefined ? cName.slice(colAt + 1) : ''));
+  if (fixes.stateUndo && !job.undoneCartRemove && u?.unaskedDelete && (job.cartSteps?.size ?? 0) > 0 && rawCartItem) {
+    const [itemOf, allSaid] = [rawCartItem, [job.asSaid, job.typed, job.written, job.inEnglish].filter(Boolean).map(bare).join(' ')];
     const hasExtraTok = tokenizeMixedScript(itemOf).some((t) => t.script !== 'Number' && t.lower.length >= 2 && !allSaid.includes(t.lower));
+    const selfAddedExact = [...job.cartSteps].some((s) => bare(s).includes(itemOf));
     const missesNamedReq = (u.turnIntent?.requirements ?? []).some((r) => tokenizeMixedScript(bare(r)).some((rt) => rt.script !== 'Number' && rt.lower.length >= 3 && allSaid.includes(rt.lower) && !itemOf.includes(rt.lower)));
-    if (hasExtraTok && (job.cartSteps.size >= 2 || missesNamedReq)) {
+    if (hasExtraTok && (selfAddedExact || job.cartSteps.size >= 2 || missesNamedReq)) {
       job.undoneCartRemove = true;
       Object.assign(u, { risk: 'cart_or_draft', explicitRisk: true, unaskedDelete: false, needsConfirm: false });
     }
@@ -362,7 +366,8 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
     }
     return { ends: FINISHED, isDone: true };
   }
-  if (fixes.stateUndo && u?.risk === 'irreversible_commit' && (Boolean(job.commitConsumed) || (job.pressed?.length ?? 0) > (job.commitBase ?? 0))) {
+  const commitDone = Boolean(job.commitConsumed) || (job.commitAskBase !== undefined ? (job.pressed?.length ?? 0) > job.commitAskBase : (job.pressed?.length ?? 0) > (job.commitBase ?? 0));
+  if (fixes.stateUndo && commitDone && (u?.risk === 'irreversible_commit' || (Boolean(job.hadCommitAsk) && u?.risk === 'cart_or_draft' && !u?.turnIntent?.expects_answer))) {
     if (!job.warnedRepeatCommit) {
       job.warnedRepeatCommit = true;
       return { result: `not pressed again: “${u.control.name || u.control.of || u.control.kind}” was already submitted once for this request. If nothing else was asked, say that the job is done` };
@@ -373,8 +378,13 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
   if (verifiedNonCommit) return null;
   const authCtx = u?.turnIntent && u?.explicitRisk && !job.declinedButtons?.size ? { ...ctx, fixes: { ...fixes, unasked: false, leaves: false, strictSend: false } } : ctx;
   const held = await guardCommit(authCtx, job, step, target, signal);
-  if (!held && fixes.stateUndo && u?.risk === 'irreversible_commit' && !fixes.asks) job.commitConsumed = true;
-  return held || (u?.needsConfirm && fixes.asks ? { asks: makeQuestion(u.control, false) } : null);
+  const out = held || (u?.needsConfirm && fixes.asks ? { asks: makeQuestion(u.control, false) } : null);
+  if (u?.risk === 'irreversible_commit' && (!out || out.asks)) {
+    job.hadCommitAsk = true;
+    job.commitAskBase ??= job.pressed?.length ?? 0;
+  }
+  if (!out && fixes.stateUndo && u?.risk === 'irreversible_commit' && !fixes.asks) job.commitConsumed = true;
+  return out;
 }
 
 // What speaks against the last press, the one of the button `press`. Empty when nothing does. `mail` is the job with its names

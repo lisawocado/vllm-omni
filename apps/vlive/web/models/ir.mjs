@@ -183,6 +183,19 @@ export function canonicalizePointStep(step, controls = [], inPlace = false) {
       Object.assign(out, { x: Math.round(pt[0]), y: Math.round(pt[1]) }); delete out.point; delete out.coordSpace;
     }
   }
+  if (out.do === 'type' && typeof out.on === 'number' && out.text) {
+    const dc = controls.find((c) => c.n === out.on), w = bare(out.text), now = String(dc?.now ?? ''), oi = now.indexOf('options: ');
+    const rawTail = oi !== -1 ? (now.endsWith(' more') && now.lastIndexOf(' and ') > oi ? now.slice(oi + 9, now.lastIndexOf(' and ')) : now.slice(oi + 9)) : '';
+    const opts = Array.isArray(dc?.options) && dc.options.length ? dc.options : rawTail ? rawTail.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    if ((dc?.kind === 'dropdown' || dc?.kind === 'list') && w && opts.length) {
+      const exact = opts.find((o) => bare(o) === w);
+      const sub = exact ? [] : opts.filter((o) => (hasCjkCodepoint(w) ? bare(o).includes(w) : ` ${bare(o)} `.includes(` ${w} `)));
+      const toks = exact || sub.length ? [] : w.split(' ').filter((t) => t && t !== 'doctor' && t !== 'dr');
+      const byTok = toks.length ? opts.filter((o) => toks.every((t) => ` ${bare(o)} `.includes(` ${t} `))) : [];
+      const pick = exact ?? (sub.length === 1 ? sub[0] : byTok.length === 1 ? byTok[0] : null);
+      if (pick) out.text = pick;
+    }
+  }
   return out;
 }
 
@@ -224,6 +237,7 @@ export function isPlanFalsified(p, failed = [], controls = [], view = VIEW_BOX) 
     if (p.op === 'click' && vp && fPt && Math.hypot(vp[0] - fPt[0], vp[1] - fPt[1]) <= 16) return true;
     if (p.op === 'scroll' && low.startsWith(p.dy < 0 ? 'scroll up' : 'scroll down')) return true;
     if (p.op === 'tell') return low.startsWith('tell ') && bare(p.text) === bare(firstQuotedText(said));
+    if (p.op === 'type' && low.startsWith('type ') && bare(p.text) === bare(firstQuotedText(said)) && ((f?.on != null && tid != null && f.on === tid) || !ctrl?.name || bare(said).includes(bare(ctrl.name)))) return true;
     if (p.value !== undefined || p.text) return false;
     if (f?.on != null && tid != null && f.on === tid && (f.do ?? p.op) === p.op) return true;
     const qName = firstQuotedText(said);

@@ -266,7 +266,7 @@ diff -ruN a/apps/vlive/web/models/index.mjs b/apps/vlive/web/models/index.mjs
 diff -ruN a/apps/vlive/web/models/ir.mjs b/apps/vlive/web/models/ir.mjs
 --- a/apps/vlive/web/models/ir.mjs
 +++ b/apps/vlive/web/models/ir.mjs
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,327 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +
@@ -452,6 +452,19 @@ diff -ruN a/apps/vlive/web/models/ir.mjs b/apps/vlive/web/models/ir.mjs
 +      Object.assign(out, { x: Math.round(pt[0]), y: Math.round(pt[1]) }); delete out.point; delete out.coordSpace;
 +    }
 +  }
++  if (out.do === 'type' && typeof out.on === 'number' && out.text) {
++    const dc = controls.find((c) => c.n === out.on), w = bare(out.text), now = String(dc?.now ?? ''), oi = now.indexOf('options: ');
++    const rawTail = oi !== -1 ? (now.endsWith(' more') && now.lastIndexOf(' and ') > oi ? now.slice(oi + 9, now.lastIndexOf(' and ')) : now.slice(oi + 9)) : '';
++    const opts = Array.isArray(dc?.options) && dc.options.length ? dc.options : rawTail ? rawTail.split(',').map((s) => s.trim()).filter(Boolean) : [];
++    if ((dc?.kind === 'dropdown' || dc?.kind === 'list') && w && opts.length) {
++      const exact = opts.find((o) => bare(o) === w);
++      const sub = exact ? [] : opts.filter((o) => (hasCjkCodepoint(w) ? bare(o).includes(w) : ` ${bare(o)} `.includes(` ${w} `)));
++      const toks = exact || sub.length ? [] : w.split(' ').filter((t) => t && t !== 'doctor' && t !== 'dr');
++      const byTok = toks.length ? opts.filter((o) => toks.every((t) => ` ${bare(o)} `.includes(` ${t} `))) : [];
++      const pick = exact ?? (sub.length === 1 ? sub[0] : byTok.length === 1 ? byTok[0] : null);
++      if (pick) out.text = pick;
++    }
++  }
 +  return out;
 +}
 +
@@ -493,6 +506,7 @@ diff -ruN a/apps/vlive/web/models/ir.mjs b/apps/vlive/web/models/ir.mjs
 +    if (p.op === 'click' && vp && fPt && Math.hypot(vp[0] - fPt[0], vp[1] - fPt[1]) <= 16) return true;
 +    if (p.op === 'scroll' && low.startsWith(p.dy < 0 ? 'scroll up' : 'scroll down')) return true;
 +    if (p.op === 'tell') return low.startsWith('tell ') && bare(p.text) === bare(firstQuotedText(said));
++    if (p.op === 'type' && low.startsWith('type ') && bare(p.text) === bare(firstQuotedText(said)) && ((f?.on != null && tid != null && f.on === tid) || !ctrl?.name || bare(said).includes(bare(ctrl.name)))) return true;
 +    if (p.value !== undefined || p.text) return false;
 +    if (f?.on != null && tid != null && f.on === tid && (f.do ?? p.op) === p.op) return true;
 +    const qName = firstQuotedText(said);
@@ -596,7 +610,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +const TYPABLE_KINDS = new Set(['text field', 'number field', 'date field', 'time field', 'search field', 'field', 'dropdown', 'list', 'slider']);
 +const SELECT_ALL_CHORDS = new Set(['control+a', 'ctrl+a', 'controlormeta+a', 'meta+a', 'cmd+a', 'command+a']);
 +const PLACEHOLDER_OPTS = new Set(['', 'nothing', 'select', 'select...', 'select…', 'choose', 'choose...', 'choose…', '请选择']);
-+const SEARCH_TERMS = ['search', 'query', 'find', 'filter', '搜索', '查找', '筛选'];
++const [SEARCH_TERMS, RECEIPT_CUES] = [['search', 'query', 'find', 'filter', '搜索', '查找', '筛选'], ['thank you for your order', 'your order is placed', '订单已生成', '预订成功']];
 +const LEAD_VERBS = ['click ', 'press ', 'tap ', 'select ', 'open ', 'type ', 'scroll ', 'find '];
 +const CLAUSE_STOP = '，。；：！？、,.;:!?\n';
 +const KEYS = { enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight', home: 'Home', end: 'End', pageup: 'PageUp', page_up: 'PageUp', pgup: 'PageUp', pagedown: 'PageDown', page_down: 'PageDown', pgdn: 'PageDown', space: 'Space', ' ': 'Space' };
@@ -836,7 +850,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +      if (opts.length) did += ` The dropdown "${hit?.name || named}"${info.chosen ? ` already has "${info.chosen}" chosen and` : ''} has options: [${opts.join(', ')}]. Use action="type" with coordinate=[${gx}, ${gy}] and text="<exact option>" to select a different option.`;
 +    } else if (hit?.kind === 'slider' && hit.range) did += ` Slider "${hit.name}" has numeric range ${hit.range.min}..${hit.range.max} (now ${hit.value || hit.now}); use action="type" with the exact number.`;
 +  }
-+  if (said || result) did += ` (${said}${result ? ` -> ${result}` : ''})`;
++  if (said || result) did += ` (${said}${result ? ` -> ${result}` : ''})${RECEIPT_CUES.some((c) => result.toLowerCase().includes(c)) ? ' Order/submission succeeded (the basket/form resets after checkout); call action="terminate" if nothing else was requested.' : ''}`;
 +  return { did, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: args })}</tool_call>` };
 +}
 +
@@ -861,7 +875,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  return hist.map((s, idx) => {
 +    const sig = `${s.said ?? ''}\0${s.result ?? ''}`;
 +    if (slot[idx]?.sig === sig) return slot[idx].turn;
-+    const turn = Object.freeze(stepToTurn(s, controls, view, `${sess.turn0Order}|${idx}`, idx === hist.length - 1 ? lastPt : null));
++    const turn = Object.freeze(stepToTurn(s, controls, view, SELECT_NOTES.has(`${key}|${idx}`) ? `${key}|${idx}` : `${sess.turn0Order}|${idx}`, idx === hist.length - 1 ? lastPt : null));
 +    if (slot.length > idx) slot.length = idx;
 +    return (slot[idx] = { sig, turn }).turn;
 +  });
@@ -887,8 +901,8 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +    return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 600 };
 +  }
 +  const asLow = String(ir.asSaid ?? '').toLowerCase(), sess = resolveSession(order, hist, asLow), steps = freezeTurns(sess, ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
-+  const noteAt = (k) => (sess.notes.has(k) ? `\n${sess.notes.get(k)}` : '');
-+  const tailNote = noteAt(hist.length) || (sess.lastNote && hist.length <= sess.lastNoteAt + 1 ? `\n${sess.lastNote}` : (!sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : ''));
++  const noteAt = (k) => (sess.notes.has(k) ? `\n${sess.notes.get(k)}` : ''), doneReceipt = hist.slice(Math.max(0, sess.lastNoteAt)).some((s) => RECEIPT_CUES.some((c) => String(s?.result ?? '').toLowerCase().includes(c)));
++  const tailNote = noteAt(hist.length) || (!doneReceipt && sess.lastNote ? `\n${sess.lastNote}` : (!doneReceipt && !sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : ''));
 +  const turns = steps.map((st, idx) => ({ user: idx === 0 ? sess.turn0Order : `${steps[idx - 1].did}${noteAt(idx)}\n${NEXT_TURN}`, answer: st.answer }));
 +  const trimmed = turns.length > 61 ? [turns[0], ...turns.slice(-60)] : turns;
 +  return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 600, messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${tailNote}${hint}\n${NEXT_TURN}` }] }] };
@@ -1388,7 +1402,7 @@ diff -ruN a/apps/vlive/web/tasks/job/website.mjs b/apps/vlive/web/tasks/job/webs
 diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_graph.mjs
 --- a/tests/apps/vlive_web_model_graph.mjs
 +++ b/tests/apps/vlive_web_model_graph.mjs
-@@ -0,0 +1,867 @@
+@@ -0,0 +1,891 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +import assert from 'node:assert/strict';
@@ -1596,12 +1610,14 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +      past: [
 +        { said: 'click button "去冰"', result: 'the page changed', held: false },
 +        { said: 'click button "+"', result: 'the page changed', held: false },
-+        { said: 'click button "大杯"', result: 'the page changed', held: false },
++        { said: 'click button "Place order"', result: 'the page changed: "Basket (1)" became "Basket (0)"; in sight now: "Thank you for your order", "Your basket is empty."', held: false },
 +      ],
 +    }),
 +    {},
 +  );
-+  assert.doesNotMatch(teaAfterCommit.messages.at(-1).content.find((p) => p.type === 'text').text, /USER CORRECTION|Updated user request/, 'post-commit turn k+2 must not re-inject USER CORRECTION on thank-you screens');
++  const receiptLiveText = teaAfterCommit.messages.at(-1).content.find((p) => p.type === 'text').text;
++  assert.doesNotMatch(receiptLiveText, /USER CORRECTION|Updated user request/, 'post-checkout receipt turn must not re-inject USER CORRECTION on thank-you screens');
++  assert.match(receiptLiveText, /Order\/submission succeeded \(the basket\/form resets after checkout\)/, 'post-checkout receipt must clarify empty basket');
 +  assert.equal(
 +    decodeRole('molmoweb2', 'verifier', 'Clicking Branches is logical.\nReply APPROVE.', authObs).verdict,
 +    'approve',
@@ -1990,6 +2006,28 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +  assert.doesNotMatch(afterGotoReq.messages[2].content, /"goto"/, 'assistant history must replay wait instead of self-priming goto');
 +  const heldVerbatimReq = encodeRole('molmoweb2', 'planner', heldTellObs, { formattedMoment: heldTellMoment });
 +  assert.match(heldVerbatimReq.messages.at(-1).content.at(-1).text, /Reply with ONLY the exact requested words from the page/, 'held tell must prompt exact page words without intro/summary');
++  // #384/#386 (clinic.switch_doctor): model-agnostic dropdown option snapping in canonicalizePointStep/planToWireText + same-text type falsification
++  const docControls = [
++    thing(7, 'dropdown', 'Doctor', {
++      x: 320, y: 220, w: 200, h: 28,
++      options: ['Please choose', 'Dr. Martin Brooks, General medicine', 'Dr. Helen Carter, General medicine'],
++      now: 'chosen: Please choose; options: Please choose, Dr. Martin Brooks, General medicine, Dr. Helen Carter, General medicine',
++    }),
++  ];
++  const qwenDocPlan = decodeRole('qwen_omni', 'planner', 'Select Dr. Brooks.\n{"do":"type","on":"G","text":"Dr. Martin Brooks"}', { controls: [...cafeMapControls, ...docControls] });
++  docControls[0].tag = 'G';
++  assert.equal(planToJobStep({ ...qwenDocPlan, targetId: 7 }, docControls).text, 'Dr. Martin Brooks, General medicine', 'qwen_omni dropdown prefix must snap to unique full option');
++  assert.equal(planToJobStep(asPlan({ op: 'type', targetId: 7, text: 'Doctor Brooks' }), docControls).text, 'Dr. Martin Brooks, General medicine', 'Doctor Brooks token match must snap uniquely');
++  assert.equal(
++    isPlanFalsified(asPlan({ op: 'type', targetId: 7, text: 'Dr. Martin Brooks' }), [{ said: 'type "Dr. Martin Brooks" into dropdown "Doctor"', result: 'nothing was done: there is no option "Dr. Martin Brooks"' }], docControls),
++    true,
++    'repeated failing same-text type on same dropdown must be falsified',
++  );
++  assert.equal(
++    isPlanFalsified(asPlan({ op: 'type', targetId: 7, text: 'Dr. Martin Brooks, General medicine' }), [{ said: 'type "Dr. Martin Brooks" into dropdown "Doctor"', result: 'nothing was done' }], docControls),
++    false,
++    'different option text on same dropdown must NOT be falsified',
++  );
 +
 +  let audioListenerCompleted = false;
 +  const deferredRoomStop = async () => ({ irKind: 'intent', action: 'stop', urgent: false, confidence: 0.65, transcript: 'Honey, wait!' });
