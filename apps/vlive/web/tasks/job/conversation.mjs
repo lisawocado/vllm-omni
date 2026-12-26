@@ -34,7 +34,7 @@ function noted(ctx, [asSaid, inEnglish = asSaid], signal) {
   const [own, english] = [digits(asSaid), digits(inEnglish)];
   const isOne = own === english || isOtherScript(own) || isSameLanguage(own, english);
   const baseWritten = isOne ? own : english;
-  const written = (ctx.fixes?.universalIntent || ctx.fixes?.stateUndo) ? normalizeCodeSwitchedWritten(baseWritten, english) : baseWritten;
+  const written = (ctx.fixes?.universalIntent || ctx.fixes?.stateUndo) ? normalizeCodeSwitchedWritten(baseWritten, english, isOne ? asSaid : '') : baseWritten;
   if (!signal.aborted) ctx.note('written', { words: asSaid, digits: written });
   return asWritten(isOne || !asSaid ? written : asSaid, written, english);
 }

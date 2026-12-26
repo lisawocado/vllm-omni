@@ -78,6 +78,8 @@ test('fixes.universalIntent and fixes.stateUndo default to false, schemas match 
   ];
   assert.deepEqual(extractEntitySpans('帮我把那个 "Red Cup" 和 blue slippers 加进麻辣牛肉面订单', controls), ['Red Cup', 'Blue Slippers', '麻辣牛肉面']);
   assert.equal(normalizeCodeSwitchedWritten('帮我把那个 blue slippers remove 掉', 'Remove the blue slippers'), 'Remove the blue slippers');
+  assert.equal(normalizeCodeSwitchedWritten("Put it with a note, 'Buy new soil 1st.'", "Put it with a note, 'Buy new soil 1st.'", "Put it with a note, 'Buy new soil first.'"), "Put it with a note, 'Buy new soil first.'");
+  assert.equal(normalizeCodeSwitchedWritten('Read the 1st row on May 1st and 21st Street', 'Read the 1st row on May 1st and 21st Street', 'Read the first row on May first and twenty-first Street'), 'Read the 1st row on May 1st and 21st Street');
 });
 
 test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle navigation links, simulation buttons, and archive controls cleanly', async () => {
@@ -166,17 +168,17 @@ test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle naviga
   assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 4 }, 'click button "更新 · ¥40"', new AbortController().signal), null);
   assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 5 }, 'click button "Record"', new AbortController().signal), null);
   assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 6 }, 'click button "Let in" for "Grace Park"', new AbortController().signal), null);
-  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 7 }, 'click button "Checkout"', new AbortController().signal), null);
+  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, { ...safeJob, typed: 'Get the order ready, hold off on paying', written: 'Get the order ready, hold off on paying' }, { do: 'click', on: 7 }, 'click button "Checkout"', new AbortController().signal), null, 'verifiedNonCommit must short-circuit legacy FINISHES/isLeft stop on wizard Checkout');
   assert.equal(
     await heldStep(
       { ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } },
-      { ...safeJob, turnIntent: { ...safeJob.turnIntent, goal_kind: 'filter_or_view', withholds_commit: true } },
+      { ...safeJob, typed: 'Leave the seats and payment to me', written: 'Leave the seats and payment to me', turnIntent: { ...safeJob.turnIntent, goal_kind: 'filter_or_view', withholds_commit: true } },
       { do: 'click', on: 8 },
       'click button "Continue"',
       new AbortController().signal,
     ),
     null,
-    'filterBlocked must never fire when withholds_commit=true or on wizard step opener Continue',
+    'verifiedNonCommit must short-circuit both filterBlocked and legacy FINISHES/isLeft stop on wizard Continue',
   );
   let bsCalls = 0;
   const bsHeld = await heldStep({ ...safeCtx, put: async () => { bsCalls += 1; return ''; } }, safeJob, { do: 'key', key: 'Backspace' }, 'press Backspace', new AbortController().signal);

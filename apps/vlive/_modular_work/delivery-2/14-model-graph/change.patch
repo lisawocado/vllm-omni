@@ -583,7 +583,7 @@ diff -ruN a/apps/vlive/web/models/ir.mjs b/apps/vlive/web/models/ir.mjs
 diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb2.mjs
 --- a/apps/vlive/web/models/molmoweb2.mjs
 +++ b/apps/vlive/web/models/molmoweb2.mjs
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,449 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +
@@ -706,7 +706,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  if (!body) return null;
 +  try {
 +    const parsed = JSON.parse(body), inner = parsed?.arguments ?? parsed, args = typeof inner === 'string' ? JSON.parse(inner) : inner;
-+    return args && typeof args === 'object' ? args : null;
++    return args && typeof args === 'object' ? { ...(parsed?.name && { _tool: String(parsed.name) }), ...args } : null;
 +  } catch { return null; }
 +}
 +
@@ -1000,10 +1000,11 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +      if (allowTell && ans && callArgs.status !== 'failure') return asPlan({ op: 'tell', text: ans, rationale: thought });
 +      return asPlan({ op: 'done', rationale: ans || thought });
 +    }
-+    if (act === 'goto' || act === 'navigate' || act === 'open_url') {
++    const badAct = act || (callArgs._tool && callArgs._tool !== 'computer_use' ? String(callArgs._tool).toLowerCase() : '');
++    if (badAct || callArgs.url) {
 +      const hist = extractHistory(ir, ctx);
 +      if (SELECT_NOTES.size > 128) SELECT_NOTES.clear();
-+      SELECT_NOTES.set(`${ir.jobText}|${hist.length}`, { type: 'no_goto', act, url: String(callArgs.url ?? '') });
++      SELECT_NOTES.set(`${ir.jobText}|${hist.length}`, { type: 'no_goto', act: badAct || 'goto', url: String(callArgs.url ?? '') });
 +    }
 +    return asPlan({ op: 'wait', rationale: thought, needsGrounding: true });
 +  }
@@ -1956,18 +1957,18 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +  const gotoPlan = decodeRole(
 +    'molmoweb2',
 +    'planner',
-+    'Navigate to search.\n<tool_call>{"name":"computer_use","arguments":{"action":"goto","url":"https://google.com"}}</tool_call>',
++    'Navigate to search.\n<tool_call>{"name":"goto","arguments":{"url":"https://google.com"}}</tool_call>',
 +    asObservation({ jobText: 'Cafe goto test', controls: cafeMapControls }),
 +    {},
 +  );
-+  assert.equal(gotoPlan.needsGrounding, true, 'unsupported goto must flag needsGrounding:true (Rank 0)');
++  assert.equal(gotoPlan.needsGrounding, true, 'top-level tool name="goto" must flag needsGrounding:true (Rank 0)');
 +  const afterGotoReq = encodeRole(
 +    'molmoweb2',
 +    'planner',
 +    asObservation({ jobText: 'Cafe goto test', controls: cafeMapControls, screenshotUrl: 'data:img', past: [{ said: 'wait', result: 'nothing changed', held: false }] }),
 +    {},
 +  );
-+  assert.match(JSON.stringify(afterGotoReq.messages), /URL navigation \(goto\) is unavailable here/, 'next turn must inform molmoweb2 that goto is unavailable');
++  assert.match(JSON.stringify(afterGotoReq.messages), /URL navigation \(goto\) is unavailable here/, 'next turn must inform molmoweb2 that top-level name="goto" is unavailable');
 +
 +  let audioListenerCompleted = false;
 +  const deferredRoomStop = async () => ({ irKind: 'intent', action: 'stop', urgent: false, confidence: 0.65, transcript: 'Honey, wait!' });

@@ -120,7 +120,7 @@ function parseToolCall(raw) {
   if (!body) return null;
   try {
     const parsed = JSON.parse(body), inner = parsed?.arguments ?? parsed, args = typeof inner === 'string' ? JSON.parse(inner) : inner;
-    return args && typeof args === 'object' ? args : null;
+    return args && typeof args === 'object' ? { ...(parsed?.name && { _tool: String(parsed.name) }), ...args } : null;
   } catch { return null; }
 }
 
@@ -414,10 +414,11 @@ function decode(role, rawText, ir = {}, ctx = {}) {
       if (allowTell && ans && callArgs.status !== 'failure') return asPlan({ op: 'tell', text: ans, rationale: thought });
       return asPlan({ op: 'done', rationale: ans || thought });
     }
-    if (act === 'goto' || act === 'navigate' || act === 'open_url') {
+    const badAct = act || (callArgs._tool && callArgs._tool !== 'computer_use' ? String(callArgs._tool).toLowerCase() : '');
+    if (badAct || callArgs.url) {
       const hist = extractHistory(ir, ctx);
       if (SELECT_NOTES.size > 128) SELECT_NOTES.clear();
-      SELECT_NOTES.set(`${ir.jobText}|${hist.length}`, { type: 'no_goto', act, url: String(callArgs.url ?? '') });
+      SELECT_NOTES.set(`${ir.jobText}|${hist.length}`, { type: 'no_goto', act: badAct || 'goto', url: String(callArgs.url ?? '') });
     }
     return asPlan({ op: 'wait', rationale: thought, needsGrounding: true });
   }

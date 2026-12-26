@@ -331,8 +331,8 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
     return { ends: FINISHED, isDone: true };
   }
   const verifiedNonCommit = Boolean(u?.explicitRisk && (u.risk === 'safe_ui' || u.risk === 'cart_or_draft') && !target?.leaves);
-  const safeCtx = verifiedNonCommit ? { ...ctx, screen: { ...ctx.screen, controls: controls.map((c) => (c === u.control ? { ...c, asks: false } : c)) } } : ctx;
-  const held = await guardCommit(safeCtx, job, step, verifiedNonCommit && target === u.control ? { ...target, asks: false } : target, signal);
+  if (verifiedNonCommit) return null;
+  const held = await guardCommit(ctx, job, step, target, signal);
   if (!held && fixes.stateUndo && u?.risk === 'irreversible_commit' && !fixes.asks) job.commitConsumed = true;
   return held || (u?.needsConfirm && fixes.asks ? { asks: makeQuestion(u.control, false) } : null);
 }

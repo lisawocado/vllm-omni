@@ -566,18 +566,18 @@ test('N=2 cross-dialect planners collaborate via iterate (propose_critique & deb
   const gotoPlan = decodeRole(
     'molmoweb2',
     'planner',
-    'Navigate to search.\n<tool_call>{"name":"computer_use","arguments":{"action":"goto","url":"https://google.com"}}</tool_call>',
+    'Navigate to search.\n<tool_call>{"name":"goto","arguments":{"url":"https://google.com"}}</tool_call>',
     asObservation({ jobText: 'Cafe goto test', controls: cafeMapControls }),
     {},
   );
-  assert.equal(gotoPlan.needsGrounding, true, 'unsupported goto must flag needsGrounding:true (Rank 0)');
+  assert.equal(gotoPlan.needsGrounding, true, 'top-level tool name="goto" must flag needsGrounding:true (Rank 0)');
   const afterGotoReq = encodeRole(
     'molmoweb2',
     'planner',
     asObservation({ jobText: 'Cafe goto test', controls: cafeMapControls, screenshotUrl: 'data:img', past: [{ said: 'wait', result: 'nothing changed', held: false }] }),
     {},
   );
-  assert.match(JSON.stringify(afterGotoReq.messages), /URL navigation \(goto\) is unavailable here/, 'next turn must inform molmoweb2 that goto is unavailable');
+  assert.match(JSON.stringify(afterGotoReq.messages), /URL navigation \(goto\) is unavailable here/, 'next turn must inform molmoweb2 that top-level name="goto" is unavailable');
 
   let audioListenerCompleted = false;
   const deferredRoomStop = async () => ({ irKind: 'intent', action: 'stop', urgent: false, confidence: 0.65, transcript: 'Honey, wait!' });
