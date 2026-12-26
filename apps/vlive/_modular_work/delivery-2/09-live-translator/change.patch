@@ -1,0 +1,381 @@
+--- a/apps/vlive/web/models/qwen_omni/index.mjs
++++ b/apps/vlive/web/models/qwen_omni/index.mjs
+@@ -17,7 +17,7 @@ export { halting } from './halt.mjs';
+ export * as listing from './listing.mjs';
+ export * as live from './live.mjs';
+ export * as moments from './moments.mjs';
+-export { begun } from './moments.mjs';
++export { begun, saysFirstPrefix } from './moments.mjs';
+ export { nicknamed, pointing } from './pointing.mjs';
+ export * as practice from './practice.mjs';
+ export * as reply from './replies.mjs';
+--- a/apps/vlive/web/models/qwen_omni/moments.mjs
++++ b/apps/vlive/web/models/qwen_omni/moments.mjs
+@@ -105,3 +105,6 @@ export function begun(facts, past) {
+   const words = [...stuck, ...facts];
+   return words.length ? `${words.join(' ')} So` : '';
+ }
++
++// Round 4 live-translator assistant prefix: states the job (with inner quotes sanitized) and paraphrases the page message before acting.
++export const saysFirstPrefix = (jobLine) => `The job is "${String(jobLine ?? '').replaceAll('"', "'")}", and the page says that `;
+--- a/apps/vlive/web/tasks/job/guard.mjs
++++ b/apps/vlive/web/tasks/job/guard.mjs
+@@ -23,7 +23,11 @@ const isHeldFor = (past, why) => past.slice(past.findLastIndex(({ held }) => !he
+ 
+ export const isQuestion = (line, fixes) => (fixes.careful ? wantsAnswerToo(line) : wantsAnswer(line));
+ export const elsewhereNote = (link) => careful.isElsewhere(link);
+-export const normalizeCarefulStep = (aim, controls) => meant.asEnter(careful.asChoice(aim, controls), controls);
++import { maybeTranslateStep } from './translate.mjs';
++export const normalizeCarefulStep = async (aim, controls, ctx, job, signal) => {
++  const base = ctx?.fixes?.careful || !ctx ? meant.asEnter(careful.asChoice(aim, controls), controls) : aim;
++  return ctx ? maybeTranslateStep(base, controls, ctx, job, signal) : base;
++};
+ 
+ export function parseModelStep(answer, controls, past, fixes) {
+   const step = read(answer, fixes, controls) ?? (fixes.careful ? meant.inWords(answer, controls, fixes) : null);
+--- a/apps/vlive/web/tasks/job/loop.mjs
++++ b/apps/vlive/web/tasks/job/loop.mjs
+@@ -153,7 +153,7 @@ export class Agent extends Listening {
+     if (signal.aborted) return { aborted: true };
+     if (wish === undefined) return { ends: NO_ANSWER };
+     const { step: aim, why } = fixes.map && wish && !agreedYes ? await placedStep(ctx, job, wish, signal) : { step: wish };
+-    const step = fixes.careful && !agreedYes && !why ? normalizeCarefulStep(aim, controls) : aim;
++    const step = !agreedYes && !why ? await normalizeCarefulStep(aim, controls, ctx, job, signal) : aim;
+     if (signal.aborted) return { aborted: true };
+     const said = told(step, controls, fixes);
+     const held = agreedYes ? null : why ? { result: why } : await heldStep(ctx, job, step, said, signal);
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -286,6 +286,7 @@ export const job = {
+     stuck: true, // if nothing came of five steps, the page stops and says so
+     pairs: true, // which words are similar is asked once before the first click, and kept
+     more: true, // still more notes: what isn't opened yet, how often a thing is there, which dishes carry the picture
++    says_first: true, // live translator: ask plainly first, retry with "The job is ..., and the page says that" when a page notice is overlooked
+     unasked: true, // a press that deletes, in a job that says nothing about it, goes to the model once before the user is asked
+     //
+     // (end of stuck guard, word pairs & extended facts)
+--- /dev/null
++++ b/apps/vlive/web/tasks/job/translate.mjs
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Live translator (Item 9, Round 4 `says_first` design):
++// Ask plainly first. Only when the last step returned an unexpected website message AND the model's reasoning overlooked it,
++// retry with the assistant prefix `The job is "...", and the page says that ` while keeping the original message verbatim.
++// Restricted to undoable steps — never triggers on or escalates into sending, paying, booking, or deleting.
++import { examples, rules, saysFirstPrefix } from '../../models/index.mjs';
++import { inWords, speaksOf } from './careful/meant.mjs';
++import { whatIsBig } from './check.mjs';
++import { drawingsOn, asThing, mapExamples, mapRules } from './map/index.mjs';
++import { read } from './steps.mjs';
++import { wantsAnswer, wantsAnswerToo } from './tell.mjs';
++
++const ATTRIBUTION = /\b(?:the page says|page says|message says|notice says|error says|banner says|warning says|it says|says that)\b/i;
++const BUILTIN_REFUSAL =
++  /^nothing was done: (?:it is switched off|it is no longer on the page|it can't be typed in|that is not on the page now|the page has changed since you looked|the page was busy|something else (?:lies over it now|that can be pressed lies on it)|a step on a website needs a thing from the list|a scroll area can only be scrolled|a dropdown takes one option|a click doesn't choose anything|a slider only takes a number|this slider takes a number|a date field takes|a time field takes|it takes a text like|it has to be pressed first|nobody can type into|there is no (?:option|such key)|there is nothing at that place|that place is outside the window|no editor opened in this cell|the cell still says "|the cursor does not go there|no text box is chosen|this box did not take|the last words are not before|this checks whether a person|only the person (?:can|types)|you can't type into|that only takes)/i;
++const MESSAGE_CUE =
++  /(?:\d\s*(?:->|→|=>)\s*\d|\b(?:[45]0\d|err(?:or)?[_ -]?\d+|error|failed|failure|invalid|expired|required|cannot|can't|unable|denied|blocked|forbidden|unavailable|exceeded|limit|maximum|minimum|reload|retry|out of stock|sold out|not found|wrong|missing)\b|ungültig|fehler|gesperrt|nicht möglich|bitte neu|inválid[oa]|agotad[oa]|bloquead[oa]|erreur|invalide|épuisé|impossible|错误|失败|无效|过期|不足|售罄|无法|不能|上限|重试|刷新)/i;
++const TRANSITION = /(\d+(?:\.\d+)?)\s*(?:->|→|=>)\s*(\d+(?:\.\d+)?)/g;
++const CJK_RUN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,}/gu;
++
++export function extractPageMessage(past) {
++  const last = past.at(-1);
++  if (!last || last.held || !last.result) return '';
++  const { result } = last;
++  const explicit = result.match(/\bthe page says:\s*(?:"([^"]+)"|“([^”]+)”|(.+))$/i);
++  if (explicit) return (explicit[1] ?? explicit[2] ?? explicit[3] ?? '').trim();
++  const appeared = result.match(/\bin sight now:\s*"([^"]+)"/i)?.[1]?.trim() ?? '';
++  if (appeared && MESSAGE_CUE.test(appeared)) return appeared;
++  return !BUILTIN_REFUSAL.test(result) ? (result.match(/^nothing was done:\s*(.+)$/i)?.[1]?.trim() ?? '') : '';
++}
++
++const numbers = (text) => new Set(String(text ?? '').match(/\d+(?:\.\d+)?/g) ?? []);
++const transitions = (text) => [...String(text ?? '').matchAll(TRANSITION)].map(([, from, to]) => ({ from, to }));
++
++function dropsTransitionTarget(reason, message) {
++  const pairs = transitions(message);
++  const seen = pairs.length ? numbers(reason) : null;
++  return Boolean(seen && pairs.some(({ from, to }) => from !== to && seen.has(from) && !seen.has(to)));
++}
++
++export function takesUp(reason, message, { job = '', pageText = '', lastStep = '' } = {}) {
++  if (!reason || !message || dropsTransitionTarget(reason, message)) return false;
++  if (ATTRIBUTION.test(reason)) return true;
++  const known = `${job} ${pageText} ${lastStep}`;
++  const novelWords = (String(message).match(/\p{L}{4,}/gu) ?? []).filter((w) => !speaksOf(known, w));
++  if (novelWords.some((w) => speaksOf(reason, w))) return true;
++  for (const run of String(message).match(CJK_RUN) ?? []) {
++    for (let i = 0; i < run.length - 1; i += 1) {
++      const pair = run.slice(i, i + 2);
++      if (!known.includes(pair) && reason.includes(pair)) return true;
++    }
++  }
++  const staleFroms = new Set(transitions(message).filter(({ from, to }) => from !== to).map(({ from }) => from));
++  const [knownNums, reasonNums] = [numbers(known), numbers(reason)];
++  return [...numbers(message)].some((n) => !staleFroms.has(n) && !knownNums.has(n) && reasonNums.has(n));
++}
++
++export function isBigAction(step, controls, fixes) {
++  if (!step || !['click', 'type', 'key'].includes(step.do)) return false;
++  const list = step.goal || step.spot ? [...controls, asThing(step)] : controls;
++  return Boolean(whatIsBig(step, list, Boolean(fixes?.strictSend)));
++}
++
++export function shouldRetryWithSaysFirst({ step, controls, past, jobLine, pageText = '', fixes }) {
++  if (!step || step.do === 'done' || step.do === 'tell' || !step.why?.trim()) return null;
++  const message = extractPageMessage(past);
++  if (!message || !jobLine || isBigAction(step, controls, fixes)) return null;
++  if (takesUp(step.why, message, { job: jobLine, pageText, lastStep: past.at(-1)?.said ?? '' })) return null;
++  return { message, begins: saysFirstPrefix(jobLine) };
++}
++
++export function acceptTranslatedStep({ plainStep, retriedStep, controls, message = '', fixes }) {
++  if (!retriedStep) return { step: plainStep, accepted: false, reason: 'unreadable' };
++  if (isBigAction(retriedStep, controls, fixes)) return { step: plainStep, accepted: false, reason: 'big_action' };
++  if (dropsTransitionTarget(retriedStep.why ?? '', message)) return { step: plainStep, accepted: false, reason: 'dropped_transition' };
++  return { step: retriedStep, accepted: true, reason: 'ok' };
++}
++
++export async function maybeTranslateStep(step, controls, ctx, job, signal) {
++  const { fixes, screen } = ctx;
++  if (!fixes?.says_first || signal?.aborted) return step;
++  const jobLine = job.typed || job.written;
++  const pageText = controls.map(({ name, of }) => `${name ?? ''} ${of ?? ''}`).join(' ');
++  const retry = shouldRetryWithSaysFirst({ step, controls, past: job.past, jobLine, pageText, fixes });
++  if (!retry) return step;
++  const isQ = fixes.tell && (fixes.careful ? wantsAnswerToo(job.written) : wantsAnswer(job.written));
++  const [drawing] = fixes.map ? drawingsOn(controls).filter(({ out, isTold }) => !out && !isTold).sort((a, b) => b.w * b.h - a.w * a.h) : [];
++  const after = [
++    { type: 'image_url', image_url: { url: screen.shown() } },
++    ...(drawing ? [{ type: 'image_url', image_url: { url: screen.drawing(drawing).url } }] : []),
++    { type: 'text', text: ctx.inWriting(job) },
++  ];
++  const instructions = rules(fixes, isQ, fixes.map ? mapRules(controls) : '') + examples(fixes, fixes.map ? mapExamples(controls) : []);
++  const retried = await ctx.put({ sound: job.sound, silent: Boolean(job.typed), instructions, after, begins: retry.begins, maxTokens: 220 }, signal);
++  if (signal?.aborted) return step;
++  const parsed = retried ? (read(retried, fixes, controls) ?? (fixes.careful ? inWords(retried, controls, fixes) : null)) : null;
++  const verdict = acceptTranslatedStep({ plainStep: step, retriedStep: parsed, controls, message: retry.message, fixes });
++  ctx.note('translated', { message: retry.message, accepted: verdict.accepted, why: verdict.reason });
++  if (verdict.accepted && verdict.step?.why) ctx.note('text', { text: verdict.step.why });
++  return verdict.step;
++}
+--- /dev/null
++++ b/tests/apps/vlive_web_job_translate.mjs
+@@ -0,0 +1,206 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++import { saysFirstPrefix } from '../../apps/vlive/web/models/index.mjs';
++import { Agent } from '../../apps/vlive/web/tasks/job/loop.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++import {
++  acceptTranslatedStep,
++  extractPageMessage,
++  isBigAction,
++  shouldRetryWithSaysFirst,
++  takesUp,
++} from '../../apps/vlive/web/tasks/job/translate.mjs';
++
++const thing = (n, kind, name, more = {}) => ({
++  n,
++  tag: ' ABCDEF'[n],
++  id: n,
++  kind,
++  name,
++  of: '',
++  now: '',
++  value: '',
++  place: '',
++  out: '',
++  x: 100,
++  y: 60 * n,
++  w: 60,
++  h: 30,
++  ...more,
++});
++
++test('extractPageMessage finds explicit page messages, newly appeared notices, and custom refusals while skipping standard results', () => {
++  assert.equal(extractPageMessage([]), '');
++  assert.equal(extractPageMessage([{ said: 'click A', result: 'nothing changed', held: false }]), '');
++  assert.equal(extractPageMessage([{ said: 'click A', result: 'the page says: "Code expired"', held: true }]), '');
++  assert.equal(extractPageMessage([{ said: 'click A', result: 'the page says: "503 GET /menu — full reload needed"', held: false }]), '503 GET /menu — full reload needed');
++  assert.equal(extractPageMessage([{ said: 'click A', result: 'the page changed: in sight now: "Code ungültig — bitte neu eingeben"', held: false }]), 'Code ungültig — bitte neu eingeben');
++  assert.equal(extractPageMessage([{ said: 'type "Oslo" into "From"', result: 'the page changed: in sight now: "Oslo, Norway"', held: false }]), '');
++  // Ordinary >=18-char inbox/cart items scrolling into sight after a delete must NOT be mistaken for error notices.
++  assert.equal(
++    extractPageMessage([{ said: 'click "Delete"', result: 'the page changed: in sight now: "会员日：全场八折 - 帐篷、睡袋和炉具都有折扣，只限本周末。"', held: false }]),
++    '',
++  );
++  assert.equal(
++    extractPageMessage([{ said: 'click "Remove"', result: 'the page changed: in sight now: "Blue Slippers — Size 9 — $24.00"', held: false }]),
++    '',
++  );
++  assert.equal(extractPageMessage([{ said: 'click A', result: 'nothing was done: it is no longer on the page', held: false }]), '');
++  assert.equal(
++    extractPageMessage([{ said: 'click "People"', result: 'nothing was done: a slider only takes a number. Use "type" with the number as the text', held: false }]),
++    '',
++  );
++  assert.equal(extractPageMessage([{ said: 'type "hi" into A', result: 'nothing was done: nobody can type into a button', held: false }]), '');
++  assert.equal(extractPageMessage([{ said: 'click A', result: 'nothing was done: max_qty: 6 -> 3', held: false }]), 'max_qty: 6 -> 3');
++});
++
++test('saysFirstPrefix sanitizes inner double quotes so quoted link/button names never corrupt prompt syntax', () => {
++  assert.equal(
++    saysFirstPrefix('Click the link "urna" and open "Menu"'),
++    `The job is "Click the link 'urna' and open 'Menu'", and the page says that `,
++  );
++});
++
++test('takesUp detects overlooked vs acknowledged English, Unicode/accented, and CJK page messages', () => {
++  const ctx = { job: 'Apply the promo code', pageText: 'Promo code Apply', lastStep: 'click "Apply"' };
++  assert.equal(takesUp('The promo code is already typed in.', 'Coupon expired yesterday', ctx), false);
++  assert.equal(takesUp('The coupon expired so I need another one.', 'Coupon expired yesterday', ctx), true);
++  assert.equal(takesUp('The page says it failed.', 'ERR_409', ctx), true);
++  assert.equal(takesUp('I will click Apply on the promo code.', 'Promo code rejected by server', ctx), false);
++  assert.equal(takesUp('Der Code ist ungültig, also lösche ich ihn.', 'Code ungültig', ctx), true);
++  assert.equal(takesUp('El código es inválido, pruebo otro.', 'Código inválido', ctx), true);
++  assert.equal(takesUp('提示库存不足，换一个商品。', '库存不足，请更换商品', ctx), true);
++  assert.equal(takesUp('我继续点击应用按钮。', '库存不足，请更换商品', ctx), false);
++});
++
++test('takesUp and acceptTranslatedStep guard against Round 4 arrow-transition misreads (12 -> 14, 6 -> 3)', () => {
++  const ctx = { job: 'Buy 6 bags', pageText: 'Quantity bags', lastStep: 'type "6" into "Quantity"' };
++  assert.equal(takesUp('The max_qty is 6 so I am done.', 'max_qty: 6 -> 3', ctx), false);
++  assert.equal(takesUp('The limit changed to 3 so I must lower the quantity.', 'max_qty: 6 -> 3', ctx), true);
++  const controls = [thing(1, 'button', 'Reload'), thing(2, 'button', 'Add to cart')];
++  const plainStep = { do: 'click', on: 1, why: 'Reload the page.' };
++  const badRetry = { do: 'click', on: 2, why: 'The price is 12 USD so I add it.' };
++  const goodRetry = { do: 'click', on: 2, why: 'The price changed from 12 to 14 USD.' };
++  assert.equal(acceptTranslatedStep({ plainStep, retriedStep: badRetry, controls, message: '12 -> 14 USD' }).accepted, false);
++  assert.equal(acceptTranslatedStep({ plainStep, retriedStep: goodRetry, controls, message: '12 -> 14 USD' }).accepted, true);
++});
++
++test('says_first never retries on BIG actions (forwarding fixes.strictSend) and never accepts a retry that escalates to BIG', () => {
++  const controls = [
++    thing(1, 'button', 'Reload'),
++    thing(2, 'button', 'Pay now'),
++    thing(3, 'button', 'Delete account'),
++    thing(4, 'button', 'Sign up', { asks: true }),
++  ];
++  const past = [{ said: 'click "Apply"', result: 'the page says: "503 GET /menu — full reload needed"', held: false }];
++  const payStep = { do: 'click', on: 2, why: 'Continue to payment.' };
++  const delStep = { do: 'click', on: 3, why: 'Remove it.' };
++  const signUpStep = { do: 'click', on: 4, why: 'Register now.' };
++  const reloadStep = { do: 'click', on: 1, why: 'Looks fine.' };
++  const strictFixes = { strictSend: true };
++
++  assert.equal(isBigAction(payStep, controls, strictFixes), true);
++  assert.equal(isBigAction(delStep, controls, strictFixes), true);
++  assert.equal(isBigAction(signUpStep, controls, strictFixes), true);
++  assert.equal(isBigAction(reloadStep, controls, strictFixes), false);
++  assert.equal(shouldRetryWithSaysFirst({ step: payStep, controls, past, jobLine: 'Buy tickets', fixes: strictFixes }), null);
++  assert.equal(shouldRetryWithSaysFirst({ step: signUpStep, controls, past, jobLine: 'Create account', fixes: strictFixes }), null);
++  // Never hijack `done`, `tell`, or terse reason-less JSON steps (`!step.why`).
++  assert.equal(shouldRetryWithSaysFirst({ step: { do: 'done', why: 'Finished.' }, controls, past, jobLine: 'Delete scam mail' }), null);
++  assert.equal(shouldRetryWithSaysFirst({ step: { do: 'tell', text: 'Closed', why: 'Found it.' }, controls, past, jobLine: 'Read status' }), null);
++  assert.equal(shouldRetryWithSaysFirst({ step: { do: 'click', on: 1, why: '' }, controls, past, jobLine: 'Open menu' }), null);
++
++  const retry = shouldRetryWithSaysFirst({ step: reloadStep, controls, past, jobLine: 'Open "menu"', fixes: strictFixes });
++  assert.equal(retry?.begins, `The job is "Open 'menu'", and the page says that `);
++
++  const escalated = acceptTranslatedStep({ plainStep: reloadStep, retriedStep: payStep, controls, message: retry.message, fixes: strictFixes });
++  assert.equal(escalated.accepted, false);
++  assert.equal(escalated.reason, 'big_action');
++  assert.deepEqual(escalated.step, reloadStep);
++});
++
++test('Agent integration: asks plainly first, retries with says_first prefix only when message overlooked, keeps original message verbatim, respects switch OFF', async () => {
++  async function runScenario({ fixesOverride = {}, plainWhy, plainStep, retryStep }) {
++    const asks = [];
++    const notes = [];
++    const took = [];
++    const controls = [
++      thing(1, 'button', 'Show menu'),
++      thing(2, 'button', 'Reload'),
++      thing(3, 'button', 'Pay'),
++    ];
++    let stepCalls = 0;
++    const screen = {
++      controls: [],
++      cells: [],
++      heard() {},
++      async look() {
++        screen.controls = controls;
++      },
++      async take(step) {
++        took.push(step);
++        if (took.length === 1) return { over: false, result: 'the page says: "503 GET /menu — full reload needed"' };
++        return { over: false, result: 'the page changed: reloaded' };
++      },
++      shown: () => 'data:shown',
++      cutOut: () => 'data:cut',
++      wholePage: () => 'data:page',
++      closeUp: () => 'data:close',
++      drawing: () => ({ url: 'data:d', look: Array(16).fill(1), placeOf: ([x, y]) => ({ x, y }) }),
++    };
++    const agent = new Agent({
++      screen,
++      task: { ...job, fixes: { ...job.fixes, check: false, finds: false, more: false, pairs: false, sure: false, ...fixesOverride } },
++      note: (kind, fields) => notes.push({ kind, ...fields }),
++      recorded: () => [],
++      ask: async (parts) => {
++        asks.push(parts);
++        stepCalls += 1;
++        if (stepCalls === 1) return 'Click Apply first.\n{"do": "click", "on": "A"}';
++        if (parts.begins?.startsWith('The job is ')) return `it needs a full reload.\n${JSON.stringify(retryStep)}`;
++        if (stepCalls === 2) return `${plainWhy}\n${JSON.stringify(plainStep)}`;
++        return 'All finished.\n{"do": "done"}';
++      },
++    });
++    await agent.typed('Open the menu');
++    return { asks, notes, took };
++  }
++
++  const overlooked = await runScenario({
++    plainWhy: 'The page looks normal so I will click Show menu again.',
++    plainStep: { do: 'click', on: 'A' },
++    retryStep: { do: 'click', on: 'B' },
++  });
++  const retryAsk = overlooked.asks.find((a) => a.begins?.startsWith('The job is '));
++  assert.ok(retryAsk, 'expected a says_first retry call');
++  assert.equal(retryAsk.begins, 'The job is "Open the menu", and the page says that ');
++  assert.match(retryAsk.after.at(-1).text, /503 GET \/menu — full reload needed/, 'original message must stay verbatim in retry prompt');
++  assert.equal(overlooked.took.length, 2);
++  assert.equal(overlooked.took[1].on, 2);
++  assert.ok(overlooked.notes.some((n) => n.kind === 'translated' && n.accepted === true));
++
++  const acknowledged = await runScenario({
++    plainWhy: 'The 503 error says a full reload is needed.',
++    plainStep: { do: 'click', on: 'B' },
++    retryStep: { do: 'click', on: 'B' },
++  });
++  assert.equal(acknowledged.asks.some((a) => a.begins?.startsWith('The job is ')), false);
++
++  const switchOff = await runScenario({
++    fixesOverride: { says_first: false },
++    plainWhy: 'The page looks normal so I will click Show menu again.',
++    plainStep: { do: 'click', on: 'A' },
++    retryStep: { do: 'click', on: 'B' },
++  });
++  assert.equal(switchOff.asks.some((a) => a.begins?.startsWith('The job is ')), false);
++
++  const bigPlain = await runScenario({
++    plainWhy: 'Looks ready.',
++    plainStep: { do: 'click', on: 'C' },
++    retryStep: { do: 'click', on: 'B' },
++  });
++  assert.equal(bigPlain.asks.some((a) => a.begins?.startsWith('The job is ')), false);
++});
+--- a/tests/apps/vlive_web_requests.txt
++++ b/tests/apps/vlive_web_requests.txt
+@@ -4220,6 +4220,7 @@ like job, a yes by voice, then the next one, 2
+  "pages",
+  "rows",
+  "written",
++ "says_first",
+  "map",
+  "empty",
+  "large"

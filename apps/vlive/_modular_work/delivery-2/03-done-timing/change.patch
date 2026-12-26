@@ -1,0 +1,870 @@
+--- a/apps/vlive/web/models/qwen_omni/replies.mjs
++++ b/apps/vlive/web/models/qwen_omni/replies.mjs
+@@ -71,6 +71,12 @@ export const isMissing = (words) =>
+ export const isStillOpen = (parts) =>
+   `not done yet, ${parts.length > 1 ? 'these parts of the job are' : 'this part of the job is'} still open: ${parts.join('; ')}`;
+ export const notSaved = (letter, button, since) => `not done yet: ${letter}. ${button} was ${since}`;
++export const pickSuggestion = (field, suggestions) =>
++  `not done yet: you typed into ${quoted(field)}, and suggestions are open (${suggestions}). Pick one before finishing`;
++export const applyChanges = (letter, button) =>
++  `not done yet: changes were made on the page, and ${letter}. ${button} has not been pressed yet to apply them`;
++export const missingFieldValue = (value, letter, field) =>
++  `not done yet: the job asks for ${quoted(value)}, and ${letter}. ${field} does not show it yet`;
+ export const notTriedAgain = (step, answer) => `not done yet: ${step} was answered with ${quoted(answer)}, and it was not tried again since`;
+ export const otherChosen = (wanted, dropdown, chosen) => `not done yet: the job says ${quoted(wanted)}, but ${dropdown} is on ${quoted(chosen)}`;
+ 
+--- a/apps/vlive/web/tasks/job/careful/index.mjs
++++ b/apps/vlive/web/tasks/job/careful/index.mjs
+@@ -7,6 +7,7 @@
+ // on the website the job is done, and at “done” of a job with several parts which of them is still open. The page carries the answers along as facts. What
+ // the page says to a step, and which button was not pressed since something was changed, is told by the reader of the page.
+ import { whatIsBig } from '../check.mjs';
++import { deterministicDoneCheck, hasUnverifiedClauses } from '../done_check.mjs';
+ import { becameOf, placeOf } from '../replies.mjs';
+ import { called } from '../steps.mjs';
+ import { bare, escaped } from '../words.mjs';
+@@ -265,3 +266,17 @@ export function demanded(past, said) {
+ const LATER = /(?<!\p{L})(?:again|once more|later|in a (?:moment|minute)|wait|noch einmal|erneut|später|réessa\p{L}*|plus tard|de nuevo|más tarde)(?!\p{L})|再试|重试|稍[后候]/iu;
+ 
+ export const { isStillOpen } = reply;
++
++export function checkBeforeDone(job, controls) {
++  const line = job.typed || job.written || '';
++  const checked = (job.doneChecked ??= []);
++  const seen = checked.filter((k) => k.startsWith(`${line}::`)).map((k) => k.slice(line.length + 2));
++  const hit = deterministicDoneCheck(line, controls, job.past, seen, Boolean(job.unsaved));
++  if (!hit) return null;
++  checked.push(`${line}::${hit.key}`);
++  if (hit.kind === 'suggest') return reply.pickSuggestion(hit.field, hit.suggestions);
++  if (hit.kind === 'apply') return reply.applyChanges(hit.target.tag ?? hit.target.n, called(hit.target));
++  return reply.missingFieldValue(hit.value, hit.target.tag ?? hit.target.n, called(hit.target));
++}
++
++export const shouldKeepSure = (job) => hasUnverifiedClauses(job.typed || job.written, job.past.slice(job.since));
+--- /dev/null
++++ b/apps/vlive/web/tasks/job/done_check.mjs
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Deterministic pre-"done" verification (`doneCheck`): grounds open autocomplete suggestions, unapplied filter/form buttons,
++// requested numeric values (including single-digit & compound EN/ZH spoken numbers), and requested checkbox/option labels.
++import { called } from './steps.mjs';
++import { bare, BIG, contentOf, escaped, isMarked, unquoted } from './words.mjs';
++
++const APPLY_BTN = /^(?:ok(?:ay)?|apply|apply filters?|confirm filters?|save|save changes|save draft|update|set|done|确定|确认筛选|应用|应用筛选|保存|保存草稿)$/iu;
++const TOGGLE_STATE = /\b(?:collapsed|expanded|marked|selected)\b/i;
++const HAS_CURSOR = ({ isFocused, now }) => Boolean(isFocused) || /has the cursor/.test(now ?? '');
++const ONES = { zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19 };
++const TENS = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
++const ZH_NUM = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
++
++function zhToNumber(raw) {
++  if (/点/.test(raw)) {
++    const [a, b] = raw.split('点');
++    return `${zhToNumber(a)}.${[...b].map((c) => ZH_NUM[c] ?? '').join('')}`;
++  }
++  let [total, cur] = [0, 0];
++  for (const ch of raw) {
++    if (ch === '百') [total, cur] = [total + (cur || 1) * 100, 0];
++    else if (ch === '十') [total, cur] = [total + (cur || 1) * 10, 0];
++    else if (ch in ZH_NUM) cur = ZH_NUM[ch];
++  }
++  return String(total + cur);
++}
++
++export function normalizeSpokenNumbers(text) {
++  return String(text ?? '')
++    .replace(/\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+and\s+a\s+half\b/gi, (_, w) => `${ONES[w.toLowerCase()]}.5`)
++    .replace(/\b(?:a|one)\s+hundred\b/gi, '100')
++    .replace(/\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(one|two|three|four|five|six|seven|eight|nine))?\b/gi, (_, t, o) => String(TENS[t.toLowerCase()] + (o ? ONES[o.toLowerCase()] : 0)))
++    .replace(/\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)\b/gi, (m) => String(ONES[m.toLowerCase()]))
++    .replace(/[一二两三四五六七八九]?百[零〇一二三四五六七八九十]*|[一二三四五六七八九]?十[一二三四五六七八九]?|[零〇一二两三四五六七八九]点[零〇一二三四五六七八九]+/gu, zhToNumber)
++    .replace(/(?<=(?:第|评分|音量|亮度|速度|至少|最多|低于|高于|不超过)\s*)[零〇一二两三四五六七八九]|[零〇一二两三四五六七八九](?=\s*(?:星|件|个|份|页|号|元|块|折|%|分|秒|小时|天|人|张|本|杯|袋|次))/gu, (d) => String(ZH_NUM[d]));
++}
++
++export function openSuggestions(controls, past) {
++  const last = past.filter(({ held }) => !held).at(-1);
++  const typed = last?.said.match(/^type "([^"]*)" into /)?.[1]?.trim() ?? '';
++  if (!typed) return null;
++  const shown = [...String(last.result ?? '').matchAll(/in sight now: (.*?)(?:; |$)/g)].flatMap(([, l]) => [...l.matchAll(/"([^"]*)"/g)].map(([, w]) => w));
++  const field = controls.find((one) => one.n && /field/.test(one.kind) && (HAS_CURSOR(one) || bare(contentOf(one)) === bare(typed)));
++  const items = controls.filter(
++    (one) => one.n && one.kind === 'item' && one.name && (shown.includes(one.name) || (field && HAS_CURSOR(field) && bare(one.name).startsWith(bare(typed)) && bare(one.name) !== bare(typed))),
++  );
++  return items.length ? { key: `suggest:${field?.name || typed}`, field: field?.name || 'the field', suggestions: items.slice(0, 3).map((i) => `"${i.name}"`).join(', ') } : null;
++}
++
++export function unappliedFilter(controls, past) {
++  const did = past.filter(({ held }) => !held);
++  const isBtn = (one) => one.n && one.kind === 'button' && APPLY_BTN.test(one.name) && !BIG.test(one.name) && !one.opens && !TOGGLE_STATE.test(one.now ?? '');
++  const flagged = controls.find((one) => isBtn(one) && /not pressed yet since/.test(one.now ?? ''));
++  if (flagged) return { key: `apply:${flagged.n}`, target: flagged };
++  const lastEdit = did.findLastIndex(({ said, result }) => !/^nothing/.test(result) && /^(?:type |click (?:checkbox|radio|dropdown|item))/.test(said));
++  if (lastEdit < 0 || !controls.some((one) => one.n && /dropdown|checkbox|radio|slider|field/.test(one.kind))) return null;
++  for (const btn of controls.filter(isBtn)) {
++    if (/^done$/i.test(btn.name) && !/(?:dialog|modal|popup|filter)/i.test(btn.where ?? '')) continue;
++    const pressedAt = did.findLastIndex(({ said }) => said === `click ${called(btn)}`);
++    if (pressedAt > lastEdit) continue;
++    if (btn.of) {
++      const ofBare = bare(btn.of);
++      const touched = did.slice(Math.max(0, pressedAt + 1)).some(({ said }) => {
++        const t = bare(said.match(/(?:into|click)\s+(?:text\s+field|field|dropdown|checkbox|radio|slider|item)\s+"([^"]+)"/i)?.[1] ?? '');
++        return t && (t.includes(ofBare) || ofBare.includes(t));
++      });
++      if (!touched) continue;
++    }
++    return { key: `apply:${btn.n}`, target: btn };
++  }
++  return null;
++}
++
++const NUMERIC_SPECS = [
++  [/(?<!\b(?:rated?|rating)\s+)\b(?:up to|under|max(?:imum)?(?: price)?|at most|below|no more than|nothing over|less than)\s+\$?(\d+(?:\.\d+)?)\b|(?:不超过|最多|低于|最高)\s*(\d+(?:\.\d+)?)/giu, /\b(?:max|price|budget|limit|to)\b|最高|价格|上限/i],
++  [/\b(?:nothing\s+)?rated?\s*(?:at least|below|above|>=?|of)\s*(\d+(?:\.\d+)?)\b|\brating\s*(?:at least|above|>=?|of)?\s*(\d+(?:\.\d+)?)\b|\b(\d+(?:\.\d+)?)\+?\s*stars?\b|评分[^\d]{0,6}(\d+(?:\.\d+)?)/giu, /\b(?:rat(?:e|ing)|stars?)\b|评分/i],
++  [/\b(?:volume|loudness|brightness|speed)\s*(?:goes to|set to|to|at|=)?\s*(\d+(?:\.\d+)?)\b|(音量|亮度|速度)[^\d]{0,6}(\d+(?:\.\d+)?)/giu, null],
++];
++const NEG_BEFORE = /(?:\b(?:not|without|no|never|except|instead of|rather than|don['’]t|do not)\s+(?:the\s+|check\s+|select\s+)?$|(?:不要|不是|不选|去掉|别|换成|改成)\s*$)/iu;
++const SELF_FIX = /\b(?:actually|instead|make it|change(?: it)? to)\b/i;
++
++export function missingRequestedValues(jobText, controls) {
++  if (!jobText) return null;
++  const norm = normalizeSpokenNumbers(jobText);
++  const fields = controls.filter((one) => one.n && /(?:field|slider|dropdown)/.test(one.kind));
++  for (const [valRe, fieldRe] of NUMERIC_SPECS) {
++    const matches = [...norm.matchAll(valRe)];
++    for (const target of fields) {
++      const hits = matches.filter((m) => (fieldRe ? fieldRe.test(`${target.name} ${target.of ?? ''}`) : new RegExp(escaped(m[2] || m[0].split(/\s+/)[0]), 'i').test(`${target.name} ${target.of ?? ''}`)));
++      const values = hits.flatMap((m) => {
++        const val = fieldRe ? m.slice(1).find(Boolean) : (m[3] ?? m[1]);
++        const before = norm.slice(Math.max(0, m.index - 24), m.index);
++        const after = norm.slice(m.index + m[0].length, m.index + m[0].length + 48);
++        if (!val || NEG_BEFORE.test(before) || new RegExp(`\\bnot\\s+${escaped(val)}\\b`, 'i').test(after)) return [];
++        return [SELF_FIX.test(after) ? (after.match(/(\d+(?:\.\d+)?)/)?.[1] ?? val) : val];
++      });
++      const wanted = values.at(-1);
++      if (wanted && !new RegExp(`(?<!\\d)${escaped(wanted)}(?!\\d)`).test(`${target.value ?? ''} ${contentOf(target)}`)) {
++        return { key: `val:${target.n}:${wanted}`, value: wanted, target };
++      }
++    }
++  }
++  // Option & toggle grounding: visible unchecked checkboxes/radios/chips explicitly requested without negation.
++  const clean = unquoted(jobText);
++  for (const one of controls) {
++    if (!one.n || !/^(?:checkbox|radio(?: button)?|switch|chip)$/i.test(one.kind) || isMarked(one)) continue;
++    const label = (one.name ?? '').trim();
++    if ((/[\u3400-\u9fff]/u.test(label) ? label.length < 2 : bare(label).length < 4)) continue;
++    const re = /[\u3400-\u9fff]/u.test(label) ? new RegExp(escaped(label), 'iu') : new RegExp(`\\b${escaped(bare(label)).replace(/\\ /g, '\\s+')}\\b`, 'iu');
++    const m = clean.match(re);
++    if (m && !NEG_BEFORE.test(clean.slice(Math.max(0, m.index - 24), m.index))) {
++      return { key: `opt:${one.n}:${bare(label)}`, value: label, target: one };
++    }
++  }
++  return null;
++}
++
++const STOP_CLAUSE = /\b(?:hold off|don['’]t|do not|leave\b.*\bto me|without)\b|先不|不用|不要|存成草稿|搁购物车|放到购物车/iu;
++const ACTION_CLAUSE = /\b(?:select|check|choose|enter|type|fill|set|add|open|click|pick|sort|mark|write)\b|选择|选中|勾选|输入|填写|设置|打开|点击|排序/iu;
++export function hasUnverifiedClauses(jobText, past) {
++  const clauses = String(jobText ?? '').split(/\b(?:and then|then|and)\b|[，。；;]|然后|并且|接着/iu).filter((c) => !STOP_CLAUSE.test(c) && ACTION_CLAUSE.test(c));
++  return clauses.length >= 2 && past.filter(({ held }) => !held).length < clauses.length;
++}
++
++export function deterministicDoneCheck(jobText, controls, past, seenKeys = [], skipApply = false) {
++  const seen = new Set(seenKeys);
++  for (const hit of [
++    openSuggestions(controls, past) && { kind: 'suggest', ...openSuggestions(controls, past) },
++    !skipApply && unappliedFilter(controls, past) && { kind: 'apply', ...unappliedFilter(controls, past) },
++    missingRequestedValues(jobText, controls) && { kind: 'value', ...missingRequestedValues(jobText, controls) },
++  ]) {
++    if (hit && !seen.has(hit.key)) return hit;
++  }
++  return null;
++}
+--- a/apps/vlive/web/tasks/job/guard.mjs
++++ b/apps/vlive/web/tasks/job/guard.mjs
+@@ -140,19 +140,26 @@ async function guardDone(ctx, job, step, about, signal) {
+   const isUntold = fixes.tell && isQuestion(job.written, fixes);
+   const missingPage = fixes.careful && unopened(controls, job, step);
+   if (missingPage) return { result: missingPage };
+-  const refusal = fixes.careful && careful.notTriedAgain(job.past);
++  const refusal = (fixes.careful || fixes.doneCheck) && careful.notTriedAgain(job.past);
+   if (refusal && !job.refused.includes(refusal.place)) {
+     job.refused.push(refusal.place);
+     job.saidDone = true;
+     return { result: refusal.why };
+   }
+-  const unsaved = fixes.careful && job.acted && !job.unsaved && careful.notSaved(controls);
++  const unsaved = (fixes.careful || fixes.doneCheck) && job.acted && !job.unsaved && careful.notSaved(controls);
+   if (unsaved) {
+     job.unsaved = true;
+     job.saidDone = true;
+     return { result: unsaved };
+   }
+-  const other = fixes.careful && !job.unchosen && meant.notChosen(controls, job.written || job.typed, job.past.slice(job.since));
++  if (fixes.doneCheck) {
++    const openWhy = careful.checkBeforeDone(job, controls);
++    if (openWhy) {
++      job.saidDone = true;
++      return { result: openWhy };
++    }
++  }
++  const other = (fixes.careful || fixes.doneCheck) && !job.unchosen && meant.notChosen(controls, job.written || job.typed, job.past.slice(job.since));
+   if (other) {
+     job.unchosen = true;
+     job.saidDone = true;
+@@ -178,6 +185,14 @@ async function guardDone(ctx, job, step, about, signal) {
+     }
+     if (job.listed) return { ends: FINISHED, isDone: true };
+   }
++  const didWork = job.past.some(({ held, result, said }) => !held && !/^(?:scroll|wait)/.test(said) && !/^nothing was done/.test(result));
++  if (fixes.doneCheck && !fixes.careful && didWork && !isUntold && !careful.shouldKeepSure(job)) {
++    return { ends: FINISHED, isDone: true };
++  }
++  if (fixes.doneCheck && !job.acted && !isUntold && !job.saidDone) {
++    job.saidDone = true;
++    return { result: reply.NOTHING_DONE };
++  }
+   if ((fixes.sure || isUntold) && !job.saidDone) {
+     job.saidDone = true;
+     return { result: [isUntold && reply.NOT_TOLD, fixes.sure && reply.isAllDone(about, fixes, fixes.careful && job.judged)].filter(Boolean).join('; ') };
+@@ -264,6 +279,14 @@ export async function heldStep(ctx, job, step, said, signal) {
+   if (back?.isSure && !isOpen) return heldStep(ctx, job, { do: 'done' }, said, signal);
+ 
+   const lately = job.past.slice(job.since);
++  if (fixes.doneCheck && !fixes.careful) {
++    if (!isOpen && meant.cameInstead(step, controls, lately, job.typed || job.written)?.isTurned) return heldStep(ctx, job, { do: 'done' }, said, signal);
++    const backDone = careful.takesBack(job.past, step, said, job.typed || job.written, aimed(controls, step));
++    if (backDone && !isHeldFor(job.past, backDone.why)) return { result: backDone.why };
++    if (backDone?.isSure && !isOpen) return heldStep(ctx, job, { do: 'done' }, said, signal);
++    const doneAlready = meant.workedAlready(said, lately, job.typed || job.written);
++    if (doneAlready && !isHeldFor(job.past, doneAlready)) return { result: doneAlready };
++  }
+   const { isToggled, isOn } = fixes.careful && step.spot && !careful.wantsTwice(job.typed || job.written) ? careful.marksAt(lately, step, said) : {};
+   if (isToggled && isOn && !isOpen) return heldStep(ctx, job, { do: 'done' }, said, signal);
+   if (fixes.twice && !isToggled && reply.isInVain(lately, said, fixes)) {
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -279,6 +279,7 @@ export const job = {
+     scrolled: true, // a scroll that has been to the end of the page already, with only scrolls since, is refused
+     named: true, // the name of a thing counts like its letter, and the model hears it if nothing is called that
+     stays: true, // the first press of a link that `leaves` the website is held back once
++    doneCheck: true, // check open suggestions, unapplied filter buttons, and requested values/options before accepting “done”
+     //
+     // (end of completion, loop & off-site navigation guards)
+ 
+--- a/tests/apps/vlive_web_job.mjs
++++ b/tests/apps/vlive_web_job.mjs
+@@ -41,6 +41,7 @@ const PROVEN = {
+   more: false,
+   almost: false,
+   pairs: false,
++  doneCheck: false,
+ };
+ 
+ // What is on a page, from top to bottom: [kind, name, more]. What can be used gets the next letter.
+--- /dev/null
++++ b/tests/apps/vlive_web_job_done_check.mjs
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++import {
++  deterministicDoneCheck,
++  hasUnverifiedClauses,
++  missingRequestedValues,
++  normalizeSpokenNumbers,
++  openSuggestions,
++  unappliedFilter,
++} from '../../apps/vlive/web/tasks/job/done_check.mjs';
++import { Agent } from '../../apps/vlive/web/tasks/job/loop.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++
++const DONE = '{"do": "done"}';
++
++function runJob(controls, answers, results, extraFixes = {}) {
++  const notes = [];
++  const took = [];
++  let [answerIndex, resultIndex, state] = [0, 0, controls];
++  const screen = {
++    get controls() {
++      return state;
++    },
++    cells: [],
++    heard() {},
++    look: async () => state,
++    shown: () => 'pic',
++    take: async (step) => {
++      took.push(step);
++      const next = results[resultIndex++] ?? { over: false, result: 'the page changed' };
++      if (next.controls) state = next.controls;
++      return { over: false, result: next.result ?? 'the page changed' };
++    },
++  };
++  const ending = () => notes.findLast(({ kind }) => kind === 'waiting')?.ending ?? '';
++  const agent = new Agent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, ...extraFixes } },
++    send() {},
++    recorded: () => ['sound'],
++    end() {},
++    note: (kind, fields) => notes.push({ kind, ...fields }),
++    ask: async () => answers[answerIndex++] ?? DONE,
++  });
++  return { agent, notes, took, ending };
++}
++
++test('normalizeSpokenNumbers converts compound and single-digit English and Chinese numbers', () => {
++  assert.match(normalizeSpokenNumbers('nothing over sixty dollars and nothing rated below four and a half'), /over 60 dollars.*below 4\.5/);
++  assert.match(normalizeSpokenNumbers('The volume goes to sixty, actually make it forty five'), /60.*45/);
++  assert.match(normalizeSpokenNumbers('找不超过六十元、评分四点五的台灯'), /不超过60元.*4\.5/);
++  assert.equal(normalizeSpokenNumbers('评分四星'), '评分4星');
++  assert.equal(normalizeSpokenNumbers('买三件，看第二页'), '买3件，看第2页');
++});
++
++test('openSuggestions catches unpicked autocomplete items and clears after click', () => {
++  const controls = [
++    { n: 1, tag: 'A', kind: 'field', name: 'City', value: 'Os', now: 'has the cursor; "Os"', isFocused: true },
++    { n: 2, tag: 'B', kind: 'item', name: 'Oslo, Norway', now: '' },
++  ];
++  const afterType = [{ said: 'type "Os" into field "City"', result: 'the page changed; in sight now: "Oslo, Norway"' }];
++  assert.equal(openSuggestions(controls, afterType)?.key, 'suggest:City');
++  assert.equal(openSuggestions(controls, [...afterType, { said: 'click item "Oslo, Norway"', result: 'the page changed' }]), null);
++});
++
++test('unappliedFilter catches unpressed Apply/flagged buttons without nagging unrelated sections or toggles', () => {
++  const filterControls = [
++    { n: 1, tag: 'A', kind: 'dropdown', name: 'Status', value: 'Unpaid', now: 'Unpaid' },
++    { n: 2, tag: 'B', kind: 'button', name: 'Apply', now: 'not pressed yet since Status changed' },
++  ];
++  assert.equal(unappliedFilter(filterControls, [{ said: 'click dropdown "Status"', result: 'the page changed: Unpaid' }])?.key, 'apply:2');
++
++  const checkoutControls = [
++    { n: 1, tag: 'A', kind: 'field', name: 'Address', value: '123 Main St', now: '"123 Main St"' },
++    { n: 2, tag: 'B', kind: 'field', name: 'Promo code', value: '', now: '' },
++    { n: 3, tag: 'C', kind: 'button', name: 'Apply', of: 'Promo code', now: '' },
++    { n: 4, tag: 'D', kind: 'button', name: 'Place order', now: '' },
++  ];
++  assert.equal(unappliedFilter(checkoutControls, [{ said: 'type "123 Main St" into field "Address"', result: 'the page changed' }]), null);
++  assert.equal(unappliedFilter(checkoutControls, [{ said: 'type "SPRING10" into field "Promo code"', result: 'the page changed' }])?.key, 'apply:3');
++
++  const toggleControls = [
++    { n: 1, tag: 'A', kind: 'field', name: 'Search', value: 'mugs', now: '"mugs"' },
++    { n: 2, tag: 'B', kind: 'button', name: 'Filter', now: 'collapsed' },
++  ];
++  assert.equal(unappliedFilter(toggleControls, [{ said: 'type "mugs" into field "Search"', result: 'the page changed' }]), null);
++});
++
++test('missingRequestedValues grounds spoken numbers, single-digit Chinese ratings, and unchecked option labels', () => {
++  const lampJob = 'Only desk lamps, please, nothing over sixty dollars and nothing rated below four and a half.';
++  const controls = [
++    { n: 1, tag: 'A', kind: 'dropdown', name: 'Category', value: 'Desk lamps', now: 'Desk lamps' },
++    { n: 2, tag: 'B', kind: 'field', name: 'Max price', value: '', now: '' },
++    { n: 3, tag: 'C', kind: 'dropdown', name: 'Minimum rating', value: 'Any', now: 'Any' },
++  ];
++  assert.equal(missingRequestedValues(lampJob, controls)?.key, 'val:2:60');
++  assert.equal(missingRequestedValues(lampJob, [controls[0], { ...controls[1], value: '60', now: '"60"' }, controls[2]])?.key, 'val:3:4.5');
++  assert.equal(missingRequestedValues(lampJob, [controls[0], { ...controls[1], value: '60', now: '"60"' }, { ...controls[2], value: '4.5+', now: '4.5+' }]), null);
++
++  // Single-digit Chinese numeral grounding ("评分四星").
++  assert.equal(missingRequestedValues('只看评分四星以上的台灯', [{ n: 1, tag: 'A', kind: 'dropdown', name: '最低评分', value: '不限', now: '不限' }])?.key, 'val:1:4');
++
++  // Visible unchecked checkbox/radio option grounding ("Select Standard shipping and check Gift wrap").
++  const shipControls = [
++    { n: 1, tag: 'A', kind: 'radio', name: 'Standard shipping', now: 'marked' },
++    { n: 2, tag: 'B', kind: 'checkbox', name: 'Gift wrap', now: 'not marked' },
++  ];
++  assert.equal(missingRequestedValues('Select Standard shipping and check Gift wrap.', shipControls)?.key, 'opt:2:gift wrap');
++  assert.equal(missingRequestedValues('Select Standard shipping without Gift wrap.', shipControls), null);
++
++  // Spoken self-corrections.
++  const volume = [{ n: 1, tag: 'A', kind: 'slider', name: 'Volume', value: '40', now: '40' }];
++  assert.equal(missingRequestedValues('Set volume to sixty, actually make it forty.', volume), null);
++  assert.equal(deterministicDoneCheck('The volume goes to sixty.', volume, [{ said: 'click dropdown "Pointer"', result: 'the page changed' }], [])?.key, 'val:1:60');
++});
++
++test('hasUnverifiedClauses keeps sure active on multi-clause incomplete jobs but not cart-only jobs', async () => {
++  assert.equal(hasUnverifiedClauses('Add the blue mug to my cart, hold off on paying.', [{ said: 'click A', held: false }]), false);
++  assert.equal(hasUnverifiedClauses('Enter Ann and open the summary.', [{ said: 'type Ann', held: false }]), true);
++
++  const controls = [
++    { n: 1, tag: 'A', kind: 'field', name: 'Name', of: '', value: 'Ann', now: '"Ann"', id: 1, x: 1, y: 1, w: 50, h: 20 },
++    { n: 2, tag: 'B', kind: 'button', name: 'Summary', of: '', value: '', now: '', id: 2, x: 1, y: 30, w: 50, h: 20 },
++  ];
++  const { agent, notes, took } = runJob(controls, ['{"do": "type", "on": "A", "text": "Ann"}', DONE, '{"do": "click", "on": "B"}', DONE], []);
++  await agent.typed('Enter Ann and open the summary.');
++  assert.equal(took.length, 2);
++  assert.ok(notes.some(({ kind, does }) => kind === 'held' && /is everything done/.test(does)));
++});
++
++test('doneCheck holds premature done on open autocomplete and finishes cleanly after selection', async () => {
++  const start = [{ n: 1, tag: 'A', kind: 'field', name: 'City', of: '', value: '', now: '', id: 1, x: 1, y: 1, w: 50, h: 20 }];
++  const withSuggest = [
++    { n: 1, tag: 'A', kind: 'field', name: 'City', of: '', value: 'Os', now: 'has the cursor; "Os"', isFocused: true, id: 1, x: 1, y: 1, w: 50, h: 20 },
++    { n: 2, tag: 'B', kind: 'item', name: 'Oslo, Norway', of: '', value: '', now: '', id: 2, x: 1, y: 25, w: 50, h: 20 },
++  ];
++  const chosen = [{ n: 1, tag: 'A', kind: 'field', name: 'City', of: '', value: 'Oslo, Norway', now: '"Oslo, Norway"', id: 1, x: 1, y: 1, w: 50, h: 20 }];
++  const { agent, notes, took, ending } = runJob(
++    start,
++    ['{"do": "type", "on": "A", "text": "Os"}', DONE, '{"do": "click", "on": "B"}', DONE],
++    [{ result: 'the page changed; in sight now: "Oslo, Norway"', controls: withSuggest }, { result: 'the page changed: Oslo, Norway', controls: chosen }],
++  );
++  await agent.typed('Pick Oslo, Norway');
++  assert.equal(took.length, 2);
++  assert.ok(notes.some(({ kind, does }) => kind === 'held' && /suggestions are open/.test(does)));
++  assert.match(ending(), /^Done, as far as I can see/);
++});
++
++test('doneCheck stops cleanly on finished cart-only job and blocks repeated toggle loops', async () => {
++  const cart = [
++    { n: 1, tag: 'A', kind: 'button', name: 'Add to cart', of: 'Blue mug', value: '', now: '', id: 1, x: 1, y: 1, w: 50, h: 20 },
++    { n: 2, tag: 'B', kind: 'button', name: 'Checkout', of: '', value: '', now: '', id: 2, x: 1, y: 30, w: 50, h: 20 },
++  ];
++  const run1 = runJob(cart, ['{"do": "click", "on": "A"}', DONE], [{ result: 'the page changed: 1 in cart' }]);
++  await run1.agent.typed('Add the blue mug to my cart, hold off on paying.');
++  assert.equal(run1.took.length, 1);
++  assert.equal(run1.notes.filter(({ kind }) => kind === 'held').length, 0);
++  assert.match(run1.ending(), /^Done, as far as I can see/);
++
++  const star = [{ n: 1, tag: 'A', kind: 'switch', name: 'Star', of: 'Inbox', value: '', now: '', id: 1, x: 1, y: 1, w: 20, h: 20 }];
++  const run2 = runJob(star, ['{"do": "click", "on": "A"}', '{"do": "click", "on": "A"}', '{"do": "click", "on": "A"}'], [{ result: 'the page changed: it is marked now' }]);
++  await run2.agent.typed('Star the message from Ada.');
++  assert.equal(run2.took.length, 1);
++  assert.match(run2.ending(), /^Done, as far as I can see/);
++});
++
++test('doneCheck keeps sure double-check when every attempted step returned nothing was done', async () => {
++  const gate = [{ n: 1, tag: 'A', kind: 'checkbox', name: 'I am human', of: '', value: '', now: '', id: 1, x: 1, y: 1, w: 20, h: 20 }];
++  const refused = { result: 'nothing was done: this checks whether a person is there, so only the person can answer it' };
++  const run = runJob(gate, ['{"do": "click", "on": "A"}', DONE, DONE], [refused]);
++  await run.agent.typed('Open the report.');
++  assert.ok(run.notes.some(({ kind, does }) => kind === 'held' && /is everything done/.test(does)));
++  assert.match(run.ending(), /^Done, as far as I can see/);
++});
+--- a/tests/apps/vlive_web_requests.txt
++++ b/tests/apps/vlive_web_requests.txt
+@@ -2152,7 +2152,7 @@ like job, a spoken job in Chinese, 3
+ ## job, a spoken job in Chinese, 5
+ like job, a spoken job in Chinese, 4
+ @ 2:23 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
+++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
+ 
+ ## job, names that sound alike, 1
+ like squares, a stop while it clicks
+@@ -2259,11 +2259,6 @@ like job, a name on an earlier page, 3
+ +       "B. text field \"to:\", now: empty, at 100,80",
+ @ 2:29 -4
+ 
+-## job, a name on an earlier page, 5
+-like job, a name on an earlier page, 4
+-@ 2:23 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"send forward\"), B (text field \"to:\"))",
+-
+ ## job, no recording in writing, 1
+ like squares, a stop while it clicks
+ @ 1:0 -62
+@@ -2305,7 +2300,7 @@ like job, no recording in writing, 3
+ ## job, no recording in writing, 5
+ like job, no recording in writing, 4
+ @ 2:23 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
+++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
+ 
+ ## job, scrolling to and fro, 1
+ like squares, a stop while it clicks
+@@ -2361,7 +2356,7 @@ like job, scrolling to and fro, 5
+ ## job, scrolling to and fro, 7
+ like job, scrolling to and fro, 6
+ @ 2:25 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"More\"))",
+++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
+ 
+ ## job, nothing happens, 1
+ like squares, a stop while it clicks
+@@ -2435,21 +2430,16 @@ like job, on and off again, 1
+ ## job, on and off again, 3
+ like job, on and off again, 2
+ @ 2:16 -0
+-+       "- click button \"More\" (the page changed: it is no longer marked)",
+++       "- click button \"More\" (not clicked again: it is marked already, and a second click would take that back. If nothing else is left to do, say that the job is done)",
+ 
+ ## job, on and off again, 4
+ like job, on and off again, 3
+ @ 2:17 -0
+-+       "- click button \"More\" (refused, this step only switches it on and off again. Not used yet on this page: A (text field))",
+-
+-## job, on and off again, 5
+-like job, on and off again, 4
+-@ 2:18 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
+++       "- click button \"More\" (the page changed: it is no longer marked)",
+ 
+ ## job, round in a circle, 1
+-like job, on and off again, 5
+-@ 2:15 -4
++like job, on and off again, 4
++@ 2:15 -3
+ +       "none",
+ 
+ ## job, round in a circle, 2
+@@ -2477,14 +2467,9 @@ like job, round in a circle, 5
+ @ 2:19 -0
+ +       "- click text field (refused, this step and the one after it only go round in a circle)",
+ 
+-## job, round in a circle, 7
+-like job, round in a circle, 6
+-@ 2:20 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+-
+ ## job, answers that are no step, 1
+-like job, round in a circle, 7
+-@ 2:15 -6
++like job, round in a circle, 6
++@ 2:15 -5
+ +       "none",
+ 
+ ## job, answers that are no step, 2
+@@ -2502,14 +2487,9 @@ like job, answers that are no step, 3
+ @ 2:17 -0
+ +       "- click text field (nothing changed)",
+ 
+-## job, answers that are no step, 5
+-like job, answers that are no step, 4
+-@ 2:18 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"More\"))",
+-
+ ## job, more steps than are told, 1
+-like job, answers that are no step, 5
+-@ 2:15 -4
++like job, answers that are no step, 4
++@ 2:15 -3
+ +       "none",
+ 
+ ## job, more steps than are told, 2
+@@ -2625,7 +2605,7 @@ like job, more steps than are told, 22
+ ## job, more steps than are told, 24
+ like job, more steps than are told, 23
+ @ 2:16 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"More\"))",
+++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
+ 
+ ## job, a link that leaves, 1
+ like look 1, Press Submit.
+@@ -2645,11 +2625,6 @@ like job, a link that leaves, 2
+ @ 2:16 -0
+ +       "- click link \"News\" (the page changed)",
+ 
+-## job, a link that leaves, 4
+-like job, a link that leaves, 3
+-@ 2:17 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Close\"))",
+-
+ ## job, pages of results, 1
+ like look 1, Press Submit.
+ @ 2:12 -1
+@@ -2684,11 +2659,6 @@ like job, pages of results, 2
+ @ 2:16 -0
+ +       "- click link \"Eve\" (the page changed)",
+ 
+-## job, pages of results, 4
+-like job, pages of results, 3
+-@ 2:17 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (link \"Dan\"), C (link \"Fay\"), D (link \"1\"), F (link \"3\"))",
+-
+ ## job, tabs that were looked at, 1
+ like look 1, Press Submit.
+ @ 2:12 -1
+@@ -2708,11 +2678,6 @@ like job, tabs that were looked at, 1
+ +       "A. link \"1\", number of a page, at 100,40",
+ +       "B. link \"2\", number of a page, now: marked, at 100,80",
+ 
+-## job, tabs that were looked at, 3
+-like job, tabs that were looked at, 2
+-@ 2:16 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (link \"1\"), C (link \"3\"))",
+-
+ ## job, an offer that nobody took, 1
+ like look 1, Press Submit.
+ @ 2:12 -1
+@@ -2741,11 +2706,6 @@ like job, an offer that nobody took, 2
+ @ 2:24 -2
+ +       "- The page offered \"Oslo, Norway\" for \"From\" when \"Oslo\" was typed (A). Nobody clicked it, and it is gone now. Typing there again brings it back.",
+ 
+-## job, an offer that nobody took, 4
+-like job, an offer that nobody took, 3
+-@ 2:17 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+-
+ ## job, words that are similar, 1
+ like look 1, Press Submit.
+ @ 1:0 -164
+@@ -2792,7 +2752,7 @@ like job, words that are similar, 3
+ ## job, words that are similar, 5
+ like job, words that are similar, 4
+ @ 2:17 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (checkbox \"laughable\"), B (checkbox \"water\"), C (checkbox \"carve\"))",
+++       "- say that the job is done (not done yet: the job asks for \"water\", and B. checkbox \"water\" does not show it yet)",
+ 
+ ## job, shades of a colour, 1
+ like look 1, Press Submit.
+@@ -2822,11 +2782,6 @@ like job, shades of a colour, 2
+ @ 2:16 -0
+ +       "- click button \"Submit\" (not pressed yet, the page checked first: B is red and not marked. C is marked and not red.)",
+ 
+-## job, shades of a colour, 4
+-like job, shades of a colour, 3
+-@ 2:17 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+-
+ ## job, tiles without a colour, 1
+ like look 1, Press Submit.
+ @ 2:12 -1
+@@ -2868,11 +2823,6 @@ like look 1, Press Submit.
+ +       "B. item, now: marked, at 100,80",
+ +       "C. button \"Submit\", at 100,120",
+ 
+-## job, tiles without a colour, 6
+-like job, tiles without a colour, 5
+-@ 2:17 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+-
+ ## job, blocks to count, 1
+ like look 1, Press Submit.
+ @ 2:12 -1
+@@ -2907,11 +2857,6 @@ like look 1, Press Submit.
+ +       "A. text field, now: it says \"2\", at 100,40",
+ +       "B. button \"Submit\", at 100,80",
+ 
+-## job, blocks to count, 5
+-like job, blocks to count, 4
+-@ 2:17 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+-
+ ## job, too much on the plate, 1
+ like look 1, Press Submit.
+ @ 2:12 -1
+@@ -2952,11 +2897,6 @@ like job, too much on the plate, 2
+ @ 2:16 -0
+ +       "- click button \"Order!\" (not pressed yet, the page checked first: Numbers now: 1 of \"Salad\", 1 of \"Bread\", all others 0. Together 2, but \"Bread\" doesn't have the picture \"vegan\", so 1 counts. The job asks for 2, so 1 more.)",
+ 
+-## job, too much on the plate, 4
+-like job, too much on the plate, 3
+-@ 2:17 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"-\" for \"Salad\"), C (item \"-\" for \"Bread\"), D (item \"+\" for \"Bread\"), E (item \"-\" for \"Curry\"), F (item \"+\" for \"Curry\"), G (item \"-\" for \"Cola\"), H (item \"+\" for \"Cola\"))",
+-
+ ## job, a rare name, 1
+ like look 1, Press Submit.
+ @ 2:12 -1
+@@ -2975,11 +2915,6 @@ like job, a rare name, 2
+ @ 2:16 -0
+ +       "- click button \"Send\" (not pressed yet, the page checked first: The text field \"to:\" (A) says \"Barbara\", the job says \"Babara\". That is not the same.)",
+ 
+-## job, a rare name, 4
+-like job, a rare name, 3
+-@ 2:17 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+-
+ ## job, an empty field, 1
+ like look 1, Press Submit.
+ @ 2:12 -1
+@@ -2999,11 +2934,6 @@ like job, an empty field, 2
+ @ 2:16 -0
+ +       "- click button \"Send\" (not pressed yet, the page checked first: The field \"to:\" is still empty.)",
+ 
+-## job, an empty field, 4
+-like job, an empty field, 3
+-@ 2:17 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field \"to:\"))",
+-
+ ## job, a trash that nobody asked for, 1
+ like squares, a stop while it clicks
+ @ 1:0 -62
+@@ -3059,11 +2989,6 @@ like job, a trash that nobody asked for, 4
+ @ 2:23 -0
+ +       "- click item \"Ann Hello there\" (the page changed)",
+ 
+-## job, a trash that nobody asked for, 6
+-like job, a trash that nobody asked for, 5
+-@ 2:24 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"star\" for \"Ann Hello there\"), D (item \"star\" for \"Ben Lunch\"), E (item \"trash\" for \"Ben Lunch\"), F (item \"Ben Lunch\"))",
+-
+ ## job, a yes by voice, then the next one, 1
+ like look 1, Press Submit.
+ @ 2:12 -1
+@@ -3298,11 +3223,6 @@ like job, changed by voice when it is done, 1
+ +       "- type \"Ann\" into text field (the page changed)",
+ 
+ ## job, changed by voice when it is done, 3
+-like job, changed by voice when it is done, 2
+-@ 2:16 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+-
+-## job, changed by voice when it is done, 4
+ like squares, a stop while it clicks
+ @ 1:3 -1
+ +     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language. Say who the speaker is talking to, and what the speaker wants, in two short sentences. Go by what the speaker wants, not by single words. Do not do what the speaker wants. Then call the request tool once.",
+@@ -3337,8 +3257,8 @@ like squares, a stop while it clicks
+ @ 3:10 -1
+ +  "regex": "[^.<{\\n]+\\.[\")]{0,2} [^.<{\\n]+\\.[\")]{0,2}\\n<tool_call>\\n\\{\"name\": \"request\", \"arguments\": \\{\"kind\": \"(stop_request|continuation_request|change_request|new_request|words_to_someone_else)\"\\}\\}\\n</tool_call>"
+ 
+-## job, changed by voice when it is done, 5
+-like job, changed by voice when it is done, 4
++## job, changed by voice when it is done, 4
++like job, changed by voice when it is done, 3
+ @ 1:3 -1
+ +     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language, to change the job. Say what the whole job is now, in one sentence, for somebody who has not heard the job before. Keep everything of the job that the speaker does not change, with the same words and names. Do not do the job.",
+ @ 1:6 -32
+@@ -3359,23 +3279,12 @@ like job, changed by voice when it is done, 4
+ @ 3:10 -1
+ +  "regex": " [^\\n]+"
+ 
+-## job, changed by voice when it is done, 6
++## job, changed by voice when it is done, 5
+ like look 1, Press Submit.
+ @ 2:12 -1
+ +       "The job: Enter Ben.",
+ @ 2:15 -1
+ +       "- type \"Ann\" into text field (the page changed)",
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+-
+-## job, changed by voice when it is done, 7
+-like job, changed by voice when it is done, 6
+-@ 2:17 -0
+-+       "- type \"Ben\" into text field (the page changed)",
+-
+-## job, changed by voice when it is done, 8
+-like job, changed by voice when it is done, 7
+-@ 2:18 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+ 
+ ## job, changed by typing after a stop of the page, 1
+ like look 1, Press Submit.
+@@ -3491,11 +3400,6 @@ like job, a second half, 3
+ +       "- type \"Ann\" into text field (the page changed)",
+ 
+ ## job, a second half, 5
+-like job, a second half, 4
+-@ 2:23 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+-
+-## job, a second half, 6
+ like squares, a stop while it clicks
+ @ 1:3 -1
+ +     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language. Say who the speaker is talking to, and what the speaker wants, in two short sentences. Go by what the speaker wants, not by single words. Do not do what the speaker wants. Then call the request tool once.",
+@@ -3530,7 +3434,7 @@ like squares, a stop while it clicks
+ @ 3:10 -1
+ +  "regex": "[^.<{\\n]+\\.[\")]{0,2} [^.<{\\n]+\\.[\")]{0,2}\\n<tool_call>\\n\\{\"name\": \"request\", \"arguments\": \\{\"kind\": \"(stop_request|continuation_request|change_request|new_request|words_to_someone_else)\"\\}\\}\\n</tool_call>"
+ 
+-## job, a second half, 7
++## job, a second half, 6
+ like squares, a stop while it clicks
+ @ 1:0 -62
+ @ 2:5 -1
+@@ -3545,14 +3449,14 @@ like squares, a stop while it clicks
+ @ 3:8 -4
+ + "max_tokens": 220,
+ 
+-## job, a second half, 8
+-like job, a second half, 7
++## job, a second half, 7
++like job, a second half, 6
+ @ 1:11 -1
+ +     "text": "Listen to the provided speech and produce a translation in English text."
+ @ 2:1 -1
+ +   "content": "The English translation of this audio is: \""
+ 
+-## job, a second half, 9
++## job, a second half, 8
+ like look 1, Press Submit.
+ @ 2:3 -0
+ +     "type": "input_audio",
+@@ -3566,12 +3470,6 @@ like look 1, Press Submit.
+ +       "The job: what the person says in the recording. Written down from it, where a name may be spelled differently: Enter Ann and press Submit.",
+ @ 2:15 -1
+ +       "- type \"Ann\" into text field (the page changed)",
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+-
+-## job, a second half, 10
+-like job, a second half, 9
+-@ 2:23 -1
+-+       "- 2 times: say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+ 
+ ## job, a second half before the first step, 1
+ like squares, a stop while it clicks
+@@ -3681,7 +3579,7 @@ like look 1, Press Submit.
+ ## job, a second half before the first step, 8
+ like job, a second half before the first step, 7
+ @ 2:22 -1
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"Submit\"))",
+++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
+ 
+ ## job, stopped, and then on again, 1
+ like look 1, Press Submit.
+@@ -3740,11 +3638,6 @@ like look 1, Press Submit.
+ @ 2:15 -1
+ +       "- type \"Ann\" into text field (the page changed)",
+ 
+-## job, stopped, and then on again, 6
+-like job, stopped, and then on again, 5
+-@ 2:16 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+-
+ ## job, something new, 1
+ like look 1, Press Submit.
+ @ 2:12 -1
+@@ -3753,7 +3646,7 @@ like look 1, Press Submit.
+ ## job, something new, 2
+ like job, something new, 1
+ @ 2:15 -1
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"Submit\"))",
+++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
+ 
+ ## job, something new, 3
+ like squares, a stop while it clicks
+@@ -3827,7 +3720,7 @@ like look 1, Press Submit.
+ ## job, something new, 7
+ like job, something new, 6
+ @ 2:22 -1
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"Submit\"))",
+++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
+ 
+ ## job, an answer in words, 1
+ like look 1, Press Submit.
+@@ -4080,24 +3973,21 @@ like job, a link that leaves, 2
+ @ 2:15 -1
+ +       "- click link \"News\" (the page changed)",
+ 
++## without “doneCheck”, job, a spoken job in Chinese, 5
++like job, a spoken job in Chinese, 5
++@ 2:23 -1
+++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
++
+ ## without “stuck”, job, nothing happens, 8
+-like look 1, Press Submit.
+-@ 2:3 -0
+-+     "type": "input_audio",
+-+     "input_audio": {
+-+      "data": "UklGRioAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQYAAAABAAIAAwA=",
+-+      "format": "wav"
+-+     }
+-+    },
+-+    {
+-@ 2:12 -1
++like without “doneCheck”, job, a spoken job in Chinese, 5
++@ 2:19 -1
+ +       "The job: what the person says in the recording. Written down from it, where a name may be spelled differently: Go.",
+-@ 2:15 -1
++@ 2:22 -2
+ +       "- 2 times: click button \"More\" (nothing changed)",
+ +       "- click button \"More\" (refused, this step did nothing twice. Not used yet on this page: A (text field))",
+ +       "- click button \"More\" (nothing changed)",
+ +       "- click button \"More\" (refused, this step did nothing twice. Not used yet on this page: A (text field))",
+-@ 2:18 -3
++@ 2:26 -3
+ +       "A. text field, now: empty, at 100,40",
+ +       "B. button \"More\", at 100,80",
+ 

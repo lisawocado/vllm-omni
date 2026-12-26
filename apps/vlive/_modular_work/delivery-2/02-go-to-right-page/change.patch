@@ -1,0 +1,692 @@
+--- a/apps/vlive/web/models/qwen_omni/examples.mjs
++++ b/apps/vlive/web/models/qwen_omni/examples.mjs
+@@ -142,6 +142,29 @@ The right answer:
+ Fruit in the basket, added up: 2 apples and 1 pear are 3 in all, as many as the job asks for, so I press Pay.
+ {"do": "click", "on": "E"}`;
+ 
++// Made up as well: the answer stands on another page, so the first step opens that page instead of answering from the start page.
++const OTHER_PAGE_EXAMPLE = `The job: Read out the opening hours of the Oak Branch.
++
++Steps so far:
++none
++
++What can be seen now:
++- text "Welcome to City Library. New books arrive every Tuesday.", at 240,120
++A. link "Home", now: marked, at 90,60
++B. link "Catalogue", at 210,60
++C. link "Branches", at 330,60
++D. link "Oak Branch", at 180,260
++
++Nothing here can be scrolled.
++
++The right answer:
++The opening hours are not shown on the start page, and "Oak Branch" has its own page, so I open it first.
++{"do": "click", "on": "D"}`;
++
++const hasUnmarkedNavLinks = (controls) =>
++  Array.isArray(controls) &&
++  controls.filter(({ n, kind, leads, opens, isBack, leaves, now }) => n && (kind === 'link' || leads || opens) && !isBack && !leaves && !/\bmarked\b/.test(now ?? '')).length >= 2;
++
+ // Without the switch `letters` everything has a number.
+ const numbered = (example) =>
+   example
+@@ -149,8 +172,9 @@ const numbered = (example) =>
+     .replace(/"on": "([A-Z])"/g, (_, letter) => `"on": ${letter.charCodeAt(0) - 64}`);
+ 
+ // `more` holds further ones, for what only some pages have.
+-export function examples({ letters, whole, inall, count }, more = []) {
+-  const shown = [GENERATE, SPINNER, SCROLLING, GREATEST, count && COUNTING, whole && FURTHER_DOWN, inall && ADDED_UP, ...more].filter(Boolean);
++export function examples({ letters, whole, inall, count, navigateFirst }, more = [], controls = []) {
++  const nav = navigateFirst && hasUnmarkedNavLinks(controls) ? [OTHER_PAGE_EXAMPLE] : [];
++  const shown = [GENERATE, SPINNER, SCROLLING, GREATEST, count && COUNTING, whole && FURTHER_DOWN, inall && ADDED_UP, ...more, ...nav].filter(Boolean);
+   const written = shown.map((example, index) => `Example ${index + 1}\n${letters ? example : numbered(example)}`);
+   return (
+     `\n\nBelow are ${shown.length} worked examples from other pages. Each one shows a moment of another job and the right next step there. ` +
+--- a/apps/vlive/web/models/qwen_omni/replies.mjs
++++ b/apps/vlive/web/models/qwen_omni/replies.mjs
+@@ -55,6 +55,10 @@ export const withOffers = (texts) => `. ${texts.join(' ').replace(/\.$/, '')}`;
+ 
+ // ---- on another page
+ export const isElsewhere = (letter, link) => `What the job asks for is done on another page: ${letter}. ${link} opens it.`;
++export const openTargetHint = (letter, link) =>
++  `${letter}. ${link} matches the job and has not been opened yet. Open it first if the full details or controls are on that page.`;
++export const openFirstToRead = (letter, link) =>
++  `not done yet: ${letter}. ${link} matches the job and has not been opened yet. Open it first to read the full text there`;
+ export const goThereFirst = (letter, link) =>
+   `not done yet: what the job asks for is done on another page, ${letter}. ${link} opens it, so click that first. ` +
+   'If it can be done here all the same, take the same step again';
+--- a/apps/vlive/web/tasks/job/careful/meant.mjs
++++ b/apps/vlive/web/tasks/job/careful/meant.mjs
+@@ -7,6 +7,7 @@
+ // the same step taken again goes through.
+ import { TAKES_BACK, wantsTwice } from './index.mjs';
+ import { isAboutPlace } from '../map/order.mjs';
++import { earlyTellRedirect } from '../navigate.mjs';
+ import { placeOf } from '../replies.mjs';
+ import { called, told } from '../steps.mjs';
+ import { bare, contentOf } from '../words.mjs';
+@@ -260,3 +261,8 @@ export function inWords(answer, controls, fixes) {
+   if (some.length !== 1) return null;
+   return into ? { do: 'type', on: some[0].n, text, why } : { do: 'click', on: some[0].n, why };
+ }
++
++export function tellRedirectFor(jobText, controls, past, toldText) {
++  const hit = earlyTellRedirect(jobText, controls, past, toldText);
++  return hit ? reply.openFirstToRead(hit.letter, hit.label) : '';
++}
+--- a/apps/vlive/web/tasks/job/guard.mjs
++++ b/apps/vlive/web/tasks/job/guard.mjs
+@@ -199,10 +199,12 @@ function guardTell(ctx, job, step, about) {
+   const words = inFull(step.text, controls);
+   const names = missing(job.written, [...job.met, ...controls.flatMap(({ now, full }) => [now, full])]);
+   const isEarly = !job.acted && wantsStep(job.written);
++  const navRedirect = fixes.navigateFirst && !job.acted ? meant.tellRedirectFor(job.written, controls, job.past, step.text) : '';
+   const reasons = {
+     nowhere: !words && reply.NOT_THERE,
+     nobody: names.length && reply.nobodyBy(names),
+     cut: /(\.\.|…)$/.test(words) && reply.CUT_OFF,
++    nav: navRedirect,
+     early: isEarly && reply.isRestDone(about, fixes),
+   };
+   const why = Object.keys(reasons).find((one) => reasons[one] && !job.told.includes(one));
+--- a/apps/vlive/web/tasks/job/loop.mjs
++++ b/apps/vlive/web/tasks/job/loop.mjs
+@@ -10,7 +10,7 @@ import { entriesOn } from './facts/mail.mjs';
+ import { elsewhereNote, heldStep, isQuestion, isSame, normalizeCarefulStep, parseModelStep, STUCK } from './guard.mjs';
+ import { drawingsOn, mapExamples, mapRules } from './map/index.mjs';
+ import { asSeen, checked, moment, namesOn } from './moment.mjs';
+-import { findPage, isAllSeen, pairWords } from './questions.mjs';
++import { findPage, isAllSeen, navHintFor, pairWords } from './questions.mjs';
+ import { isLost, NOT_KNOWN } from './replies.mjs';
+ import { aimed, told } from './steps.mjs';
+ 
+@@ -251,14 +251,15 @@ export class Agent extends Listening {
+     const now = moment(
+       {
+         job: line, written, spoken: !typed, past, controls: screen.controls, seen, met, pairs,
+-        larger, drawn, board, note: job.elsewhere && job.askedAt === past.length ? elsewhereNote(job.elsewhere) : '',
++        larger, drawn, board,
++        note: job.elsewhere && job.askedAt === past.length ? elsewhereNote(job.elsewhere) : fixes.navigateFirst ? navHintFor(typed || written, screen.controls, past) : '',
+       },
+       fixes,
+     );
+     for (const name of namesOn(screen.controls)) met.add(name);
+     const parts = {
+       sound: job.sound,
+-      instructions: rules(fixes, fixes.tell && isQuestion(written, fixes), fixes.map ? mapRules(shown) : '') + examples(fixes, fixes.map ? mapExamples(shown) : []),
++      instructions: rules(fixes, fixes.tell && isQuestion(written, fixes), fixes.map ? mapRules(shown) : '') + examples(fixes, fixes.map ? mapExamples(shown) : [], shown),
+       after: [picture(screen.shown()), ...(drawing ? [picture(screen.drawing(drawing).url)] : []), text(now)],
+       maxTokens: MOST_TOKENS,
+     };
+--- /dev/null
++++ b/apps/vlive/web/tasks/job/navigate.mjs
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Deterministic navigation-first grounding (`navigateFirst`): scores unopened links/tabs using stemmed tokens and
++// page-local IDF scent (Pirolli & Card), breaks duplicate-link ties cleanly, and prevents premature start-page answers.
++import { reply } from '../../models/index.mjs';
++import { called } from './steps.mjs';
++import { bare, unquoted } from './words.mjs';
++
++const CJK = /[\u3040-\u30ff\u3400-\u9fff]/u;
++const STOP = new Set(
++  ('the a an of for to in on at by and or my me we our is are was were be it this that with from out up all what when where who how ' +
++    'please could would can tell read find check open look show give put add set make get see know word whole week list page').split(' '),
++);
++const ACTION_BTN =
++  /^(?:submit|send|pay|buy|order|book|save|ok|cancel|close|add|delete|remove|edit|search|filter|sort|next|prev|back|more|confirm|reload|提交|发送|支付|保存|确定|取消|删除|搜索)$/i;
++const TOPIC_LINKS = [
++  [/\b(?:opening hours|closing time|closes|open on|hours)\b|几点打烊|营业时间|开放时间|几点关门/iu, /\b(?:hours|store details|visit|branches|about|location|info)\b|门店详情|店铺详情|营业时间|开放时间|参观|分馆/iu],
++  [/\b(?:recycle bin|trash)\b|回收站|垃圾箱/iu, /\b(?:trash|recycle bin|bin)\b|回收站|垃圾箱/iu],
++  [/\b(?:notice|announcement|parking|repairs)\b|公告|通知/iu, /\b(?:notices?|announcements?)\b|公告|通知/iu],
++  [/\b(?:message from|messages?)\b|发消息|消息/iu, /\b(?:messages?|inbox)\b|消息|收件箱/iu],
++  [/\b(?:reading club|book club)\b|读书会/iu, /\b(?:reading club|reading groups?|book club|events?)\b|读书会|活动/iu],
++  [/\b(?:newsletter)\b|简报|通讯/iu, /\b(?:newsletter|news)\b|简报|通讯/iu],
++  [/\b(?:help cent(?:er|re)|family plan)\b|帮助中心/iu, /\b(?:help cent(?:er|re)|help|support|faq)\b|帮助中心|帮助/iu],
++];
++
++const isInteractiveNav = ({ kind, n, leads, opens, isBack, leaves }) =>
++  Boolean(n) && (kind === 'link' || Boolean(leads) || Boolean(opens)) && !isBack && !leaves;
++const isNavControl = (one) => isInteractiveNav(one) && !/\bmarked\b/.test(one.now ?? '');
++export const hasNavLinks = (controls) => controls.filter(isNavControl).length >= 2;
++
++export function stemEn(word) {
++  const s = word.length > 4 ? word.replace(/ies$/, 'y').replace(/(?:ing|es|s)$/, '') : word.length > 3 && !/(?:ss|us|is|news)$/.test(word) ? word.replace(/s$/, '') : word;
++  return s.length > 4 ? s.replace(/y$/, '') : s;
++}
++
++export function tokensOf(text) {
++  const raw = String(text ?? '');
++  const out = new Set();
++  for (const w of bare(raw).split(' ')) if (w.length >= 3 && !STOP.has(w)) out.add(stemEn(w));
++  const cjk = [...raw].filter((ch) => CJK.test(ch));
++  for (let i = 0; i + 1 < cjk.length; i += 1) out.add(cjk[i] + cjk[i + 1]);
++  return out;
++}
++
++function idfTable(controls) {
++  const df = new Map();
++  const total = Math.max(1, controls.length);
++  for (const one of controls) for (const tok of tokensOf(`${one.name ?? ''} ${one.of ?? ''}`)) df.set(tok, (df.get(tok) ?? 0) + 1);
++  return (tok) => Math.log(1 + total / (df.get(tok) ?? 1));
++}
++
++function matchScore(cleanJob, jobTokens, control, idf) {
++  const label = control.name?.trim() ?? '';
++  if (!label || ACTION_BTN.test(bare(label))) return 0;
++  const isNav = control.kind === 'link' || Boolean(control.leads) || Boolean(control.opens);
++  const lTokens = tokensOf(label);
++  const shared = [...lTokens].filter((t) => jobTokens.has(t));
++  const scent = shared.reduce((sum, t) => sum + idf(t), 0);
++  const labelBare = bare(label);
++  if ((CJK.test(label) && label.length >= 2 && cleanJob.includes(label)) || (!CJK.test(label) && labelBare.length >= 4 && ` ${bare(cleanJob)} `.includes(` ${labelBare} `))) {
++    return (isNav ? 4 : 2) + scent;
++  }
++  if (shared.length >= 2 || (shared.length === 1 && !CJK.test(label) && lTokens.size <= 2 && isNav)) return (isNav ? 2 : 1) + scent;
++  return isNav && TOPIC_LINKS.some(([jRe, lRe]) => jRe.test(cleanJob) && lRe.test(label)) ? 3 : 0;
++}
++
++const wasClicked = (past, one) => past.some(({ said, held }) => !held && said.startsWith(`click ${called(one)}`));
++
++function alreadyOnTarget(cleanJob, jobTokens, controls, idf) {
++  if (controls.some((one) => isInteractiveNav(one) && /\bmarked\b/.test(one.now ?? '') && matchScore(cleanJob, jobTokens, one, idf) >= 4)) return true;
++  const hasDetail = controls.some(({ n, kind, name, full }) => {
++    if (n || kind !== 'text') return false;
++    const text = full ?? name ?? '';
++    if (text.length < (CJK.test(text) ? 25 : 60)) return false;
++    return [...tokensOf(text)].filter((t) => jobTokens.has(t)).length >= 2;
++  });
++  if (hasDetail) return true;
++  const fields = controls.filter(({ n, kind }) => n && /field|dropdown|checkbox|radio|slider/.test(kind));
++  return fields.length >= 2 && fields.some(({ name }) => [...tokensOf(name)].some((t) => jobTokens.has(t)));
++}
++
++export function navTargetIn(jobText, controls, past = []) {
++  const cleanJob = unquoted(jobText ?? '');
++  if (!cleanJob.trim()) return null;
++  const jobTokens = tokensOf(cleanJob);
++  const idf = idfTable(controls);
++  if (alreadyOnTarget(cleanJob, jobTokens, controls, idf)) return null;
++  const candidates = controls
++    .filter((one) => isNavControl(one) && !wasClicked(past, one))
++    .map((one) => ({ one, key: bare(one.name || one.of), score: matchScore(cleanJob, jobTokens, one, idf) }))
++    .filter(({ score }) => score >= 2.5)
++    .sort((a, b) => b.score - a.score);
++  if (!candidates.length) return null;
++  if (candidates.length > 1 && Math.abs(candidates[0].score - candidates[1].score) < 1e-6 && candidates[0].key !== candidates[1].key) return null;
++  return candidates[0].one;
++}
++
++export function shouldAskWhere(jobText, controls, past = []) {
++  const cleanJob = unquoted(jobText ?? '');
++  if (!cleanJob.trim()) return false;
++  const jobTokens = tokensOf(cleanJob);
++  const idf = idfTable(controls);
++  if (alreadyOnTarget(cleanJob, jobTokens, controls, idf) || navTargetIn(jobText, controls, past)) return false;
++  return controls.some((one) => isNavControl(one) && (one.kind === 'link' || one.leads));
++}
++
++const noActionYet = (past) => past.every((p) => p.held || /^(?:scroll|wait)\b/.test(p.said ?? ''));
++
++export function navHintFor(jobText, controls, past) {
++  const target = noActionYet(past) && jobText ? navTargetIn(jobText, controls, past) : null;
++  return target ? reply.openTargetHint(target.tag ?? target.n, called(target)) : '';
++}
++
++export function earlyTellRedirect(jobText, controls, past, toldText) {
++  const target = navTargetIn(jobText, controls, past);
++  if (!target) return null;
++  const cleanJob = unquoted(jobText ?? '');
++  const specific = matchScore(cleanJob, tokensOf(cleanJob), target, idfTable(controls)) >= 4;
++  if (/\b(?:opening hours|closing time|closes)\b|几点打烊|营业时间|开放时间/iu.test(jobText)) {
++    const hasHours = /\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\d{1,2}:\d{2}|[周一二三四五六日]/iu.test(toldText ?? '');
++    if (hasHours && (!specific || bare(toldText ?? '').includes(bare(target.name)))) return null;
++  }
++  return { target, letter: target.tag ?? target.n, label: called(target) };
++}
+--- a/apps/vlive/web/tasks/job/questions.mjs
++++ b/apps/vlive/web/tasks/job/questions.mjs
+@@ -6,10 +6,14 @@
+ import { whichParts } from '../../models/index.mjs';
+ import { isEachDone, isMade, isMissing, isSecond, isUnmade, linkIn, openIn, partsIn, whereDone, whichIsTrue } from './careful/index.mjs';
+ import { pairing, pairsIn } from './facts/pairs.mjs';
++import { navHintFor, shouldAskWhere } from './navigate.mjs';
++
++export { navHintFor };
+ 
+ const MOST_TOKENS = 220;
+ const MOST_WHEN_ASKED = 300;
+ const text = (words) => ({ type: 'text', text: words });
++const picture = (url) => ({ type: 'image_url', image_url: { url } });
+ 
+ // Whether all of the open page was looked through since the last other step, and where the job is done wasn't asked since then.
+ const beforeScrolls = ({ past }) => past.findLastIndex(({ said }) => !said.startsWith('scroll '));
+@@ -33,11 +37,17 @@ export async function pairWords(ctx, job, signal) {
+ // Has the model say on which page the job is done.
+ export async function findPage(ctx, job, signal) {
+   const { controls } = ctx.screen;
+-  if (!job.typed && !job.written) return;
++  const line = job.typed || job.written;
++  if (!line) return;
+   job.isAway = false;
++  if (ctx.fixes.navigateFirst && !shouldAskWhere(line, controls, job.past)) {
++    job.elsewhere = null;
++    return;
++  }
+   const question = whereDone(ctx.inWriting(job), controls);
+   if (!question) return;
+-  const answer = await ctx.put({ silent: true, before: [text(question)], maxTokens: MOST_TOKENS }, signal);
++  const shot = ctx.fixes.navigateFirst && ctx.screen.shown ? [picture(ctx.screen.shown())] : [];
++  const answer = await ctx.put({ silent: true, before: [...shot, text(question)], maxTokens: MOST_TOKENS }, signal);
+   if (signal.aborted) return;
+   Object.assign(job, { elsewhere: linkIn(answer, controls) ?? null, askedAt: job.past.length, ...(job.past.length && { askedAfter: beforeScrolls(job) }) });
+   ctx.note('where', { page: job.elsewhere?.name ?? '', text: answer });
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -293,6 +293,7 @@ export const job = {
+     // ---- 7. Spatial map & careful-mode verification (off by default)
+     map: false, // tables as rows and columns, a step to a cell and into a drawing
+     careful: false, // the right page first, every part of the job before “done”, and doubted-target checks
++    navigateFirst: true, // open the matching section or detail page before acting or answering from the page in front
+     //
+     // (end of spatial map & careful-mode verification)
+ 
+--- a/tests/apps/vlive_web_job.mjs
++++ b/tests/apps/vlive_web_job.mjs
+@@ -33,6 +33,7 @@ const PROVEN = {
+   unasked: false,
+   asks: false,
+   talk: false,
++  navigateFirst: false,
+   tongue: false,
+   tell: false,
+   large: false,
+--- /dev/null
++++ b/tests/apps/vlive_web_job_navigate.mjs
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++import { examples } from '../../apps/vlive/web/models/index.mjs';
++import { Agent } from '../../apps/vlive/web/tasks/job/loop.mjs';
++import { earlyTellRedirect, hasNavLinks, navTargetIn, shouldAskWhere, stemEn, tokensOf } from '../../apps/vlive/web/tasks/job/navigate.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++
++function list(...things) {
++  let last = 0;
++  return things.map(([kind, name, { n, ...more } = {}], index) => {
++    const isUsed = n ?? !/^(text|scroll area)$/.test(kind);
++    if (isUsed) last += 1;
++    const known = isUsed ? { n: last, tag: String.fromCharCode(64 + last) } : { n: 0 };
++    return { kind, name, now: '', value: '', of: '', place: '', x: 100, y: 40 * (index + 1), w: 50, h: 20, ...known, ...more };
++  });
++}
++
++const tell = (words) => `Reading it.\n{"do": "tell", "text": "${words}"}`;
++const click = (letter) => `Opening it.\n{"do": "click", "on": "${letter}"}`;
++const DONE = 'Finished.\n{"do": "done"}';
++
++test('navigateFirst detects unopened target links across 5-test-jobs patterns', () => {
++  const cases = [
++    ['请问一下，星期六晚上这家面馆几点打烊呀？', list(['text', '番茄牛腩面 ¥28'], ['link', '首页', { now: 'marked' }], ['link', '门店详情'], ['button', '加入购物车']), '门店详情'],
++    ['What are the opening hours of the Hilltop Branch? Read me the whole week.', list(['text', 'Welcome to City Library. Story hour is Tuesday at 10am.'], ['link', 'Catalogue'], ['link', 'Hilltop Branch'], ['link', 'Riverside Branch']), 'Hilltop Branch'],
++    ['Find the moth orchid and read me the care note about watering, the whole paragraph.', list(['text', 'Spring sale on indoor plants!'], ['link', 'Moth Orchid'], ['link', 'Lavender']), 'Moth Orchid'],
++    ['Read me the list of what I have to bring to the pottery course.', list(['text', 'Spring courses open now.'], ['link', 'Pottery'], ['link', 'Yoga']), 'Pottery'],
++    ['When is the reading room open? It must be somewhere on the visit page. Just read me the opening hours.', list(['text', 'News: New glacier exhibit opens Friday.'], ['link', 'Articles'], ['link', 'Visit']), 'Visit'],
++    ['Have a look at Cedar Lodge for me. They have a notice about the pool, read it word for word.', list(['text', 'Cedar Lodge — Cozy retreat.'], ['link', 'Cedar Lodge'], ['link', 'Harbor House']), 'Cedar Lodge'],
++    ['麻烦你清一下回收站，里面一个不留。', list(['link', '下载', { now: 'marked' }], ['link', '文档'], ['link', '回收站'], ['button', '删除']), '回收站'],
++    ['Read out the list of books for the family reading club on Saturday.', list(['text', 'Library home page'], ['link', 'Catalogue'], ['link', 'Reading groups']), 'Reading groups'],
++  ];
++  for (const [text, controls, expected] of cases) {
++    assert.equal(navTargetIn(text, controls, [])?.name ?? null, expected, text);
++  }
++});
++
++test('stemEn, IDF scent weighting, and duplicate-link tie deduplication work cleanly', () => {
++  assert.equal(stemEn('pottery'), stemEn('potters'));
++  assert.equal(stemEn('libraries'), stemEn('library'));
++  assert.equal(stemEn('branches'), stemEn('branch'));
++  assert.ok(tokensOf('Pottery classes').has('potter'));
++
++  // Morphological match: "Pottery classes" matches link "Potters", and "branch hours" matches link "Branches".
++  assert.equal(navTargetIn('Sign up for pottery classes.', list(['link', 'Home'], ['link', 'Potters'], ['link', 'Yoga']), [])?.name, 'Potters');
++  assert.equal(navTargetIn('Check branch hours.', list(['link', 'Home'], ['link', 'Branches'], ['link', 'Catalogue']), [])?.name, 'Branches');
++
++  // Duplicate destination links (top nav + hero card both named "Hilltop Branch") must NOT tie-break to null!
++  const dupNav = list(['link', 'Home', { now: 'marked' }], ['link', 'Hilltop Branch'], ['link', 'Riverside Branch'], ['link', 'Hilltop Branch']);
++  assert.equal(navTargetIn('Check hours at Hilltop.', dupNav, [])?.name, 'Hilltop Branch');
++
++  // Truly ambiguous equal-score links with different labels still abstain honestly (null).
++  const realTie = list(['link', 'North Branch'], ['link', 'South Branch']);
++  assert.equal(navTargetIn('Check the branch hours.', realTie, []), null);
++
++  // IDF scent: rare token "Hilltop" (df=1) outranks generic shared token "Branch" (df=5).
++  const manyBranches = list(['link', 'All Branches'], ['link', 'Oak Branch'], ['link', 'Pine Branch'], ['link', 'Hilltop Branch'], ['link', 'River Branch']);
++  assert.equal(navTargetIn('Go to the Hilltop branch page.', manyBranches, [])?.name, 'Hilltop Branch');
++});
++
++test('navigateFirst stays quiet when already on the target page (English and Chinese)', () => {
++  const cases = [
++    ['做这道红烧肉，火调小了之后得炖多长时间啊？', list(['text', '红烧肉做法：五花肉切块焯水，炒糖色后加水没过肉面，大火烧开后转小火慢炖45分钟，最后大火收汁即可。'], ['link', '红烧肉'], ['link', '首页'])],
++    ['What are the opening hours of the Hilltop Branch? Read me the whole week.', list(['text', 'Hilltop Branch Opening Hours: Mon-Fri 9:00 AM - 6:00 PM, Sat 10:00 AM - 4:00 PM.'], ['link', 'Hilltop Branch', { now: 'marked' }], ['link', 'Branches'])],
++    ['Find the moth orchid and read me the care note about watering.', list(['text', 'Moth Orchid Care Guide — Watering: Soak the bark lightly once a week when roots look silvery.'], ['link', 'All Plants'], ['link', 'Moth Orchid', { now: 'marked' }])],
++    ['停车场维修的那条公告，把正文念给我听。', list(['text', '停车场维修公告：本周六早八点至下午五点东区车位暂停使用，请停至西区。'], ['link', '公告', { now: 'marked' }], ['link', '首页'])],
++    ['Enter Ann and click Submit.', list(['text field', 'Name'], ['button', 'Submit'], ['link', 'Help'])],
++  ];
++  for (const [text, controls] of cases) {
++    assert.equal(navTargetIn(text, controls, []), null, text);
++  }
++});
++
++test('earlyTellRedirect catches start-page blurbs even when they contain an unrelated time', () => {
++  const controls = list(['text', 'Story hour is Tuesday at 10am.'], ['link', 'Hilltop Branch'], ['link', 'Riverside Branch']);
++  const hit = earlyTellRedirect('What are the opening hours of the Hilltop Branch? Read me the whole week.', controls, [], 'Story hour is Tuesday at 10am.');
++  assert.equal(hit?.target.name, 'Hilltop Branch');
++});
++
++test('navigateFirst adds a multi-page worked example only on pages with nav links', () => {
++  const navPage = list(['link', 'Home'], ['link', 'Branches']);
++  const formOnly = list(['text field', 'Name'], ['button', 'Submit']);
++  assert.equal(hasNavLinks(navPage), true);
++  assert.equal(hasNavLinks(formOnly), false);
++  const withNav = examples({ letters: true, whole: true, inall: true, count: true, navigateFirst: true }, [], navPage);
++  const withoutNav = examples({ letters: true, whole: true, inall: true, count: true, navigateFirst: true }, [], formOnly);
++  assert.match(withNav, /Oak Branch/);
++  assert.doesNotMatch(withoutNav, /Oak Branch/);
++  assert.equal(navTargetIn('Press Reload and read me what Nadia Brook wrote.', list(['text field', 'Name'], ['button', 'Reload']), []), null);
++});
++
++test('navigateFirst hints the target link on step 0 and holds premature start-page tell once', async () => {
++  const home = list(['text', 'Welcome to City Library. Story hour is Tuesday at 10am.'], ['link', 'Catalogue'], ['link', 'Hilltop Branch']);
++  const branch = list(['text', 'Hilltop Branch: Mon-Fri 9 AM to 6 PM, Sat 10 AM to 4 PM, Sun closed.'], ['link', 'Hilltop Branch', { now: 'marked' }]);
++  const asked = [];
++  const took = [];
++  const notes = [];
++  let pageAt = 0;
++  const queue = [tell('Story hour is Tuesday at 10am.'), click('B'), tell('Hilltop Branch: Mon-Fri 9 AM to 6 PM, Sat 10 AM to 4 PM, Sun closed.')];
++  const screen = {
++    controls: [],
++    heard() {},
++    async look() {
++      screen.controls = pageAt === 0 ? home : branch;
++    },
++    shown: () => 'data:image/png;base64,AAA',
++    async take(step) {
++      took.push(step);
++      pageAt += 1;
++      return { result: 'the page changed', over: false };
++    },
++  };
++  const agent = new Agent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, navigateFirst: true } },
++    recorded: () => [],
++    send() {},
++    note(kind, fields) {
++      notes.push({ kind, ...fields });
++    },
++    end: assert.fail,
++    async ask(parts) {
++      asked.push(parts);
++      return queue.shift() ?? DONE;
++    },
++  });
++  await agent.typed('What are the opening hours of the Hilltop Branch? Read me the whole week.');
++  assert.match(asked[0].after.at(-1).text, /B\. link "Hilltop Branch" matches the job/);
++  assert.equal(took.length, 1);
++  assert.equal(took[0].on, 2);
++  assert.match(notes.findLast((n) => n.kind === 'waiting')?.ending ?? '', /Mon-Fri 9 AM to 6 PM/);
++});
++
++test('navHintFor survives step-0 scrolls and earlyTellRedirect does not trigger isLost stuck abort', async () => {
++  const home = list(
++    ['scroll area', '', { now: 'more below (dy 300)' }],
++    ['text', 'Welcome to City Library. Story hour is Tuesday at 10am.'],
++    ['link', 'Catalogue'],
++    ['link', 'Visit us'],
++  );
++  const visit = list(['text', 'Hilltop Branch: Mon-Fri 9 AM to 6 PM, Sat 10 AM to 4 PM.'], ['link', 'Visit us', { now: 'marked' }]);
++  const asked = [];
++  const took = [];
++  const notes = [];
++  let opened = false;
++  let scrolls = 0;
++  const scroll = 'Looking down.\n{"do": "scroll", "dy": 300}';
++  const queue = [scroll, scroll, scroll, tell('Story hour is Tuesday at 10am.'), click('B'), tell('Hilltop Branch: Mon-Fri 9 AM to 6 PM, Sat 10 AM to 4 PM.')];
++  const screen = {
++    controls: home,
++    heard() {},
++    async look() {
++      screen.controls = opened ? visit : home;
++    },
++    shown: () => 'data:image/png;base64,AAA',
++    async take(step) {
++      took.push(step);
++      if (step.do === 'click') {
++        opened = true;
++        return { result: 'the page changed', over: false };
++      }
++      scrolls += 1;
++      return { result: scrolls === 1 ? 'the page changed: scrolled down' : 'nothing changed, the end is reached', over: false };
++    },
++  };
++  const agent = new Agent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, navigateFirst: true } },
++    recorded: () => [],
++    send() {},
++    note(kind, fields) {
++      notes.push({ kind, ...fields });
++    },
++    end: assert.fail,
++    async ask(parts) {
++      asked.push(parts);
++      return queue.shift() ?? DONE;
++    },
++  });
++  await agent.typed('What are the opening hours of the Hilltop Branch? Read me the whole week.');
++  assert.match(asked[1].after.at(-1).text, /B\. link "Visit us" matches the job/, 'hint survives after step-0 scroll');
++  assert.equal(took.some((s) => s.do === 'click' && s.on === 2), true, 'agent gets a turn to click Visit us instead of aborting as stuck');
++  assert.match(notes.findLast((n) => n.kind === 'waiting')?.ending ?? '', /Mon-Fri 9 AM to 6 PM/);
++});
++
++test('shouldAskWhere skips extra askWhere call when target is already open or deterministically hinted, and passes screenshot when needed', async () => {
++  const onTarget = list(['text', 'Hilltop Branch Opening Hours: Mon-Fri 9 AM - 6 PM.'], ['link', 'Hilltop Branch', { now: 'marked' }], ['link', 'Branches']);
++  assert.equal(shouldAskWhere('What are the opening hours of the Hilltop Branch?', onTarget, []), false);
++
++  const ambiguous = list(['text', 'Welcome home.'], ['link', 'About us'], ['link', 'Services']);
++  assert.equal(shouldAskWhere('Where do I find the refund policy?', ambiguous, []), true);
++
++  const asked = [];
++  const screen = {
++    controls: ambiguous,
++    heard() {},
++    async look() {},
++    shown: () => 'data:image/png;base64,SHOT',
++    async take() {
++      return { result: 'the page changed', over: false };
++    },
++  };
++  const agent = new Agent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, careful: true, navigateFirst: true } },
++    recorded: () => [],
++    send() {},
++    note() {},
++    end: assert.fail,
++    async ask(parts) {
++      asked.push(parts);
++      return asked.length === 1 ? 'Services.\n{"page": "B"}' : DONE;
++    },
++  });
++  await agent.typed('Where do I find the refund policy?');
++  assert.equal(asked[0].before.some((p) => p.type === 'image_url'), true);
++});
+--- a/tests/apps/vlive_web_requests.txt
++++ b/tests/apps/vlive_web_requests.txt
+@@ -1746,6 +1746,28 @@ like look 11, Expand the sections below, to find and click on the link "urna".
+ 
+ ## look 13, Switch between the tabs to find and click on the link "urna".
+ like look 1, Press Submit.
++@ 1:16 -1
+++     "Below are 8 worked examples from other pages. Each one shows a moment of another job and the right next step there. The picture is left out. They only show how to decide. Their words and numbers don't belong to the job at hand.",
++@ 1:159 -0
+++     "Example 8",
+++     "The job: Read out the opening hours of the Oak Branch.",
+++     "",
+++     "Steps so far:",
+++     "none",
+++     "",
+++     "What can be seen now:",
+++     "- text \"Welcome to City Library. New books arrive every Tuesday.\", at 240,120",
+++     "A. link \"Home\", now: marked, at 90,60",
+++     "B. link \"Catalogue\", at 210,60",
+++     "C. link \"Branches\", at 330,60",
+++     "D. link \"Oak Branch\", at 180,260",
+++     "",
+++     "Nothing here can be scrolled.",
+++     "",
+++     "The right answer:",
+++     "The opening hours are not shown on the start page, and \"Oak Branch\" has its own page, so I open it first.",
+++     "{\"do\": \"click\", \"on\": \"D\"}",
+++     "",
+ @ 2:12 -1
+ +       "The job: Switch between the tabs to find and click on the link \"urna\".",
+ @ 2:18 -3
+@@ -1756,7 +1778,7 @@ like look 1, Press Submit.
+ +       "Nothing here can be scrolled. \"urna\" from the job is not in sight now, so no letter stands for it.",
+ 
+ ## look 14, Open the 2nd search result.
+-like look 1, Press Submit.
++like look 13, Switch between the tabs to find and click on the link "urna".
+ @ 2:12 -1
+ +       "The job: Open the 2nd search result.",
+ @ 2:18 -3
+@@ -1766,7 +1788,8 @@ like look 1, Press Submit.
+ +       "D. link \"1\", number of a page, now: marked, at 100,160",
+ +       "E. link \"2\", number of a page, at 100,200",
+ +       "F. link \"3\", number of a page, at 100,240",
+-@ 2:23 -0
++@ 2:22 -1
+++       "Nothing here can be scrolled.",
+ +       "",
+ +       "Checked by the page against the job:",
+ +       "- Page 1 is open. Links counted on over the pages, 3 on each: page 1 (this one): 1st \"Ann\", 2nd \"Ben\", 3rd \"Cleo\". So the 2nd is on this page, the 2nd link there.",
+@@ -1977,6 +2000,28 @@ like look 30, Type the 3rd word.
+ 
+ ## look 32, Click on the link "urna.".
+ like look 31, Enter 03/04/2016 and press Submit.
++@ 1:16 -1
+++     "Below are 8 worked examples from other pages. Each one shows a moment of another job and the right next step there. The picture is left out. They only show how to decide. Their words and numbers don't belong to the job at hand.",
++@ 1:159 -0
+++     "Example 8",
+++     "The job: Read out the opening hours of the Oak Branch.",
+++     "",
+++     "Steps so far:",
+++     "none",
+++     "",
+++     "What can be seen now:",
+++     "- text \"Welcome to City Library. New books arrive every Tuesday.\", at 240,120",
+++     "A. link \"Home\", now: marked, at 90,60",
+++     "B. link \"Catalogue\", at 210,60",
+++     "C. link \"Branches\", at 330,60",
+++     "D. link \"Oak Branch\", at 180,260",
+++     "",
+++     "Nothing here can be scrolled.",
+++     "",
+++     "The right answer:",
+++     "The opening hours are not shown on the start page, and \"Oak Branch\" has its own page, so I open it first.",
+++     "{\"do\": \"click\", \"on\": \"D\"}",
+++     "",
+ @ 2:12 -1
+ +       "The job: Click on the link \"urna.\".",
+ @ 2:18 -2
+@@ -2029,16 +2074,18 @@ like look 36, Search for "python" and open the first one.
+ +       "- Nothing that can be seen now is written exactly \"PYTHON\" as in the job. Written another way: A (\"python\"), B (\"Python\").",
+ 
+ ## look 38, Type the number of blocks into the textbox and press Submit.
+-like look 37, Click "PYTHON".
++like look 1, Press Submit.
+ @ 2:12 -1
+ +       "The job: Type the number of blocks into the textbox and press Submit.",
+-@ 2:18 -2
++@ 2:18 -3
+ +       "- item \"block\", at 100,40",
+ +       "- item \"block\", at 100,80",
+ +       "- item \"block\", at 100,120",
+ +       "A. number field, now: it says \"3\", at 100,160",
+ +       "B. button \"Submit\", at 100,200",
+-@ 2:24 -1
++@ 2:23 -0
+++       "",
+++       "Checked by the page against the job:",
+ +       "- \"block\" is there 3 times on the page. The number field (A) says 3, the same number.",
+ 
+ ## look 39, Type the number of blocks into the textbox and press Submit.
+@@ -2652,6 +2699,28 @@ like job, a link that leaves, 3
+ 
+ ## job, pages of results, 1
+ like look 1, Press Submit.
++@ 1:16 -1
+++     "Below are 8 worked examples from other pages. Each one shows a moment of another job and the right next step there. The picture is left out. They only show how to decide. Their words and numbers don't belong to the job at hand.",
++@ 1:159 -0
+++     "Example 8",
+++     "The job: Read out the opening hours of the Oak Branch.",
+++     "",
+++     "Steps so far:",
+++     "none",
+++     "",
+++     "What can be seen now:",
+++     "- text \"Welcome to City Library. New books arrive every Tuesday.\", at 240,120",
+++     "A. link \"Home\", now: marked, at 90,60",
+++     "B. link \"Catalogue\", at 210,60",
+++     "C. link \"Branches\", at 330,60",
+++     "D. link \"Oak Branch\", at 180,260",
+++     "",
+++     "Nothing here can be scrolled.",
+++     "",
+++     "The right answer:",
+++     "The opening hours are not shown on the start page, and \"Oak Branch\" has its own page, so I open it first.",
+++     "{\"do\": \"click\", \"on\": \"D\"}",
+++     "",
+ @ 2:12 -1
+ +       "The job: Search for \"Dan\", then click the 5th search result.",
+ @ 2:18 -3
+@@ -2690,14 +2759,16 @@ like job, pages of results, 3
+ +       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (link \"Dan\"), C (link \"Fay\"), D (link \"1\"), F (link \"3\"))",
+ 
+ ## job, tabs that were looked at, 1
+-like look 1, Press Submit.
++like job, pages of results, 4
+ @ 2:12 -1
+ +       "The job: Switch between the tabs to find and click on the link \"urna\".",
+-@ 2:18 -3
++@ 2:15 -3
+++       "none",
++@ 2:20 -8
+ +       "A. link \"1\", number of a page, now: marked, at 100,40",
+ +       "B. link \"2\", number of a page, at 100,80",
+ +       "C. link \"3\", number of a page, at 100,120",
+-@ 2:22 -1
++@ 2:29 -2
+ +       "Nothing here can be scrolled. \"urna\" from the job is not in sight now, so no letter stands for it.",
+ 
+ ## job, tabs that were looked at, 2
+@@ -4128,6 +4199,12 @@ like look 3, How many shapes are red?
+ @ 1:11 -0
+ +     "{\"do\": \"tell\", \"text\": \"Open until 6 PM\"}   tells the person what they want to hear, word for word as it stands on the page. Of a longer text the first eight words are enough, the page reads the rest. This ends the job, so do it last",
+ 
++## without “navigateFirst”, look 13, Switch between the tabs to find and click on the link "urna".
++like look 13, Switch between the tabs to find and click on the link "urna".
++@ 1:16 -1
+++     "Below are 7 worked examples from other pages. Each one shows a moment of another job and the right next step there. The picture is left out. They only show how to decide. Their words and numbers don't belong to the job at hand.",
++@ 1:158 -19
++
+ ## with “begin”, job, scrolling to and fro, 6
+ like job, scrolling to and fro, 6
+ @ 2:39 -0

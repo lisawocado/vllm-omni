@@ -1,0 +1,903 @@
+diff --git a/apps/vlive/web/models/qwen_omni/rules.mjs b/apps/vlive/web/models/qwen_omni/rules.mjs
+index 533eba3..ddf07f8 100644
+--- a/apps/vlive/web/models/qwen_omni/rules.mjs
++++ b/apps/vlive/web/models/qwen_omni/rules.mjs
+@@ -39,18 +39,49 @@ const TELL =
+   '\n{"do": "tell", "text": "Open until 6 PM"}   tells the person what they want to hear, word for word as it stands on the page. ' +
+   'Of a longer text the first eight words are enough, the page reads the rest. This ends the job, so do it last';
+ 
++const TERSE_ANSWER =
++  'For an easy single-clause step (a direct click, type, or choice), answer with the JSON line alone. Only write one short sentence before the JSON when you need to count, compare, filter numbers, or handle a page message. Use one of these:';
++const STANDARD_ANSWER =
++  'Answer in two lines. First one sentence that says why. If the job asks to count or to compare, count or compare in this sentence, one by one. Then the step as JSON, one of these:';
++const BATCH_HINT =
++  '\nWhen several independent fields, checkboxes, or radio buttons on this page need to be filled or toggled, you may output up to 4 JSON lines in a row (one per line). Stop before any button that submits, pays, deletes, opens a menu, or changes the page.';
++
++const NUMERIC_OR_COMPARE_RE =
++  /\b(?:under|below|less than|at most|up to|over|above|more than|at least|between|cheapest|most expensive|highest|lowest|largest|smallest|biggest|earliest|latest|nearest|closest|furthest|max(?:imum)?|min(?:imum)?|filter|sort|compare|count|how many|number of|rated|stars?)\b|\p{Sc}\s*\d|\d+\s*(?:%|元|块|美元|欧元|英镑|星|度)|低于|少于|不超过|最多|以下|高于|大于|超过|至少|以上|之间|最便宜|最贵|最高|最低|最大|最小|筛选|排序|比较|多少|几个/iu;
++const MULTI_CLAUSE_RE =
++  /\b(?:and then|after that|before you|except|other than|unless|both|every|each)\b|[,;].*\b(?:and|then|also|but|except)\b|\b(?:and|then)\s+(?:click|press|type|enter|fill|select|choose|check|uncheck|open|set|move|drag|delete|remove|add|put|filter|sort)\b|并且|然后|接着|先.*再|除了|不要/iu;
++
++// Adaptive terse predicate: omit CoT reasoning ONLY on simple single-clause steps with no numeric/filter comparison,
++// no slider/multi-number constraint, no multi-part conjunction, and no prior step refusal/no-op retry.
++function isSimpleTerseStep({ written = '', past = [], controls = [] } = {}) {
++  const line = String(written ?? '').trim();
++  if (past?.length) {
++    const last = past.at(-1);
++    if (last?.held || /^(?:nothing was done|nothing changed|not done yet)/i.test(last?.result ?? '')) return false;
++  }
++  if (controls?.some((c) => c?.kind === 'slider')) return false;
++  if (!line) return true;
++  if (NUMERIC_OR_COMPARE_RE.test(line) || MULTI_CLAUSE_RE.test(line)) return false;
++  if ((line.match(/\d+/g)?.length ?? 0) >= 2) return false;
++  return true;
++}
++
+ // `tells` is for a job that wants an answer.
+ // `more` holds further ways to write a step down (job_map.mjs).
+-export function rules({ letters, whole, inall }, tells = false, more = '') {
++export function rules({ letters, whole, inall, terse = false, batch = false, written = '', past = [], controls = [] }, tells = false, more = '') {
+   const mark = letters ? 'letters' : 'numbers';
+   const list = whole ? 'whole' : 'inSight';
+-  return `You use a web page for a person. Work out the next single step.
++  const useTerse = terse ? isSimpleTerseStep({ written, past, controls }) : false;
++  const taskLine = batch
++    ? 'You use a web page for a person. Work out the next step, or up to 4 independent form steps in a row.'
++    : 'You use a web page for a person. Work out the next single step.';
++  return `${taskLine}
+ 
+-Answer in two lines. First one sentence that says why. If the job asks to count or to compare, count or compare in this sentence, one by one. Then the step as JSON, one of these:
++${useTerse ? TERSE_ANSWER : STANDARD_ANSWER}
+ ${CLICK[mark]} For a dropdown or a list, the text is the option to choose, several with commas. For a slider, it is the number to move it to${more}
+ {"do": "scroll", "dy": 100}   scrolls down, or up with -100. With "on" it scrolls inside that field or list
+ {"do": "key", "key": "Enter"}   presses a key
+-{"do": "done"}   only if there is nothing left to do${tells ? TELL : ''}
++{"do": "done"}   only if there is nothing left to do${tells ? TELL : ''}${batch ? BATCH_HINT : ''}
+ 
+ ${LIST[list]} What can be clicked, typed into or chosen ${MARKS[mark]} The word "for" says what a control belongs to. ${MORE[list]} with the "dy" that is left to the end. 100 is about two fifths of the height of the picture, and one scroll stops after one view, so nothing is jumped over. Only inside one long text it goes as far as you say. What is "switched off" can't be used yet. A wrong last click can't be taken back, so check that everything is as the job asks before you press a button that finishes it.${inall ? IN_ALL : ''}`;
+ }
+diff --git a/apps/vlive/web/tasks/job/guard.mjs b/apps/vlive/web/tasks/job/guard.mjs
+index 115cb11..898c744 100644
+--- a/apps/vlive/web/tasks/job/guard.mjs
++++ b/apps/vlive/web/tasks/job/guard.mjs
+@@ -28,9 +28,69 @@ export const normalizeCarefulStep = (aim, controls) => meant.asEnter(careful.asC
+ export function parseModelStep(answer, controls, past, fixes) {
+   const step = read(answer, fixes, controls) ?? (fixes.careful ? meant.inWords(answer, controls, fixes) : null);
+   const copied = fixes.careful && meant.isCopy(answer, past, step ? told(step, controls, fixes) : '');
+-  return { step, copied };
++  const extra = fixes.batch && step ? rememberBatch(step, read.all(answer, fixes, controls).slice(1)) : [];
++  return { step, extra, copied };
+ }
+ 
++const EXTRA_STEPS = new WeakMap();
++const rememberBatch = (step, extra) => (EXTRA_STEPS.set(step, extra), extra);
++const BATCH_TYPE_KIND = /^(?:(?:text|number|date|time) field|slider|dropdown|list)$/;
++const BATCH_CLICK_KIND = /^(?:checkbox|radio button)$/;
++const BATCH_STOP_RESULT = /^nothing was done|is open now$|navigat|url changed|in sight now:|window lies over|dialog|the page says:/i;
++const SIMPLE_BLOCK_RE =
++  /\b(?:under|below|less than|at most|up to|over|above|more than|at least|between|cheapest|most expensive|highest|lowest|largest|smallest|biggest|earliest|latest|nearest|closest|furthest|max(?:imum)?|min(?:imum)?|filter|sort|compare|count|how many|number of|rated|stars?|and then|after that|before you|except|other than|unless|both|every|each)\b|[,;].*\b(?:and|then|also|but|except)\b|\b(?:and|then)\s+(?:click|press|type|enter|fill|select|choose|check|uncheck|open|set|move|drag|delete|remove|add|put|filter|sort)\b|\p{Sc}\s*\d|\d+\s*(?:%|元|块|美元|欧元|英镑|星|度)|低于|少于|不超过|最多|以下|高于|大于|超过|至少|以上|之间|最便宜|最贵|最高|最低|最大|最小|筛选|排序|比较|多少|几个|并且|然后|接着|先.*再|除了|不要/iu;
++
++export function isAdaptiveTerseTurn(job, controls = []) {
++  const past = job?.past ?? [];
++  if (past.length) {
++    const last = past.at(-1);
++    if (last?.held || /^(?:nothing was done|nothing changed|not done yet)/i.test(last?.result ?? '')) return false;
++  }
++  if (controls?.some((c) => c?.kind === 'slider')) return false;
++  const line = String(job?.typed || job?.written || '').trim();
++  if (!line) return true;
++  return !SIMPLE_BLOCK_RE.test(line) && (line.match(/\d+/g)?.length ?? 0) < 2;
++}
++
++// Safe multi-step batch predicate: never batches send/pay/delete/finish/navigation/menu/off-screen/Enter steps.
++export function isBatchableStep(step, controls, written = '') {
++  if (!step || typeof step.on !== 'number') return false;
++  const target = aimed(controls, step);
++  if (!target || target.out || target.leaves || target.opens || target.asks) return false;
++  if (check.whatIsBig(step, controls) || check.finishes(step, controls, written)) return false;
++  if (step.do === 'type') return BATCH_TYPE_KIND.test(target.kind) && !check.canPress(step, controls);
++  if (step.do === 'click') return BATCH_CLICK_KIND.test(target.kind);
++  return false;
++}
++
++export function canContinueBatch(prevStep, prevResult, nextStep, controls, usedIds, written = '') {
++  if (!prevResult || prevResult.over || BATCH_STOP_RESULT.test(prevResult.result ?? '')) return false;
++  if (!isBatchableStep(prevStep, controls, written) || !isBatchableStep(nextStep, controls, written)) return false;
++  return !usedIds.has(nextStep.on);
++}
++
++// Optimistic controls snapshot so intra-batch `heldStep` checks see updated field/toggle state without re-looking.
++export function applyOptimisticStep(controls, step) {
++  const target = step && aimed(controls, step);
++  if (!target) return controls;
++  return controls.map((c) => {
++    if (step.do === 'type' && c.n === step.on) return { ...c, value: step.text, now: step.text || 'empty' };
++    if (step.do === 'click' && target.kind === 'checkbox' && c.n === step.on) return { ...c, now: c.now === 'on' ? 'off' : 'on' };
++    if (step.do === 'click' && target.kind === 'radio button') {
++      if (c.n === step.on) return { ...c, now: 'on' };
++      if (target.of && c.kind === 'radio button' && c.of === target.of) return { ...c, now: 'off' };
++    }
++    return c;
++  });
++}
++
++Object.assign(parseModelStep, {
++  extraOf: (step) => (step && EXTRA_STEPS.get(step)) ?? [],
++  canContinue: canContinueBatch,
++  optimistic: applyOptimisticStep,
++  isSimpleTerse: isAdaptiveTerseTurn,
++});
++
+ function buttonOf(step, controls, { kind, name, of }) {
+   if (step.do === 'click' || /^(button|link)/.test(kind)) return name || of || '';
+   return check.canPress(step, controls) ? 'Submit' : (step.text ?? step.key);
+diff --git a/apps/vlive/web/tasks/job/loop.mjs b/apps/vlive/web/tasks/job/loop.mjs
+index 291d21f..0204b14 100644
+--- a/apps/vlive/web/tasks/job/loop.mjs
++++ b/apps/vlive/web/tasks/job/loop.mjs
+@@ -20,6 +20,7 @@ const MOST_STEPS = 15;
+ const MOST_WHEN_LONG = 30;
+ const MOST_TOKENS = 220;
+ const TRIES = 2;
++const PREFETCH_TTL_MS = 4000;
+ const ENDED = 'The page has ended the job.';
+ const moreLeft = (steps) => `I stopped here after ${steps} steps. Please say what is left to do.`;
+ const text = (words) => ({ type: 'text', text: words });
+@@ -46,18 +47,98 @@ const newJob = (typed, sound) => ({
+ export class Agent extends Listening {
+   #job = null;
+   #said = null;
++  #prefetched = null;
++  #inFlightLook = null;
++  #rawLook = null;
++  #hookedLook = null;
++  #taking = 0;
++  #pageEpoch = 0;
++
++  stop() {
++    this.#prefetched = null;
++    super.stop();
++  }
++
++  handle(event) {
++    super.handle(event);
++    if (this.task.fixes.prefetch && event.type === 'input_audio_buffer.speech_started') this.#startPrefetch();
++  }
++
++  #ensureLookHook() {
++    if (!this.screen?.look || this.screen.look === this.#hookedLook) return;
++    const raw = this.screen.look.bind(this.screen);
++    this.#rawLook = raw;
++    this.#hookedLook = () => (this.task.fixes.prefetch ? this.#lookFresh() : raw());
++    this.screen.look = this.#hookedLook;
++  }
++
++  #runRawLook() {
++    this.#ensureLookHook();
++    if (this.#inFlightLook) return this.#inFlightLook;
++    const p = Promise.resolve().then(() => this.#rawLook()).finally(() => this.#inFlightLook === p && (this.#inFlightLook = null));
++    return (this.#inFlightLook = p);
++  }
++
++  #startPrefetch() {
++    this.#ensureLookHook();
++    if (this.#taking > 0) return void (this.#prefetched = null);
++    if (this.#inFlightLook && this.#prefetched) return;
++    const [startedAt, epoch] = [Date.now(), this.#pageEpoch];
++    this.#prefetched = { promise: this.#runRawLook().then(() => true, () => false), startedAt, epoch };
++  }
++
++  #bindAdaptiveTerse() {
++    const fixes = this.task?.fixes;
++    if (!fixes || fixes.__adaptiveTerse) return;
++    const raw = Boolean(fixes.terse);
++    if (!raw) return;
++    const wrapped = { ...fixes };
++    Object.defineProperty(wrapped, '__adaptiveTerse', { value: true });
++    Object.defineProperty(wrapped, 'terse', {
++      enumerable: true,
++      configurable: true,
++      get: () => Boolean(raw && parseModelStep.isSimpleTerse(this.#job, this.screen?.controls)),
++    });
++    this.task = { ...this.task, fixes: wrapped };
++  }
++
++  async #lookFresh() {
++    this.#ensureLookHook();
++    const cached = this.#prefetched;
++    this.#prefetched = null;
++    const isFresh = () => cached && this.#taking === 0 && cached.epoch === this.#pageEpoch;
++    if (isFresh() && Date.now() - cached.startedAt <= PREFETCH_TTL_MS && (await cached.promise) && isFresh()) return;
++    if (this.#inFlightLook) await this.#inFlightLook.catch(() => {});
++    await this.#runRawLook();
++  }
++
++  async #takeTracked(job, step, said) {
++    this.#taking += 1;
++    this.#prefetched = null;
++    try {
++      return await this.#take(job, step, said);
++    } finally {
++      this.#taking -= 1;
++      this.#pageEpoch += 1;
++      this.#prefetched = null;
++    }
++  }
+ 
+   continues(soon) {
+     return soon && Boolean(this.#job?.isLast) && !this.#job.asks && !this.#job.typed;
+   }
+ 
+   said(continued) {
++    this.#bindAdaptiveTerse();
++    if (this.task.fixes.prefetch) this.#ensureLookHook();
+     return this.#begin('', this.recorded(), continued);
+   }
+ 
+   typed(wordsIn) {
+     const words = wordsIn.trim();
+     if (!words) return undefined;
++    this.#bindAdaptiveTerse();
++    this.#prefetched = null;
+     this.interrupt();
+     this.note('typed', { text: words });
+     return this.#begin(words, [], false);
+@@ -158,43 +239,72 @@ export class Agent extends Listening {
+     const said = told(step, controls, fixes);
+     const held = agreedYes ? null : why ? { result: why } : await heldStep(ctx, job, step, said, signal);
+     if (signal.aborted) return { aborted: true };
+-    return { step, said, held };
++    const extra = agreedYes || why ? [] : parseModelStep.extraOf(wish);
++    if (isFirst) job.batchSteps = 0;
++    return { step, said, held, extra };
+   }
+   //
+   // (end of #decideStep)
+ 
+   // ---- Step phase 3: Apply or hold the decided step and record its outcome in `job.past`
+   //
+-  async #applyDecision(job, { step, said, held }, controls, agreedYes, signal) {
++  async #applyDecision(job, { step, said, held, extra = [] }, controls, agreedYes, signal) {
+     const { fixes } = this.task;
+-    if (held?.asks) {
+-      job.asks = held.asks;
+-      return { ends: held.asks.words };
+-    }
+-    if (held?.ends) {
+-      if (held.isDone) job.state = 'done';
+-      return { ends: held.ends };
+-    }
+-    if (!held) this.note('wish', { steps: [{ does: said }] });
+-    const there = step && aimed(controls, step);
+-    const from = there && { from: [there.x, there.y] };
+-    const { result, over } = held ?? (await this.#take(job, step, said));
+-    job.acted ||= !held && ['click', 'type', 'key'].includes(step.do);
+-    job.past.push({
+-      said, result, held: Boolean(held),
+-      ...(!held && step.why && { why: step.why }),
+-      ...(!held && step.spot && { at: [step.x, step.y] }),
+-      ...(fixes.careful && from),
+-    });
+-    if (agreedYes && result !== NOT_KNOWN && !/^nothing was done/.test(result)) job.pressed.push(agreedYes.about);
+-    this.note(held ? 'held' : 'step', { does: `${said} (${result})` });
+-    if (over) {
+-      job.state = 'done';
+-      return { ends: ENDED };
++    const most = fixes.long ? MOST_WHEN_LONG : MOST_STEPS;
++    const used = fixes.midAside ? (job.stepsTaken ?? 0) : (job.batchSteps ?? 0);
++    const queue = [step, ...extra].slice(0, Math.max(1, most - used));
++    const usedIds = new Set();
++    let batchControls = controls;
++    let prevStep = null;
++    let prevOutcome = null;
++    let ran = 0;
++    for (const [index, current] of queue.entries()) {
++      if (signal.aborted) return { ends: '' };
++      if (index > 0 && !parseModelStep.canContinue(prevStep, prevOutcome, current, batchControls, usedIds, job.written)) break;
++      const curSaid = index === 0 ? said : told(current, batchControls, fixes);
++      const curCtx = index === 0 ? null : { ...this.#ctx(), screen: { ...this.screen, controls: batchControls } };
++      const curHeld = index === 0 ? held : await heldStep(curCtx, job, current, curSaid, signal);
++      if (signal.aborted) return { ends: '' };
++      if (curHeld?.asks) {
++        if (index > 0) break;
++        job.asks = curHeld.asks;
++        return { ends: curHeld.asks.words };
++      }
++      if (curHeld?.ends) {
++        if (index > 0) break;
++        if (curHeld.isDone) job.state = 'done';
++        return { ends: curHeld.ends };
++      }
++      if (curHeld && index > 0) break;
++      if (!curHeld) this.note('wish', { steps: [{ does: curSaid }] });
++      const there = current && aimed(batchControls, current);
++      const from = there && { from: [there.x, there.y] };
++      const outcome = curHeld ?? (await this.#takeTracked(job, current, curSaid));
++      const { result, over } = outcome;
++      job.acted ||= !curHeld && ['click', 'type', 'key'].includes(current.do);
++      job.past.push({
++        said: curSaid, result, held: Boolean(curHeld),
++        ...(!curHeld && current.why && { why: current.why }),
++        ...(!curHeld && current.spot && { at: [current.x, current.y] }),
++        ...(fixes.careful && from),
++      });
++      ran += 1;
++      job.batchSteps = (job.batchSteps ?? 0) + 1;
++      if (agreedYes && index === 0 && result !== NOT_KNOWN && !/^nothing was done/.test(result)) job.pressed.push(agreedYes.about);
++      this.note(curHeld ? 'held' : 'step', { does: `${curSaid} (${result})` });
++      if (over) {
++        job.state = 'done';
++        return { ends: ENDED };
++      }
++      if (signal.aborted) return { ends: '' };
++      if (fixes.stuck && isLost(job.past.slice(job.since))) return { ends: STUCK };
++      if (curHeld) break;
++      usedIds.add(current.on);
++      prevStep = current;
++      prevOutcome = outcome;
++      batchControls = parseModelStep.optimistic(batchControls, current);
+     }
+-    if (signal.aborted) return { ends: '' };
+-    if (fixes.stuck && isLost(job.past.slice(job.since))) return { ends: STUCK };
+-    return null;
++    return used + ran >= most ? { ends: moreLeft(most) } : null;
+   }
+   //
+   // (end of #applyDecision)
+diff --git a/apps/vlive/web/tasks/job/steps.mjs b/apps/vlive/web/tasks/job/steps.mjs
+index bb86953..6014ecf 100644
+--- a/apps/vlive/web/tasks/job/steps.mjs
++++ b/apps/vlive/web/tasks/job/steps.mjs
+@@ -38,27 +38,7 @@ function numberOf(given, fixes, controls) {
+   return isNumber ? n : word;
+ }
+ 
+-// The last piece of JSON with a “do” in it. Anything else is no step. Several steps one right after the other are a list, and it
+-// begins with its first one. `controls` is the list that the model has read.
+-export function read(text, fixes, controls = []) {
+-  const found = [...String(text).matchAll(/\{[^{}]*\}/g)].flatMap(({ 0: piece, index }) => {
+-    try {
+-      const step = JSON.parse(piece);
+-      return typeof step.do === 'string' ? [{ step, from: index, to: index + piece.length }] : [];
+-    } catch {
+-      return [];
+-    }
+-  });
+-  const isNext = ({ from }, before) => /^[\s,;[\]]*$/.test(String(text).slice(before.to, from));
+-  let first = found.length - 1;
+-  while (first > 0 && isNext(found[first], found[first - 1])) first -= 1;
+-  const step = found[first]?.step;
+-  if (!step) return null;
+-  const why = String(text)
+-    .split('{')[0]
+-    .replace(/```\w*|\s+/g, ' ')
+-    .trim()
+-    .slice(0, 240);
++function parseOne(step, why, fixes, controls) {
+   const on = numberOf(step.on, fixes, controls);
+   // To a cell of a table, or to something inside of a drawing (job_map.mjs).
+   const { row, column, table, what } = step;
+@@ -86,6 +66,48 @@ export function read(text, fixes, controls = []) {
+   }
+ }
+ 
++function contiguousSteps(text) {
++  const raw = String(text);
++  const found = [...raw.matchAll(/\{[^{}]*\}/g)].flatMap(({ 0: piece, index }) => {
++    try {
++      const step = JSON.parse(piece);
++      return typeof step.do === 'string' ? [{ step, from: index, to: index + piece.length }] : [];
++    } catch {
++      return [];
++    }
++  });
++  if (!found.length) return { items: [], why: '' };
++  const isNext = ({ from }, before) => /^[\s,;[\]]*$/.test(raw.slice(before.to, from));
++  let first = found.length - 1;
++  while (first > 0 && isNext(found[first], found[first - 1])) first -= 1;
++  const why = raw
++    .split('{')[0]
++    .replace(/```\w*|\s+/g, ' ')
++    .trim()
++    .slice(0, 240);
++  return { items: found.slice(first).map(({ step }) => step), why };
++}
++
++// The last piece of JSON with a “do” in it. Anything else is no step. Several steps one right after the other are a list, and it
++// begins with its first one. `controls` is the list that the model has read.
++export function read(text, fixes, controls = []) {
++  const { items, why } = contiguousSteps(text);
++  return items.length ? parseOne(items[0], why, fixes, controls) : null;
++}
++
++// Up to `limit` contiguous JSON steps from one answer (used when `fixes.batch` is enabled).
++export function readAll(text, fixes, controls = [], limit = 4) {
++  const { items, why } = contiguousSteps(text);
++  const parsed = [];
++  for (const [index, raw] of items.slice(0, limit).entries()) {
++    const one = parseOne(raw, index === 0 ? why : '', fixes, controls);
++    if (!one) break;
++    parsed.push(one);
++  }
++  return parsed;
++}
++read.all = readAll;
++
+ // The thing that a step goes to.
+ export const aimed = (controls, { on }) => (on ? controls.find(({ n }) => n === on) : undefined);
+ 
+diff --git a/apps/vlive/web/tasks/job/task.mjs b/apps/vlive/web/tasks/job/task.mjs
+index dc80197..af68b4e 100644
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -270,6 +270,9 @@ export const job = {
+     marks: true, // which tiles are marked, with their colours
+     alike: true, // a name that sounds like one on the page
+     closed: true, // a mail has to be opened before it can be forwarded
++    terse: false, // allow JSON alone on easy steps instead of a full reason sentence every time
++    batch: false, // run up to 4 independent non-destructive steps from one answer within the step budget
++    prefetch: false, // pre-read the page (read-only, deduplicated) while the person finishes speaking
+     //
+     // (end of read-back, step budget & spoken language)
+ 
+diff --git a/tests/apps/vlive_web_requests.txt b/tests/apps/vlive_web_requests.txt
+index f821e7b..d2600b4 100644
+--- a/tests/apps/vlive_web_requests.txt
++++ b/tests/apps/vlive_web_requests.txt
+@@ -4057,6 +4057,18 @@ like job, names that sound alike, 3
+ like look 7, Forward Ann Ben's latest email.
+ @ 2:28 -1
+ 
++## with “terse”, look 1, Press Submit.
++like look 1, Press Submit.
++@ 1:5 -1
+++     "For an easy single-clause step (a direct click, type, or choice), answer with the JSON line alone. Only write one short sentence before the JSON when you need to count, compare, filter numbers, or handle a page message. Use one of these:",
++
++## with “batch”, look 1, Press Submit.
++like look 1, Press Submit.
++@ 1:3 -1
+++     "You use a web page for a person. Work out the next step, or up to 4 independent form steps in a row.",
++@ 1:11 -0
+++     "When several independent fields, checkboxes, or radio buttons on this page need to be filled or toggled, you may output up to 4 JSON lines in a row (one per line). Stop before any button that submits, pays, deletes, opens a menu, or changes the page.",
++
+ ## without “sure”, job, an answer in words, 2
+ like job, an answer in words, 2
+ @ 2:15 -1
+@@ -4220,6 +4232,7 @@ like job, a yes by voice, then the next one, 2
+  "pages",
+  "rows",
+  "written",
++ "prefetch",
+  "map",
+  "empty",
+  "large"
+diff --git a/tests/apps/vlive_web_speed.mjs b/tests/apps/vlive_web_speed.mjs
+new file mode 100644
+index 0000000..6a7e955
+--- /dev/null
++++ b/tests/apps/vlive_web_speed.mjs
+@@ -0,0 +1,424 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++// Tests for Item 6: quicker first step (terse mode, safe step-capped batching, deduplicated read-only prefetch) and safety invariants.
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++import { dictating, rules, translating } from '../../apps/vlive/web/models/index.mjs';
++import { applyOptimisticStep, canContinueBatch, isAdaptiveTerseTurn, isBatchableStep } from '../../apps/vlive/web/tasks/job/guard.mjs';
++import { Agent } from '../../apps/vlive/web/tasks/job/loop.mjs';
++import { readAll } from '../../apps/vlive/web/tasks/job/steps.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++
++const later = () => new Promise((done) => setImmediate(done));
++const ctrl = (n, tag, kind, name, extra = {}) => ({
++  n, tag, id: n, kind, name, of: '', now: '', value: '', place: '', out: '', x: 100, y: 40 * n, w: 80, h: 28, ...extra,
++});
++
++const FORM = [
++  ctrl(1, 'A', 'text field', 'Name', { now: 'empty' }),
++  ctrl(2, 'B', 'text field', 'City', { now: 'empty' }),
++  ctrl(3, 'C', 'checkbox', 'Express', { now: 'off' }),
++  ctrl(4, 'D', 'button', 'Submit'),
++  ctrl(5, 'E', 'button', 'Pay now'),
++  ctrl(6, 'F', 'button', 'Delete'),
++  ctrl(7, 'G', 'link', 'Details', { leaves: true }),
++  ctrl(8, 'H', 'text field', 'Notes', { out: 'below' }),
++  ctrl(9, 'I', 'button', 'Menu', { opens: true }),
++];
++
++test('rules() and Agent adaptively gate terse: bare JSON on simple single-clause steps, 1-sentence CoT on numeric filters, conjunctions, sliders, or retries', async () => {
++  const base = rules({ letters: true, whole: true, inall: true });
++  const terseSimple = rules({ letters: true, whole: true, inall: true, terse: true, written: 'Click Submit' });
++  const terseFilter = rules({ letters: true, whole: true, inall: true, terse: true, written: 'Find table lamps under $120 rated at least 4 stars' });
++  const terseMulti = rules({ letters: true, whole: true, inall: true, terse: true, written: 'Type Ann and then click Save' });
++  const terseRetry = rules({
++    letters: true,
++    whole: true,
++    inall: true,
++    terse: true,
++    written: 'Click Save',
++    past: [{ said: 'click Save', result: 'nothing was done: disabled', held: false }],
++  });
++  const batch = rules({ letters: true, whole: true, inall: true, batch: true });
++  assert.match(base, /Work out the next single step/);
++  assert.match(base, /Answer in two lines/);
++  assert.match(terseSimple, /answer with the JSON line alone/);
++  assert.match(terseFilter, /Answer in two lines/, 'numeric filter/comparison must restore 1-sentence CoT');
++  assert.match(terseMulti, /Answer in two lines/, 'multi-clause conjunction must restore 1-sentence CoT');
++  assert.match(terseRetry, /Answer in two lines/, 'prior refusal/retry must restore 1-sentence CoT');
++  assert.equal(isAdaptiveTerseTurn({ written: 'Open Hours', past: [] }, FORM), true);
++  assert.equal(isAdaptiveTerseTurn({ written: 'Filter lamps under $120', past: [] }, FORM), false);
++  assert.equal(isAdaptiveTerseTurn({ written: 'Adjust volume', past: [] }, [ctrl(1, 'A', 'slider', 'Volume')]), false);
++  assert.match(batch, /up to 4 independent form steps/);
++  assert.match(batch, /Stop before any button that submits, pays, deletes/);
++
++  // Runtime Agent check: step 1 on a simple job gets TERSE_ANSWER, then after a refusal step 2 automatically switches to STANDARD_ANSWER!
++  const seenInstructions = [];
++  let stepNum = 0;
++  const screen = {
++    controls: FORM,
++    cells: [],
++    heard: () => {},
++    look: async () => {},
++    take: async () =>
++      stepNum === 1 ? { over: false, result: 'nothing was done: temporarily locked' } : { over: false, result: 'the page changed: ok' },
++    shown: () => 'data:shown',
++  };
++  const agent = new Agent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, terse: true, sure: false, talk: false, written: false, shown: false } },
++    recorded: () => [],
++    send: () => {},
++    note: () => {},
++    end: () => {},
++    ask: async (parts) => {
++      seenInstructions.push(parts.instructions ?? '');
++      stepNum += 1;
++      return stepNum <= 2 ? '{"do":"type","on":"A","text":"Ann"}' : '{"do":"done"}';
++    },
++  });
++  await agent.typed('Type Ann into Name');
++  assert.match(seenInstructions[0], /answer with the JSON line alone/, 'step 1 simple typed job uses terse JSON-only rule');
++  assert.match(seenInstructions[1], /Answer in two lines/, 'step 2 after refusal automatically restores 1-sentence CoT reasoning');
++});
++
++test('readAll() parses up to 4 contiguous steps and supports bare JSON in terse mode', () => {
++  const answer =
++    '{"do":"type","on":"A","text":"Ann"}\n' +
++    '{"do":"type","on":"B","text":"Oslo"}\n' +
++    '{"do":"click","on":"C"}\n' +
++    '{"do":"click","on":"D"}\n' +
++    '{"do":"click","on":"E"}';
++  const steps = readAll(answer, { letters: true, named: true }, FORM);
++  assert.equal(steps.length, 4, 'batch size must be capped at 4');
++  assert.deepEqual(
++    steps.map((s) => [s.do, s.on, s.text ?? '']),
++    [
++      ['type', 1, 'Ann'],
++      ['type', 2, 'Oslo'],
++      ['click', 3, ''],
++      ['click', 4, ''],
++    ],
++  );
++  assert.equal(steps[0].why, '');
++});
++
++test('isBatchableStep and canContinueBatch NEVER allow send, pay, delete, submit, leave, open, off-screen, Enter, or duplicate targets', () => {
++  const okName = { do: 'type', on: 1, text: 'Ann' };
++  const okCity = { do: 'type', on: 2, text: 'Oslo' };
++  const okCheck = { do: 'click', on: 3 };
++  assert.equal(isBatchableStep(okName, FORM, 'Fill Name and City'), true);
++  assert.equal(isBatchableStep(okCheck, FORM, 'Fill Name and City'), true);
++
++  assert.equal(isBatchableStep({ do: 'click', on: 4 }, FORM, 'Fill Name'), false);
++  assert.equal(isBatchableStep({ do: 'click', on: 5 }, FORM, 'Buy it'), false);
++  assert.equal(isBatchableStep({ do: 'click', on: 6 }, FORM, 'Delete it'), false);
++  assert.equal(isBatchableStep({ do: 'click', on: 7 }, FORM, 'Open Details'), false);
++  assert.equal(isBatchableStep({ do: 'type', on: 8, text: 'hi' }, FORM, 'Type hi'), false);
++  assert.equal(isBatchableStep({ do: 'click', on: 9 }, FORM, 'Open menu'), false);
++  assert.equal(isBatchableStep({ do: 'type', on: 1, text: 'Ann\n' }, FORM, 'Enter Ann'), false);
++  assert.equal(isBatchableStep({ do: 'done' }, FORM, ''), false);
++
++  const okRes = { over: false, result: 'the page changed: Name now says "Ann"' };
++  assert.equal(canContinueBatch(okName, okRes, okCity, FORM, new Set([1]), 'Fill form'), true);
++  assert.equal(canContinueBatch(okName, okRes, okName, FORM, new Set([1]), 'Fill form'), false);
++  assert.equal(canContinueBatch(okName, { over: false, result: 'nothing was done: disabled' }, okCity, FORM, new Set([1])), false);
++  assert.equal(canContinueBatch(okName, { over: false, result: 'the page "Checkout" is open now' }, okCity, FORM, new Set([1])), false);
++  assert.equal(canContinueBatch(okName, { over: false, result: 'the page changed: dialog opened' }, okCity, FORM, new Set([1])), false);
++  assert.equal(canContinueBatch(okName, { over: false, result: 'the page changed: in sight now: dropdown item' }, okCity, FORM, new Set([1])), false);
++  assert.equal(canContinueBatch(okName, { over: false, result: 'the page changed: the page says: "Invalid"' }, okCity, FORM, new Set([1])), false);
++});
++
++test('applyOptimisticStep clones controls and updates field values and checkbox/radio states mid-batch', () => {
++  const radios = [
++    ctrl(1, 'A', 'text field', 'Name', { now: 'empty', value: '' }),
++    ctrl(2, 'B', 'checkbox', 'Express', { now: 'off' }),
++    ctrl(3, 'C', 'radio button', 'Small', { of: 'Size', now: 'on' }),
++    ctrl(4, 'D', 'radio button', 'Large', { of: 'Size', now: 'off' }),
++  ];
++  const afterType = applyOptimisticStep(radios, { do: 'type', on: 1, text: 'Ada' });
++  assert.notEqual(afterType, radios);
++  assert.equal(radios[0].now, 'empty');
++  assert.equal(afterType[0].value, 'Ada');
++  assert.equal(afterType[0].now, 'Ada');
++
++  const afterCheck = applyOptimisticStep(afterType, { do: 'click', on: 2 });
++  assert.equal(afterCheck[1].now, 'on');
++
++  const afterRadio = applyOptimisticStep(afterCheck, { do: 'click', on: 4 });
++  assert.equal(afterRadio[2].now, 'off');
++  assert.equal(afterRadio[3].now, 'on');
++});
++
++test('batch: true fills 3 independent form controls in 1 look and 1 model call, stopping before Submit', async () => {
++  const took = [];
++  let looks = 0;
++  let stepQuestions = 0;
++  const screen = {
++    controls: FORM,
++    cells: [],
++    heard: () => {},
++    look: async () => {
++      looks += 1;
++    },
++    take: async (step) => {
++      took.push(`${step.do} ${step.on} ${step.text ?? ''}`.trim());
++      return { over: false, result: `the page changed: updated ${step.on}` };
++    },
++    shown: () => 'data:shown',
++  };
++  const agent = new Agent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, batch: true, terse: true, sure: false, talk: false, written: false, shown: false } },
++    recorded: () => ['Enter Ann, Oslo, Express, and Submit'],
++    send: () => {},
++    note: () => {},
++    end: () => {},
++    ask: async () => {
++      stepQuestions += 1;
++      if (stepQuestions === 1) {
++        return (
++          '{"do":"type","on":"A","text":"Ann"}\n' +
++          '{"do":"type","on":"B","text":"Oslo"}\n' +
++          '{"do":"click","on":"C"}\n' +
++          '{"do":"click","on":"D"}'
++        );
++      }
++      return '{"do":"done"}';
++    },
++  });
++  await agent.said(false);
++  assert.deepEqual(took, ['type 1 Ann', 'type 2 Oslo', 'click 3']);
++  assert.equal(stepQuestions, 2);
++  assert.equal(looks, 2);
++});
++
++test('batch: true strictly enforces the hard 15-step (long: false) and 30-step (long: true) caps', async () => {
++  const manyFields = Array.from({ length: 40 }, (_, i) =>
++    ctrl(i + 1, '', 'text field', `Field ${i + 1}`, { now: 'empty' }),
++  );
++  for (const [long, expectedCap] of [
++    [false, 15],
++    [true, 30],
++  ]) {
++    const took = [];
++    const notes = [];
++    let nextField = 1;
++    const screen = {
++      controls: manyFields,
++      cells: [],
++      heard: () => {},
++      look: async () => {},
++      take: async (step) => {
++        took.push(step.on);
++        return { over: false, result: `the page changed: filled ${step.on}` };
++      },
++      shown: () => 'data:shown',
++    };
++    const agent = new Agent({
++      screen,
++      task: { ...job, fixes: { ...job.fixes, long, letters: false, batch: true, terse: true, sure: false, talk: false, written: false, shown: false } },
++      recorded: () => ['Fill every field'],
++      send: () => {},
++      note: (kind, fields) => notes.push({ kind, ...fields }),
++      end: () => {},
++      ask: async () => {
++        const chunk = [0, 1, 2, 3].map((k) => `{"do":"type","on":${nextField + k},"text":"v${nextField + k}"}`).join('\n');
++        nextField += 4;
++        return chunk;
++      },
++    });
++    await agent.said(false);
++    assert.equal(took.length, expectedCap, `total executed DOM steps must stop at hard ${expectedCap}-step ceiling`);
++    assert.equal(notes.findLast((n) => n.kind === 'waiting')?.ending, `I stopped here after ${expectedCap} steps. Please say what is left to do.`);
++  }
++});
++
++test('Stop/Esc mid-batch halts immediately with zero remaining batched steps executed', async () => {
++  const took = [];
++  let agent;
++  const screen = {
++    controls: FORM,
++    cells: [],
++    heard: () => {},
++    look: async () => {},
++    take: async (step) => {
++      took.push(step.on);
++      if (took.length === 1) agent.stop();
++      return { over: false, result: 'the page changed: ok' };
++    },
++    shown: () => 'data:shown',
++  };
++  agent = new Agent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, batch: true, terse: true, sure: false, talk: false, written: false, shown: false } },
++    recorded: () => ['Fill Name, City, Express'],
++    send: () => {},
++    note: () => {},
++    end: () => {},
++    ask: async () => '{"do":"type","on":"A","text":"Ann"}\n{"do":"type","on":"B","text":"Oslo"}\n{"do":"click","on":"C"}',
++  });
++  await agent.said(false);
++  assert.deepEqual(took, [1]);
++});
++
++test('prefetch: true eliminates post-speech look() latency and causes zero premature clicks on half-sentences', async () => {
++  const runScenario = async (prefetch) => {
++    let now = 0;
++    const tookAt = [];
++    const lookStartedAt = [];
++    const origNow = Date.now;
++    Date.now = () => now;
++    try {
++      const screen = {
++        controls: FORM,
++        cells: [],
++        heard: () => {},
++        look: async () => {
++          lookStartedAt.push(now);
++          await new Promise((r) => setTimeout(r, 20));
++          now += 200;
++        },
++        take: async (step) => {
++          tookAt.push({ step: step.on, at: now });
++          return { over: false, result: 'the page changed: ok' };
++        },
++        shown: () => 'data:shown',
++      };
++      let calls = 0;
++      const agent = new Agent({
++        screen,
++        task: { ...job, fixes: { ...job.fixes, prefetch, terse: true, sure: false, talk: false, written: false, shown: false } },
++        recorded: () => ['Type Ann'],
++        send: () => {},
++        note: () => {},
++        end: () => {},
++        ask: async () => {
++          calls += 1;
++          now += 50;
++          return calls === 1 ? '{"do":"type","on":"A","text":"Ann"}' : '{"do":"done"}';
++        },
++      });
++
++      agent.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: 0 });
++      await new Promise((r) => setTimeout(r, 35));
++      now = Math.max(now, 300);
++      assert.deepEqual(tookAt, [], 'prefetch must never execute any step before speech finishes');
++
++      const speechStoppedAt = now;
++      agent.handle({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: speechStoppedAt });
++      await agent.said(false);
++      return {
++        firstActionLatencyMs: tookAt[0].at - speechStoppedAt,
++        looksCount: lookStartedAt.length,
++      };
++    } finally {
++      Date.now = origNow;
++    }
++  };
++
++  const withoutPrefetch = await runScenario(false);
++  const withPrefetch = await runScenario(true);
++  assert.ok(withPrefetch.firstActionLatencyMs < withoutPrefetch.firstActionLatencyMs);
++  assert.equal(withPrefetch.firstActionLatencyMs, 50);
++  assert.equal(withoutPrefetch.firstActionLatencyMs, 250);
++});
++
++test('prefetch: true deduplicates in-flight look() so fast speech never runs two concurrent screen.look() calls', async () => {
++  let activeLooks = 0;
++  let maxConcurrentLooks = 0;
++  let totalLooks = 0;
++  let releaseFirstLook;
++  const screen = {
++    controls: FORM,
++    cells: [],
++    heard: () => {},
++    look: async () => {
++      totalLooks += 1;
++      activeLooks += 1;
++      maxConcurrentLooks = Math.max(maxConcurrentLooks, activeLooks);
++      if (totalLooks === 1) await new Promise((r) => (releaseFirstLook = r));
++      activeLooks -= 1;
++    },
++    take: async () => ({ over: false, result: 'the page changed: ok' }),
++    shown: () => 'data:shown',
++  };
++  let calls = 0;
++  const agent = new Agent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, prefetch: true, terse: true, sure: false, talk: false, written: false, shown: false } },
++    recorded: () => ['Type Ann'],
++    send: () => {},
++    note: () => {},
++    end: () => {},
++    ask: async () => ((calls += 1) === 1 ? '{"do":"type","on":"A","text":"Ann"}' : '{"do":"done"}'),
++  });
++
++  // Two VAD speech_started bursts + speech_stopped arrive BEFORE the first look() finishes!
++  agent.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: 0 });
++  while (!releaseFirstLook) await later();
++  agent.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: 40 });
++  agent.handle({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: 80 });
++  const turn = agent.said(false);
++  await later();
++  assert.equal(maxConcurrentLooks, 1, 'must never run two overlapping screen.look() calls');
++  releaseFirstLook();
++  await turn;
++  assert.equal(maxConcurrentLooks, 1);
++  assert.equal(totalLooks, 2, '1 deduplicated look for step 1 + 1 look before step 2');
++});
++
++test('prefetch: true does NOT serve a stale look captured while a previous turn take() was still mutating the page', async () => {
++  let pageVersion = 1;
++  let resolveTake1;
++  const seenVersionsAtStep = [];
++  const screen = {
++    controls: [ctrl(1, 'A', 'button', 'Step 1 (v1)')],
++    cells: [],
++    heard: () => {},
++    look: async () => {
++      const snap = pageVersion;
++      await later();
++      screen.controls = [ctrl(1, 'A', 'button', `Page v${snap}`)];
++    },
++    take: async () => {
++      if (pageVersion === 1) {
++        await new Promise((r) => (resolveTake1 = r));
++        pageVersion = 2;
++        return { over: false, result: 'the page changed: now v2' };
++      }
++      return { over: false, result: 'the page changed: ok' };
++    },
++    shown: () => 'data:shown',
++  };
++
++  const agent = new Agent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, prefetch: true, terse: true, sure: false, talk: false, written: false, shown: false } },
++    recorded: () => ['Click button'],
++    send: () => {},
++    note: () => {},
++    end: () => {},
++    ask: async (parts) => {
++      const last = (parts.after ?? parts.before).at(-1)?.text ?? '';
++      if ([dictating(), translating].some(({ after }) => after[0].text === last)) return 'Click button';
++      seenVersionsAtStep.push(screen.controls[0].name);
++      return seenVersionsAtStep.length === 1 ? '{"do":"click","on":"A"}' : '{"do":"done"}';
++    },
++  });
++
++  const turn1 = agent.said(false);
++  while (!resolveTake1) await later();
++
++  agent.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: 100 });
++  await later();
++  await later();
++
++  resolveTake1();
++  await turn1;
++
++  agent.handle({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: 200 });
++  await agent.said(false);
++  assert.equal(seenVersionsAtStep.at(-1), 'Page v2');
++});

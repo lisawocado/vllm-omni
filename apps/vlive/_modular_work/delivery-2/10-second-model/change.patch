@@ -1,0 +1,797 @@
+--- a/apps/vlive/web/index.html
++++ b/apps/vlive/web/index.html
+@@ -192,6 +192,9 @@
+           <label for="model">Model</label>
+           <input id="model" value="Qwen/Qwen3-Omni-30B-A3B-Instruct" required />
+           <!-- (end of model selection) -->
++          <label for="phrasebook">Model adapter</label>
++          <select id="phrasebook" autocomplete="off"></select>
++          <label><input id="bare" type="checkbox" autocomplete="off" /> Bare model (all page helps off)</label>
+         </fieldset>
+         <ul id="log" aria-label="Actions and messages"></ul>
+       </form>
+--- a/apps/vlive/web/main.mjs
++++ b/apps/vlive/web/main.mjs
+@@ -2,6 +2,7 @@
+ // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+ 
+ import { HEIGHT, WIDTH } from './lib/canvas.mjs';
++import { listModels, selectModel } from './models/index.mjs';
+ import { Session } from './runtime/session.mjs';
+ import { attachTab, TASKS } from './tasks/registry.mjs';
+ 
+@@ -29,6 +30,10 @@ const STOPPED = 'I heard a stop. Say “go on” or what to change';
+ const byId = (id) => document.getElementById(id);
+ const canvas = byId('screen');
+ const context = canvas.getContext('2d');
++if (byId('phrasebook')) {
++  for (const { id, label } of listModels()) byId('phrasebook').add(new Option(label, id));
++  byId('phrasebook').addEventListener('change', () => byId('phrasebook').value && selectModel(byId('phrasebook').value));
++}
+ let task;
+ let screen;
+ let pointer;
+@@ -235,6 +240,10 @@ byId('controls').addEventListener('submit', (event) => {
+   if (task.automatic && byId('pace').value === 'automatic') task = { ...task, ...task.automatic };
+   if (task.dictation && byId('dictation').checked) task = { ...task, ...task.dictation };
+   // (end of active task options)
++  if (byId('phrasebook')?.value) selectModel(byId('phrasebook').value);
++  if (byId('bare')?.checked && task.fixes) {
++    task = { ...task, fixes: Object.fromEntries(Object.keys(task.fixes).map((k) => [k, false])) };
++  }
+ 
+   // ---- 2. Session wiring & lifecycle callbacks
+   const mine = screen;
+--- a/apps/vlive/web/models/index.mjs
++++ b/apps/vlive/web/models/index.mjs
+@@ -8,11 +8,59 @@ import { createRequestBuilder } from './request.mjs';
+ 
+ // ---- Transport & wire-format request builders (bound to the active model's tool-calling format)
+ //
+-export const { argumentsOf } = qwenCalls;
+-export const { requestQuestion, question, parseRequest, leadsOf } = createRequestBuilder(qwenCalls);
+-//
+-// (end of transport & wire-format builders)
++import { minicpmO } from './minicpm_o.mjs';
++import * as qwenWords from './qwen_omni/index.mjs';
+ 
+-// ---- Active model phrasebook exports (prompts, examples, tool schemas, and answer parsers)
+-//
++const qwenOmni = {
++  id: 'qwen_omni',
++  label: 'Qwen3-Omni (vLLM-Omni)',
++  calls: qwenCalls,
++  capabilities: { nativeTools: false, structuredRegex: true, continueFinalMessage: true, logprobs: true, duplexTools: true },
++  words: qwenWords,
++};
++
++const REGISTRY = new Map([
++  [qwenOmni.id, qwenOmni],
++  [minicpmO.id, minicpmO],
++]);
++
++let current = qwenOmni;
++
++export const listModels = () => [...REGISTRY.values()].map(({ id, label, capabilities }) => ({ id, label, capabilities }));
++export const activeModel = () => current;
++export function modelFor(id) {
++  const adapter = REGISTRY.get(id);
++  if (!adapter) throw new Error(`Unknown model adapter: ${id}`);
++  return { adapter, argumentsOf: adapter.calls.argumentsOf, ...createRequestBuilder(adapter.calls, adapter.capabilities) };
++}
++export function registerModel(id, adapter) {
++  REGISTRY.set(id, { id, ...adapter, words: { ...qwenWords, ...adapter.words } });
++}
++
++// Live bindings updated on every `selectModel(id)` call so all 44 phrasebook & transport exports switch dynamically.
++export let { argumentsOf } = qwenCalls;
++export let { requestQuestion, question, parseRequest, leadsOf } = createRequestBuilder(qwenCalls, qwenOmni.capabilities);
++export let {
++  agreement, agreeing, askEachDone, askMade, askPairs, askWhere, askWhichIsTrue, begun, belonging, belongingNews,
++  BLOCKS_QUESTION, changing, clicking, COLOUR_QUESTION, computer, dictating, doing, drawings, entering, examples,
++  finishing, halting, joined, listing, live, moments, nicknamed, pointing, practice, reallyStopping, recalling,
++  recallingAgain, reply, replying, rules, sending, stopping, tables, talk, tell, transcribing, translating,
++  whichParts, writeDown,
++} = qwenWords;
++
++export function selectModel(id) {
++  const built = modelFor(id);
++  current = built.adapter;
++  ({ argumentsOf, requestQuestion, question, parseRequest, leadsOf } = built);
++  ({
++    agreement, agreeing, askEachDone, askMade, askPairs, askWhere, askWhichIsTrue, begun, belonging, belongingNews,
++    BLOCKS_QUESTION, changing, clicking, COLOUR_QUESTION, computer, dictating, doing, drawings, entering, examples,
++    finishing, halting, joined, listing, live, moments, nicknamed, pointing, practice, reallyStopping, recalling,
++    recallingAgain, reply, replying, rules, sending, stopping, tables, talk, tell, transcribing, translating,
++    whichParts, writeDown,
++  } = current.words);
++  return current;
++}
++
++// Forward any additional exports added to `./qwen_omni/index.mjs` by optional feature patches.
+ export * from './qwen_omni/index.mjs';
+--- /dev/null
++++ b/apps/vlive/web/models/minicpm_o.mjs
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Second model adapter: MiniCPM-o (OpenBMB MiniCPM-o 5.5 OmniAgent-Flow / OpenAI-native JSON tool calling).
++// Zero files outside `models/` know this file exists; `models/index.mjs` is the sole selector.
++import * as qwen from './qwen_omni/index.mjs';
++
++const KIND_OF_REQUEST = 'Classify the spoken user request.';
++
++function toolOf({ name = 'request', does = KIND_OF_REQUEST, kinds, times, heard }) {
++  const meanings = Object.entries(kinds).map(([kind, meaning]) => `${kind}: ${meaning}`);
++  return {
++    type: 'function',
++    function: {
++      name,
++      description: does,
++      parameters: {
++        type: 'object',
++        required: [...(heard ? ['heard'] : []), 'kind'],
++        properties: {
++          ...(heard && { heard: { type: 'string', description: heard } }),
++          kind: { type: 'string', enum: Object.keys(kinds), description: meanings.join(' ') },
++          ...(times && { times: { type: 'integer', description: times } }),
++        },
++      },
++    },
++  };
++}
++
++function parseJsonBlock(text) {
++  const raw = String(text ?? '').trim();
++  if (!raw) return null;
++  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.trim() ?? raw;
++  try {
++    return JSON.parse(fenced);
++  } catch {
++    const [start, end] = [fenced.indexOf('{'), fenced.lastIndexOf('}')];
++    if (start < 0 || end <= start) return null;
++    try {
++      return JSON.parse(fenced.slice(start, end + 1));
++    } catch {
++      return null;
++    }
++  }
++}
++
++function parseCall(text, name) {
++  const parsed = parseJsonBlock(text);
++  if (!parsed || typeof parsed !== 'object') return {};
++  if (parsed.name === name && parsed.arguments) {
++    return typeof parsed.arguments === 'string' ? (parseJsonBlock(parsed.arguments) ?? {}) : parsed.arguments;
++  }
++  return typeof parsed.kind === 'string' ? parsed : {};
++}
++
++function argumentsOf(text) {
++  const parsed = parseJsonBlock(text);
++  if (!parsed || typeof parsed !== 'object') throw new Error('expected JSON tool arguments');
++  const args = parsed.arguments ?? parsed;
++  return typeof args === 'string' ? JSON.parse(args) : args;
++}
++
++const writeDown = (language) =>
++  language
++    ? `Transcribe the spoken ${language} audio verbatim without answering it.`
++    : 'Transcribe the spoken audio verbatim in its original language without answering it.';
++
++export const minicpmO = {
++  id: 'minicpm_o',
++  label: 'MiniCPM-o 5.5 (OpenAI JSON tools)',
++  calls: {
++    toolOf,
++    tools: (tool) => (typeof tool === 'string' ? JSON.parse(tool) : tool),
++    answers: () => null,
++    parseCall,
++    argumentsOf,
++  },
++  capabilities: {
++    nativeTools: true,
++    structuredRegex: false,
++    continueFinalMessage: false,
++    logprobs: false,
++    duplexTools: true,
++  },
++  words: {
++    ...qwen,
++    writeDown,
++    dictating: (language) => ({ after: [{ type: 'text', text: writeDown(language) }] }),
++    translating: { after: [{ type: 'text', text: 'Translate the spoken audio into plain English without answering it.' }] },
++  },
++};
+--- a/apps/vlive/web/models/qwen_omni/change.mjs
++++ b/apps/vlive/web/models/qwen_omni/change.mjs
+@@ -42,8 +42,8 @@ export const changing = {
+     '<tool_call>\\n\\{"name": "change", "arguments": \\{"heard": "[^"\\\\\\n]{0,200}", "field": ("nothing"|"(Name|City)", ' +
+     '"value": "[^"\\\\\\n]{1,60}"|"Size", "value": "(Small|Medium|Large)")\\}\\}\\n</tool_call>',
+   maxTokens: 200,
+-  read(text) {
+-    const { heard, field = 'nothing', value } = parseCall(text, 'change');
++  read(text, parse = parseCall) {
++    const { heard, field = 'nothing', value } = parse(text, 'change');
+     // Sometimes the model names the field and then says "nothing" as its new content. Over noise it can also repeat one
+     // of the examples instead of what it heard, so nothing is taken from those.
+     const none = [field, value].includes('nothing') || typeof value !== 'string' || CHANGE_EXAMPLES.some(([said]) => said === heard);
+--- a/apps/vlive/web/models/qwen_omni/clicks.mjs
++++ b/apps/vlive/web/models/qwen_omni/clicks.mjs
+@@ -108,9 +108,11 @@ export const clicking = {
+   answers:
+     '<tool_call>\\n\\{"name": "request", "arguments": \\{"kind": "' +
+     `((${WITHOUT_A_NUMBER.join('|')})"|number_of_clicks_request", "times": [1-9][0-9]{0,2})\\}\\}\\n</tool_call>`,
+-  read(text) {
+-    if (!new RegExp(`^${clicking.answers}$`).test(text ?? '')) return { kind: 'unclear' };
+-    const { kind, times } = parseCall(text, 'request');
++  read(text, parse = parseCall) {
++    if (parse === parseCall && !new RegExp(`^${clicking.answers}$`).test(text ?? '')) return { kind: 'unclear' };
++    const { kind, times } = parse(text, 'request');
++    if (!Object.hasOwn(KINDS, kind ?? '')) return { kind: 'unclear' };
++    if (kind === 'number_of_clicks_request' && !(Number.isInteger(times) && times > 0)) return { kind: 'unclear' };
+     return { ...KINDS[kind], ...(times && { times }) };
+   },
+ };
+--- a/apps/vlive/web/models/qwen_omni/halt.mjs
++++ b/apps/vlive/web/models/qwen_omni/halt.mjs
+@@ -78,9 +78,11 @@ export const halting = {
+   maxTokens: 200,
+   begins: () => BEGINS,
+   // "The speaker is talking to Walter. The speaker wants Walter to stop." is no stop for the page, but "the computer" is.
+-  read(text) {
+-    if (!new RegExp(`^${halting.answers}$`).test(text ?? '')) return { kind: 'unclear' };
++  read(text, parse = parseCall) {
++    if (parse === parseCall && !new RegExp(`^${halting.answers}$`).test(text ?? '')) return { kind: 'unclear' };
+     const isForThePage = text.trimStart().startsWith(TO_THE_CLICKER) || /^ ?(the|a) computer\./.test(text);
+-    return { kind: parseCall(text, 'request').kind === 'stop_request' && isForThePage ? 'stop' : 'go_on' };
++    const { kind } = parse(text, 'request');
++    if (!KINDS.includes(kind)) return { kind: 'unclear' };
++    return { kind: kind === 'stop_request' && isForThePage ? 'stop' : 'go_on' };
+   },
+ };
+--- a/apps/vlive/web/models/qwen_omni/pointing.mjs
++++ b/apps/vlive/web/models/qwen_omni/pointing.mjs
+@@ -83,8 +83,8 @@ export const pointing = {
+     if (last?.colour) before = `The last request, already done: ${last.times ? clicks(last.times) : 'clicks'} on the ${last.colour} square.`;
+     return `${before}\nWhat the user says now: `;
+   },
+-  read(text) {
+-    const { heard, wish } = parseCall(text, 'sentence');
++  read(text, parse = parseCall) {
++    const { heard, wish } = parse(text, 'sentence');
+     return Object.keys(WISHES).includes(wish) ? { heard, wish } : {};
+   },
+ };
+--- a/apps/vlive/web/models/qwen_omni/values.mjs
++++ b/apps/vlive/web/models/qwen_omni/values.mjs
+@@ -23,26 +23,32 @@ const WORD = '[^- \\n,:;()<>"!?.][^ \\n,:;()<>"!?]{0,24}';
+ const WORDS = `(-|${WORD}( ${WORD}){0,4})`;
+ 
+ // Without it the model writes some Chinese names in Latin letters. With it, it makes a few more mistakes in English.
+-const IN_THEIR_LETTERS = /^zh/i.test(globalThis.navigator?.language ?? '')
+-  ? " Write the name and the city the way the user says them, in the letters of the user's own language: “我叫赵雷” is 赵雷, not Zhao Lei. " +
+-    'The size is always small, medium or large.'
+-  : '';
++// Evaluated per request (OPINION.md Bug #6 fix) so runtime locale changes take effect without reloading modules.
++const inTheirLetters = () =>
++  /^zh/i.test(globalThis.navigator?.language ?? '')
++    ? " Write the name and the city the way the user says them, in the letters of the user's own language: “我叫赵雷” is 赵雷, not Zhao Lei. " +
++      'The size is always small, medium or large.'
++    : '';
++
++const RECALL_EXAMPLES_TEXT = RECALL_EXAMPLES.map(([said, written]) => `“${said}”\n${recallLines(written)}`).join('\n\n');
+ 
+ export const recalling = {
+-  instructions:
+-    'A user fills in a T-shirt order form by talking to an assistant. You hear what the user has just said, in any ' +
+-    'language. Do not carry it out. Write down only what the user has just said. ' +
+-    'If the user corrects themselves, the last version counts. The form may already hold something wrong. Then write ' +
+-    'down what it should say instead, also when the user asks for it as a question: “Quito, not Lima” is Quito. ' +
+-    'People often leave out which word is the name and which is the city. Then sort the words as a person would: Oslo is a city and Karl is a name, so “Oslo, Karl” is clear. ' +
+-    'If only one of two words can be the city, the other one is the name. Only when nobody could tell which word is the ' +
+-    'name and which is the city, the words are unclear.\n' +
+-    'name: only the name itself that goes on the order, or -\ncity: only the city itself, or -\n' +
+-    'unclear: words that could just as well be the name as the city, or -\nsize: small, medium, large, or -\n' +
+-    'send: yes if the user tells the assistant to send, submit or place the order now, or no\n' +
+-    'Put - for everything the user has not said, also when there are no clear words or the words are not about the ' +
+-    `order. Words that are unclear do not go into name or city as well.${IN_THEIR_LETTERS}\n\nExamples:\n` +
+-    RECALL_EXAMPLES.map(([said, written]) => `“${said}”\n${recallLines(written)}`).join('\n\n'),
++  get instructions() {
++    return (
++      'A user fills in a T-shirt order form by talking to an assistant. You hear what the user has just said, in any ' +
++      'language. Do not carry it out. Write down only what the user has just said. ' +
++      'If the user corrects themselves, the last version counts. The form may already hold something wrong. Then write ' +
++      'down what it should say instead, also when the user asks for it as a question: “Quito, not Lima” is Quito. ' +
++      'People often leave out which word is the name and which is the city. Then sort the words as a person would: Oslo is a city and Karl is a name, so “Oslo, Karl” is clear. ' +
++      'If only one of two words can be the city, the other one is the name. Only when nobody could tell which word is the ' +
++      'name and which is the city, the words are unclear.\n' +
++      'name: only the name itself that goes on the order, or -\ncity: only the city itself, or -\n' +
++      'unclear: words that could just as well be the name as the city, or -\nsize: small, medium, large, or -\n' +
++      'send: yes if the user tells the assistant to send, submit or place the order now, or no\n' +
++      'Put - for everything the user has not said, also when there are no clear words or the words are not about the ' +
++      `order. Words that are unclear do not go into name or city as well.${inTheirLetters()}\n\nExamples:\n${RECALL_EXAMPLES_TEXT}`
++    );
++  },
+   answers: recallLines({
+     name: WORDS,
+     city: WORDS,
+--- a/apps/vlive/web/models/request.mjs
++++ b/apps/vlive/web/models/request.mjs
+@@ -4,6 +4,18 @@
+ // Model-agnostic HTTP request builder, WAV encoder, and logprobs lead calculator.
+ // Model-specific tool-call formatting and parsing are injected via `createRequestBuilder(calls)`.
+ 
++const B64_CHUNK = 8192;
++function toBase64(buffers) {
++  let binary = '';
++  for (const part of buffers) {
++    const bytes = new Uint8Array(part);
++    for (let i = 0; i < bytes.length; i += B64_CHUNK) {
++      binary += String.fromCharCode(...bytes.subarray(i, i + B64_CHUNK));
++    }
++  }
++  return btoa(binary);
++}
++
+ function wav(chunks, sampleRate) {
+   const size = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
+   const header = new DataView(new ArrayBuffer(44));
+@@ -20,7 +32,7 @@ function wav(chunks, sampleRate) {
+   header.setUint16(34, 16, true);
+   text(36, 'data');
+   header.setUint32(40, size, true);
+-  return btoa([header.buffer, ...chunks].map((part) => String.fromCharCode(...new Uint8Array(part))).join(''));
++  return toBase64([header.buffer, ...chunks]);
+ }
+ 
+ function recording(chunks, sampleRate) {
+@@ -66,51 +78,62 @@ function leadsOf({ kinds }, logprobs) {
+   return {};
+ }
+ 
+-// Binds request/response builders to a model's tool-calling wire format (`calls`: { answers, parseCall, toolOf, tools }).
+-export function createRequestBuilder(calls) {
++const DEFAULT_CAPABILITIES = {
++  nativeTools: false,
++  structuredRegex: true,
++  continueFinalMessage: true,
++  logprobs: true,
++  duplexTools: true,
++};
++
++// Binds request/response builders to a model's tool-calling wire format and declared capabilities.
++export function createRequestBuilder(calls, capabilities = DEFAULT_CAPABILITIES) {
+   const { answers, parseCall, toolOf, tools } = calls;
++  const caps = { ...DEFAULT_CAPABILITIES, ...capabilities };
++  const asOpenAiTool = (tool) => (typeof tool === 'string' ? JSON.parse(tool) : tool);
+ 
+-  // Every question to the model stands in a file of its own in `models/<model>/`, so that its words can be exchanged:
+-  //   instructions  what the model is told. With `tool`, or with `kinds` to choose from, the form of a call comes after it.
+-  //   answers       the only form that an answer can have, as a regular expression. `exact` makes it from the kinds.
+-  //   before        what the page tells the model before the recording
+-  //   after         what it tells the model after the recording
+-  //   begins        the first words of the answer, after which the model goes on
+-  //   read          what an answer means for the page. Without it the answer is one of the kinds.
+-  //   leads         also ask how sure the model is of each kind
+   function requestQuestion(q, model, chunks, sampleRate, about) {
+     const { instructions, kinds, before, after, begins, heard } = q;
+-    const format = q.answers ?? (q.exact && answers(q));
++    const format = caps.structuredRegex ? (q.answers ?? (q.exact && answers(q))) : null;
+     const tool = q.tool ?? (kinds && toolOf(q));
+     const turns = before
+       ? [user({ type: 'text', text: before(about) }, recording(chunks, sampleRate))]
+       : after
+         ? [user(recording(chunks, sampleRate), { type: 'text', text: after })]
+         : conversation(chunks, sampleRate);
+-    if (begins) turns.push({ role: 'assistant', content: begins(about) });
++    const prefix = begins ? begins(about) : '';
++    if (prefix) {
++      if (caps.continueFinalMessage) turns.push({ role: 'assistant', content: prefix });
++      else turns.push(user({ type: 'text', text: `Begin your answer with: ${prefix}` }));
++    }
++    const system = tool && !caps.nativeTools ? instructions + tools(tool) : instructions;
+     return {
+-      ...body(model, tool ? instructions + tools(tool) : instructions, turns, q.maxTokens ?? (heard ? 160 : 64)),
++      ...body(model, system, turns, q.maxTokens ?? (heard ? 160 : 64)),
++      ...(tool && caps.nativeTools && { tools: [asOpenAiTool(tool)], tool_choice: 'auto' }),
+       ...(format && { structured_outputs: { regex: format } }),
+-      ...(q.leads && { logprobs: true, top_logprobs: 5 }),
+-      ...(begins && GOES_ON),
++      ...(q.leads && caps.logprobs && { logprobs: true, top_logprobs: 5 }),
++      ...(prefix && caps.continueFinalMessage && GOES_ON),
+     };
+   }
+ 
+-  // The question of a loop that brings its own. With `form` the server lets the model write only what fits this expression.
+-  // `before` and `after` stand around the recording, `silent` leaves the recording out, and the model goes on after `begins`,
+-  // the first words of its answer. A question may do without instructions.
+   function question(model, { instructions, tool, form, before = [], after = [], silent, begins, maxTokens }, chunks, sampleRate) {
+     const said = silent ? [] : [recording(chunks, sampleRate)];
+-    const turns = [user(...before, ...said, ...after), ...(begins ? [{ role: 'assistant', content: begins }] : [])];
++    const extra = begins && !caps.continueFinalMessage ? [{ type: 'text', text: `Begin your answer with: ${begins}` }] : [];
++    const turns = [
++      user(...before, ...said, ...after, ...extra),
++      ...(begins && caps.continueFinalMessage ? [{ role: 'assistant', content: begins }] : []),
++    ];
++    const system = tool && !caps.nativeTools ? instructions + tools(tool) : instructions;
+     return {
+-      ...body(model, tool ? instructions + tools(tool) : instructions, turns, maxTokens),
+-      ...(form && { structured_outputs: { regex: form } }),
+-      ...(begins && GOES_ON),
++      ...body(model, system, turns, maxTokens),
++      ...(tool && caps.nativeTools && { tools: [asOpenAiTool(tool)], tool_choice: 'auto' }),
++      ...(form && caps.structuredRegex && { structured_outputs: { regex: form } }),
++      ...(begins && caps.continueFinalMessage && GOES_ON),
+     };
+   }
+ 
+   function parseRequest(q, text) {
+-    if (q.read) return q.read(text);
++    if (q.read) return q.read(text, parseCall);
+     const { kind, times, heard } = parseCall(text, q.name ?? 'request');
+     if (!Object.hasOwn(q.kinds, kind ?? '')) return { kind: 'unclear' };
+     if (kind !== 'number') return q.heard ? { kind, heard } : { kind };
+--- a/apps/vlive/web/runtime/session.mjs
++++ b/apps/vlive/web/runtime/session.mjs
+@@ -2,7 +2,7 @@
+ // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+ 
+ import { CHUNK_MS, errorOf, SAMPLE_RATE } from '../lib/protocol.mjs';
+-import { question } from '../models/index.mjs';
++import { activeModel, question } from '../models/index.mjs';
+ import * as liveLoop from './live_loop.mjs';
+ import { Microphone, NO_MICROPHONE } from './microphone.mjs';
+ import { Recording } from './recording.mjs';
+@@ -187,7 +187,12 @@ export class Session {
+ 
+   #begin(capabilities) {
+     if (this.#ended) return;
+-    if (capabilities.tool_mode !== 'declared' || !capabilities.supports_image_input) {
++    const needsDuplexTools = !this.task.loop;
++    if (needsDuplexTools && !activeModel().capabilities.duplexTools) {
++      this.end('This model adapter does not support realtime tool calls while listening.');
++      return;
++    }
++    if (needsDuplexTools && (capabilities.tool_mode !== 'declared' || !capabilities.supports_image_input)) {
+       this.end('This model cannot take both screenshots and a click tool.');
+       return;
+     }
+--- a/apps/vlive/web/runtime/transport.mjs
++++ b/apps/vlive/web/runtime/transport.mjs
+@@ -6,6 +6,19 @@ import { leadsOf, parseRequest, requestQuestion } from '../models/index.mjs';
+ 
+ export const QUESTION_TIMEOUT_MS = 10_000;
+ 
++function replyText(message) {
++  if (message?.content) return message.content;
++  const fn = message?.tool_calls?.[0]?.function;
++  if (!fn) return message?.content;
++  let args = fn.arguments;
++  if (typeof args === 'string') {
++    try {
++      args = JSON.parse(args);
++    } catch {}
++  }
++  return JSON.stringify({ name: fn.name, arguments: args });
++}
++
+ // The one way to the model beside the live session. Every question goes out here and its answer comes back here.
+ export class Questions {
+   #url = null;
+@@ -23,7 +36,7 @@ export class Questions {
+   async answer(question, said, signal, parse = (text) => parseRequest(question, text), about = undefined) {
+     try {
+       const { message, logprobs } = await this.#choice(requestQuestion(question, this.model, said, SAMPLE_RATE, about), signal);
+-      return { ...parse(message?.content), ...(question.leads && { leads: leadsOf(question, logprobs) }) };
++      return { ...parse(replyText(message)), ...(question.leads && { leads: leadsOf(question, logprobs) }) };
+     } catch (error) {
+       return { kind: 'unclear', error: error.message };
+     }
+--- a/apps/vlive/web/tasks/job/conversation.mjs
++++ b/apps/vlive/web/tasks/job/conversation.mjs
+@@ -86,7 +86,7 @@ function rest(job, ending) {
+   return ending;
+ }
+ 
+-// What is said while a job is there (models/qwen_omni/talk.mjs).
++// What is said while a job is there (models/ talk question).
+ export async function listen(ctx, job, said, signal) {
+   const { asks, state } = job;
+   if (asks) {
+--- a/apps/vlive/web/tasks/job/talk.mjs
++++ b/apps/vlive/web/tasks/job/talk.mjs
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+ 
+-// What the words alone tell about a sentence that is said while a job is there. What it means is asked in words/qwen_omni/talk.mjs.
++// What the words alone tell about a sentence that is said while a job is there. What it means is asked in models/ talk.
+ 
+ import { goesOn } from '../../lib/text.mjs';
+ import { unquoted, withoutShortForms } from './words.mjs';
+--- /dev/null
++++ b/tests/apps/vlive_web_models.mjs
+@@ -0,0 +1,281 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++import assert from 'node:assert/strict';
++import { readdirSync, readFileSync } from 'node:fs';
++import path from 'node:path';
++import { afterEach, test } from 'node:test';
++import { fileURLToPath, pathToFileURL } from 'node:url';
++
++import {
++  activeModel,
++  argumentsOf,
++  clicking,
++  dictating,
++  listModels,
++  modelFor,
++  parseRequest,
++  question,
++  recalling,
++  registerModel,
++  requestQuestion,
++  selectModel,
++  stopping,
++  translating,
++} from '../../apps/vlive/web/models/index.mjs';
++import { Questions } from '../../apps/vlive/web/runtime/transport.mjs';
++import { Agent as JobAgent } from '../../apps/vlive/web/tasks/job/loop.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++
++const HERE = path.dirname(fileURLToPath(import.meta.url));
++const WEB_DIR = path.resolve(HERE, '../../apps/vlive/web');
++
++afterEach(() => {
++  selectModel('qwen_omni');
++});
++
++test('models/index.mjs registers qwen_omni and minicpm_o, and zero files outside models/ mention specific model adapters', () => {
++  const ids = listModels().map((m) => m.id);
++  assert.ok(ids.includes('qwen_omni'));
++  assert.ok(ids.includes('minicpm_o'));
++
++  const walk = (dir) =>
++    readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
++      const full = path.join(dir, e.name);
++      return e.isDirectory() ? walk(full) : [full];
++    });
++  const outsideModels = walk(WEB_DIR).filter((f) => {
++    const rel = path.relative(WEB_DIR, f);
++    return !rel.startsWith('models/') && (rel.endsWith('.mjs') || rel.endsWith('.html'));
++  });
++  for (const file of outsideModels) {
++    const src = readFileSync(file, 'utf8');
++    assert.doesNotMatch(src, /\b(?:qwen_omni|minicpm_o)\b/, `${path.relative(WEB_DIR, file)} must not reference a specific model adapter`);
++  }
++});
++
++test('selectModel dynamically updates ALL phrasebook exports (including translating, dictating, recalling) and modelFor isolates worker builders', () => {
++  const qwenTranslate = translating.after[0].text;
++  selectModel('minicpm_o');
++  assert.equal(activeModel().id, 'minicpm_o');
++  assert.notEqual(translating.after[0].text, qwenTranslate, 'translating object binding must switch dynamically');
++  assert.match(translating.after[0].text, /Translate the spoken audio into plain English/);
++  assert.match(dictating('English').after[0].text, /Transcribe the spoken English audio verbatim/);
++
++  // modelFor('qwen_omni') builds Qwen XML requests without mutating the active minicpm_o model
++  const isolatedQwen = modelFor('qwen_omni');
++  assert.equal(activeModel().id, 'minicpm_o');
++  const qwenBody = isolatedQwen.requestQuestion(clicking, 'Qwen/Qwen3-Omni-30B-A3B-Instruct', [new ArrayBuffer(320)], 16000);
++  assert.match(qwenBody.messages[0].content, /<tools>/);
++
++  selectModel('qwen_omni');
++  assert.equal(translating.after[0].text, qwenTranslate, 'switching back to qwen_omni restores Qwen translating');
++});
++
++test('MiniCPM-o adapter builds native OpenAI JSON tools without Qwen XML, vLLM regex, logprobs, or continue_final_message', () => {
++  selectModel('minicpm_o');
++  const pcm = [new ArrayBuffer(320)];
++  const body = requestQuestion(clicking, 'openbmb/MiniCPM-o-5_5', pcm, 16000);
++  assert.ok(Array.isArray(body.tools) && body.tools.length === 1, 'should emit OpenAI tools array');
++  assert.equal(body.tools[0].function.name, 'request');
++  assert.doesNotMatch(body.messages[0].content, /<tools>|<tool_call>/, 'must not inject Qwen XML tags');
++  assert.equal(body.structured_outputs, undefined);
++  assert.equal(body.logprobs, undefined);
++
++  const stopBody = requestQuestion(stopping, 'openbmb/MiniCPM-o-5_5', pcm, 16000);
++  assert.equal(stopBody.continue_final_message, undefined);
++  assert.equal(stopBody.messages.at(-1).role, 'user');
++  assert.match(stopBody.messages.at(-1).content.at(-1).text, /Begin your answer with:/);
++
++  assert.deepEqual(
++    parseRequest(clicking, '{"name": "request", "arguments": {"kind": "number_of_clicks_request", "times": 3}}'),
++    { kind: 'number', times: 3 },
++  );
++  assert.deepEqual(argumentsOf('```json\n{"steps": [{"press": "Friday"}]}\n```'), { steps: [{ press: 'Friday' }] });
++});
++
++test('Bug #6 fix: recalling.instructions evaluates navigator.language per request, and >65 KB WAV audio encodes without stack overflow', () => {
++  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
++  try {
++    Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true, writable: true });
++    assert.doesNotMatch(recalling.instructions, /赵雷/);
++    Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true });
++    assert.match(recalling.instructions, /赵雷/, 'Chinese locale must dynamically enable native-script instruction');
++    Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-GB' }, configurable: true, writable: true });
++    assert.doesNotMatch(recalling.instructions, /赵雷/);
++  } finally {
++    if (prevDesc) Object.defineProperty(globalThis, 'navigator', prevDesc);
++    else delete globalThis.navigator;
++  }
++
++  // >65 KB PCM audio buffer (200 KB) must not throw RangeError: Maximum call stack size exceeded
++  const largePcm = [new Uint8Array(200_000).fill(7).buffer];
++  const encoded = requestQuestion(clicking, 'Qwen/Qwen3-Omni-30B-A3B-Instruct', largePcm, 16000);
++  const wavB64 = encoded.messages[0].role === 'system' ? encoded.messages[1].content[0].input_audio.data : '';
++  assert.ok(wavB64.length > 260_000, '200 KB WAV payload should encode cleanly to base64');
++});
++
++test('Questions.answer handles native OpenAI message.tool_calls when message.content is null', async () => {
++  selectModel('minicpm_o');
++  const originalFetch = globalThis.fetch;
++  try {
++    globalThis.fetch = async () => ({
++      ok: true,
++      async json() {
++        return {
++          choices: [
++            {
++              message: {
++                role: 'assistant',
++                content: null,
++                tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'request', arguments: '{"kind":"stop_request"}' } }],
++              },
++            },
++          ],
++        };
++      },
++    });
++    const q = new Questions('openbmb/MiniCPM-o-5_5');
++    q.connect(new URL('ws://localhost:8091/v1/realtime'));
++    const res = await q.answer(clicking, [new ArrayBuffer(320)], new AbortController().signal);
++    assert.deepEqual(res, { kind: 'stop' });
++  } finally {
++    globalThis.fetch = originalFetch;
++  }
++});
++
++test('registerModel plugs in a pretend model end-to-end and main.mjs populates #phrasebook once without duplicating on task change', async () => {
++  const base = activeModel();
++  let calledPretendRules = false;
++  registerModel('pretend_model', {
++    label: 'Pretend test model',
++    calls: {
++      toolOf: ({ name = 'request', kinds }) => ({ type: 'function', function: { name, parameters: { kinds: Object.keys(kinds) } } }),
++      tools: (t) => t,
++      answers: () => null,
++      parseCall: (text) => JSON.parse(text).arguments ?? JSON.parse(text),
++      argumentsOf: (text) => JSON.parse(text),
++    },
++    capabilities: { nativeTools: true, structuredRegex: false, continueFinalMessage: false, logprobs: false, duplexTools: false },
++    words: {
++      ...base.words,
++      rules: () => {
++        calledPretendRules = true;
++        return 'PRETEND_RULES_ONLY';
++      },
++      examples: () => '',
++    },
++  });
++  selectModel('pretend_model');
++
++  const asks = [];
++  const took = [];
++  const screen = {
++    controls: [],
++    cells: [],
++    heard() {},
++    async look() {
++      screen.controls = [{ n: 1, tag: 'A', id: 1, kind: 'button', name: 'Open', of: '', now: '', value: '', place: '', out: '', x: 50, y: 50, w: 40, h: 20 }];
++    },
++    async take(step) {
++      took.push(step);
++      return { over: false, result: 'the page changed: opened' };
++    },
++    shown: () => 'data:shown',
++    cutOut: () => 'data:cut',
++    wholePage: () => 'data:page',
++    closeUp: () => 'data:close',
++    drawing: () => ({ url: 'data:d', look: Array(16).fill(1), placeOf: ([x, y]) => ({ x, y }) }),
++  };
++
++  let turn = 0;
++  const agent = new JobAgent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, check: false, finds: false, more: false, pairs: false, sure: false } },
++    note() {},
++    recorded: () => [],
++    ask: async (parts) => {
++      asks.push(question('pretend-1', parts, [], 16000));
++      turn += 1;
++      return turn === 1 ? 'Clicking A.\n{"do": "click", "on": "A"}' : 'Finished.\n{"do": "done"}';
++    },
++  });
++
++  await agent.typed('Click Open');
++  assert.equal(calledPretendRules, true);
++  assert.equal(asks[0].messages[0].content, 'PRETEND_RULES_ONLY');
++  assert.equal(took.length, 1);
++
++  // Portable self-contained DOM harness verifying CRITICAL BUG 1 fix:
++  // #phrasebook populates once at init, switching #task does not duplicate options, and !screen.sent does not reset screen.
++  selectModel('qwen_omni');
++  const prevGlobals = {
++    window: globalThis.window,
++    document: globalThis.document,
++    location: globalThis.location,
++    Option: globalThis.Option,
++  };
++  try {
++    const els = new Map();
++    const makeEl = (id) => ({
++      id,
++      value: id === 'task' ? 'squares' : id === 'pace' ? 'normal' : id === 'server' ? 'ws://localhost:8091' : 'Qwen/Qwen3-Omni-30B-A3B-Instruct',
++      checked: false,
++      disabled: false,
++      hidden: false,
++      textContent: '',
++      style: {},
++      dataset: {},
++      options: [],
++      listeners: {},
++      add(opt) {
++        this.options.push(opt);
++        if (!this.value || this.options.length === 1) this.value = opt.value;
++      },
++      addEventListener(type, fn) {
++        (this.listeners[type] ??= []).push(fn);
++      },
++      emit(type, extra = {}) {
++        for (const fn of this.listeners[type] ?? []) fn({ type, target: this, preventDefault() {}, ...extra });
++      },
++      replaceChildren() {},
++      prepend() {},
++      setAttribute() {},
++      focus() {},
++      reset() {},
++      getBoundingClientRect: () => ({ x: 0, y: 0, width: 640, height: 480 }),
++      getContext: () => new Proxy({}, { get: () => () => ({ width: 10 }) }),
++      toDataURL: () => 'data:image/jpeg;base64,AAAA',
++    });
++    globalThis.Option = function Option(text, value) {
++      this.text = text;
++      this.value = value;
++    };
++    globalThis.location = { search: '', origin: 'http://localhost:8091' };
++    globalThis.window = { addEventListener() {} };
++    globalThis.document = {
++      getElementById: (id) => {
++        if (!els.has(id)) els.set(id, makeEl(id));
++        return els.get(id);
++      },
++      createElement: (tag) => makeEl(tag),
++      addEventListener() {},
++    };
++    await import(`${pathToFileURL(path.join(WEB_DIR, 'main.mjs')).href}?t=${Date.now()}`);
++    const initialCount = els.get('phrasebook').options.length;
++    assert.ok(initialCount >= 2, '#phrasebook must populate once on init');
++    els.get('task').value = 'form';
++    els.get('task').emit('change');
++    els.get('task').value = 'squares';
++    els.get('task').emit('change');
++    assert.equal(els.get('phrasebook').options.length, initialCount, 'switching tasks must NOT duplicate #phrasebook options');
++    els.get('phrasebook').value = 'minicpm_o';
++    els.get('phrasebook').emit('change');
++    assert.equal(activeModel().id, 'minicpm_o', '#phrasebook change event switches active model');
++  } finally {
++    for (const [k, v] of Object.entries(prevGlobals)) {
++      if (v === undefined) delete globalThis[k];
++      else globalThis[k] = v;
++    }
++    selectModel('qwen_omni');
++  }
++});

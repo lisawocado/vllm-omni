@@ -1,0 +1,715 @@
+--- a/apps/vlive/web/index.html
++++ b/apps/vlive/web/index.html
+@@ -123,6 +123,33 @@
+       #log li {
+         padding: 5px 0;
+       }
++      #stage {
++        min-width: 0;
++      }
++      #mic-controls {
++        display: flex;
++        flex-wrap: wrap;
++        gap: 8px;
++        margin-top: 10px;
++        align-items: center;
++        min-width: 0;
++        max-width: 100%;
++      }
++      #mic-controls select {
++        flex: 1 1 120px;
++        width: auto;
++        min-width: 0;
++        max-width: 100%;
++      }
++      #mic-controls button {
++        min-width: 0;
++      }
++      #ptt-talk[data-holding='true'],
++      #enroll-voice[data-active='true'] {
++        border-color: var(--accent);
++        background: var(--accent);
++        color: #fff;
++      }
+       @media (max-width: 760px) {
+         main {
+           grid-template-columns: 1fr;
+@@ -139,6 +166,15 @@
+           <canvas id="screen" role="img"></canvas>
+           <span id="marker" hidden></span>
+         </div>
++        <div id="mic-controls">
++          <select id="mic-mode" autocomplete="off" aria-label="Microphone mode">
++            <option value="open">Open mic</option>
++            <option value="ptt">Push-to-talk (hold button or Space)</option>
++            <option value="patient">Patient pause (+750 ms)</option>
++          </select>
++          <button id="ptt-talk" type="button">Hold to talk</button>
++          <button id="enroll-voice" type="button">Enroll voice (3s)</button>
++        </div>
+         <form id="typing" hidden>
+           <label for="typed">Or type the job here and press Enter</label>
+           <input id="typed" autocomplete="off" required />
+--- a/apps/vlive/web/main.mjs
++++ b/apps/vlive/web/main.mjs
+@@ -283,6 +283,52 @@ document.addEventListener('keydown', (event) => {
+ 
+ window.addEventListener('pagehide', stop);
+ 
++import { speakerGate } from './runtime/speaker_gate.mjs';
++
++const micMode = byId('mic-mode');
++const pttBtn = byId('ptt-talk');
++const enrollBtn = byId('enroll-voice');
++const setPttUi = (held) => {
++  if (held && speakerGate.mode !== 'ptt') {
++    speakerGate.setMode('ptt');
++    if (micMode) micMode.value = 'ptt';
++  }
++  speakerGate.setPttHeld(held);
++  if (pttBtn?.dataset) pttBtn.dataset.holding = held ? 'true' : 'false';
++};
++micMode?.addEventListener?.('change', () => speakerGate.setMode(micMode.value));
++for (const ev of ['pointerdown', 'keydown']) {
++  pttBtn?.addEventListener?.(ev, (e) => {
++    if (ev === 'keydown' && e.key !== ' ' && e.key !== 'Enter') return;
++    setPttUi(true);
++  });
++}
++for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture', 'keyup', 'blur']) {
++  pttBtn?.addEventListener?.(ev, () => setPttUi(false));
++}
++const isEditableEl = (el) => Boolean(el && (/^(?:INPUT|TEXTAREA|SELECT|BUTTON)$/i.test(el.tagName ?? '') || el.isContentEditable));
++document.addEventListener('keydown', (event) => {
++  if ((event.code === 'Space' || event.key === ' ') && speakerGate.mode === 'ptt' && !isEditableEl(document.activeElement)) {
++    event.preventDefault();
++    if (!event.repeat) setPttUi(true);
++  }
++});
++document.addEventListener('keyup', (event) => {
++  if ((event.code === 'Space' || event.key === ' ') && speakerGate.pttHeld) setPttUi(false);
++});
++window.addEventListener('blur', () => speakerGate.pttHeld && setPttUi(false));
++enrollBtn?.addEventListener?.('click', () => {
++  if (speakerGate.isEnrolled || speakerGate.isEnrolling) {
++    speakerGate.clearEnrollment();
++    enrollBtn.textContent = 'Enroll voice (3s)';
++    if (enrollBtn.dataset) enrollBtn.dataset.active = 'false';
++  } else {
++    speakerGate.startEnrollment(3000);
++    enrollBtn.textContent = 'Voice enrolled (clear)';
++    if (enrollBtn.dataset) enrollBtn.dataset.active = 'true';
++  }
++});
++
+ byId('download').addEventListener('click', () => {
+   const link = document.createElement('a');
+   link.href = URL.createObjectURL(new Blob([JSON.stringify(trace, null, 2)], { type: 'application/json' }));
+--- a/apps/vlive/web/runtime/listening.mjs
++++ b/apps/vlive/web/runtime/listening.mjs
+@@ -2,6 +2,7 @@
+ // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+ 
+ import { errorOf } from '../lib/protocol.mjs';
++import { PATIENT_PAUSE_MS, PTT_TAIL_MS, speakerGate } from './speaker_gate.mjs';
+ 
+ // The live session only tells when the user speaks. What the user wants is asked beside it.
+ export function sessionUpdate(model, sampleRate) {
+@@ -34,14 +35,83 @@ export class Listening {
+     this.#turn.abort();
+   }
+ 
++  #stopTimer = null;
++  #emptyTapTimer = null;
++  #deferredStopMs = null;
++  #pttSpeaking = false;
++  #lastMs = 0;
++  #pttBound = (speakerGate.registerListener(this), true);
++
++  onPttChange(held) {
++    if (this.#stopped || speakerGate.mode !== 'ptt') return;
++    clearTimeout(this.#stopTimer);
++    clearTimeout(this.#emptyTapTimer);
++    this.#stopTimer = null;
++    this.#emptyTapTimer = null;
++    if (held) {
++      this.#pttSpeaking = false;
++      this.#deferredStopMs = null;
++      this.interrupt();
++      this.note('speech_started', { ms: this.#lastMs, ptt: true });
++    } else if (this.#deferredStopMs !== null) {
++      this.#stopTimer = setTimeout(() => this.#flushDeferredStop(), PTT_TAIL_MS);
++      this.#stopTimer.unref?.();
++    } else if (!this.#pttSpeaking) {
++      this.#emptyTapTimer = setTimeout(() => {
++        this.#emptyTapTimer = null;
++        if (!this.#stopped && !speakerGate.pttHeld && !this.#pttSpeaking && this.#deferredStopMs === null) {
++          this.note('waiting', {});
++        }
++      }, PTT_TAIL_MS);
++      this.#emptyTapTimer.unref?.();
++    }
++  }
++
++  #flushDeferredStop() {
++    this.#stopTimer = null;
++    const ms = this.#deferredStopMs;
++    this.#deferredStopMs = null;
++    this.#pttSpeaking = false;
++    if (this.#stopped || ms === null) return;
++    this.note('speech_stopped', { ms });
++    this.send({ type: 'input_audio_buffer.clear' });
++  }
++
+   handle(event) {
+-    if (this.#stopped) return;
++    if (this.#stopped || !this.#pttBound) return;
++    const isPtt = speakerGate.mode === 'ptt';
++    const isPatient = !isPtt && (Boolean(this.task?.fixes?.patientPause) || speakerGate.mode === 'patient');
+     switch (event.type) {
+       case 'input_audio_buffer.speech_started':
++        clearTimeout(this.#emptyTapTimer);
++        this.#emptyTapTimer = null;
++        this.#lastMs = event.audio_start_ms ?? this.#lastMs;
++        if (isPtt && !speakerGate.isPttOpen) break;
++        if (this.#stopTimer || (isPtt && this.#pttSpeaking)) {
++          clearTimeout(this.#stopTimer);
++          this.#stopTimer = null;
++          this.#deferredStopMs = null;
++          break;
++        }
++        if (isPtt) this.#pttSpeaking = true;
+         this.interrupt();
+         this.note('speech_started', { ms: event.audio_start_ms });
+         break;
+       case 'input_audio_buffer.speech_stopped':
++        this.#lastMs = event.audio_end_ms ?? this.#lastMs;
++        if (isPtt && speakerGate.pttHeld) {
++          this.#deferredStopMs = event.audio_end_ms;
++          break;
++        }
++        if (isPatient) {
++          this.#deferredStopMs = event.audio_end_ms;
++          clearTimeout(this.#stopTimer);
++          this.#stopTimer = setTimeout(() => this.#flushDeferredStop(), PATIENT_PAUSE_MS);
++          this.#stopTimer.unref?.();
++          break;
++        }
++        this.#pttSpeaking = false;
++        this.#deferredStopMs = null;
+         this.note('speech_stopped', { ms: event.audio_end_ms });
+         // Without this the server keeps all speech that nobody answers, until it takes no more.
+         this.send({ type: 'input_audio_buffer.clear' });
+--- a/apps/vlive/web/runtime/microphone.mjs
++++ b/apps/vlive/web/runtime/microphone.mjs
+@@ -2,6 +2,7 @@
+ // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+ 
+ import { SAMPLE_RATE } from '../lib/protocol.mjs';
++import { speakerGate } from './speaker_gate.mjs';
+ 
+ // What the browser calls it when there is no microphone to be had, and what to do then.
+ export const NO_MICROPHONE = {
+@@ -45,7 +46,7 @@ export class Microphone {
+     await this.#audio.audioWorklet.addModule('mic_worklet.mjs');
+     if (this.#closed) return;
+     const capture = new AudioWorkletNode(this.#audio, 'mic-capture');
+-    capture.port.onmessage = ({ data }) => this.onSound(data);
++    capture.port.onmessage = ({ data }) => this.onSound(speakerGate.processFrame(data));
+     this.#audio.createMediaStreamSource(this.#media).connect(capture).connect(this.#audio.destination);
+   }
+ 
+--- /dev/null
++++ b/apps/vlive/web/runtime/speaker_gate.mjs
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Push-to-talk gating, zero-dependency 20-D target-speaker voiceprint & unvoiced-whisper DSP gate,
++// and adaptive incomplete-clause patience helpers.
++
++import { CHUNK_MS, SAMPLE_RATE } from '../lib/protocol.mjs';
++
++export const [PTT_TAIL_MS, PATIENT_PAUSE_MS, TARGET_WHISPER_RMS] = [200, 750, 1280];
++
++const [FFT_N, HALF, MEL_BANDS, CEP_DIM, WHISPER_MAX_GAIN, PTT_TAIL_CHUNKS] = [512, 256, 16, 13, 8.0, Math.ceil(PTT_TAIL_MS / CHUNK_MS)];
++const HANN = Float32Array.from({ length: FFT_N }, (_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (FFT_N - 1)));
++const BIT_REV = Uint16Array.from({ length: FFT_N }, (_, i) => { let [x, r] = [i, 0]; for (let b = 0; b < 9; b += 1) [r, x] = [(r << 1) | (x & 1), x >> 1]; return r; });
++const TW_RE = Float32Array.from({ length: HALF }, (_, k) => Math.cos((-2 * Math.PI * k) / FFT_N));
++const TW_IM = Float32Array.from({ length: HALF }, (_, k) => Math.sin((-2 * Math.PI * k) / FFT_N));
++const DCT = Float32Array.from({ length: CEP_DIM * MEL_BANDS }, (_, i) => Math.cos((Math.PI * Math.floor(i / MEL_BANDS) * ((i % MEL_BANDS) + 0.5)) / MEL_BANDS) / MEL_BANDS);
++const [RE, IM, POW, RAW, LOG_MEL, CORR] = [new Float32Array(FFT_N), new Float32Array(FFT_N), new Float32Array(HALF + 1), new Float32Array(FFT_N), new Float32Array(MEL_BANDS), new Float32Array(360)];
++const [CUM, melCache] = [new Float64Array(FFT_N + 1), new Map()];
++
++function melBankFor(sr) {
++  if (melCache.has(sr)) return melCache.get(sr);
++  const [m0, m1] = [2595 * Math.log10(1 + 80 / 700), 2595 * Math.log10(1 + Math.min(7600, sr * 0.48) / 700)];
++  const pts = Array.from({ length: MEL_BANDS + 2 }, (_, i) => Math.max(1, Math.min(HALF, Math.round((700 * (10 ** ((m0 + ((m1 - m0) * i) / (MEL_BANDS + 1)) / 2595) - 1) * FFT_N) / sr))));
++  const bank = Array.from({ length: MEL_BANDS }, (_, m) => {
++    const [l, c, r] = [pts[m], Math.max(pts[m] + 1, pts[m + 1]), Math.max(pts[m + 1] + 1, pts[m + 2])];
++    return { start: l, w: Float32Array.from({ length: r - l + 1 }, (_, j) => (l + j <= c ? j / Math.max(1, c - l) : (r - l - j) / Math.max(1, r - c))) };
++  });
++  return (melCache.set(sr, bank), bank);
++}
++
++function fft512() {
++  for (let len = 2; len <= FFT_N; len <<= 1) {
++    for (let i = 0, half = len >> 1, step = FFT_N / len; i < FFT_N; i += len) {
++      for (let j = 0; j < half; j += 1) {
++        const [tw, u, v] = [j * step, i + j, i + j + half];
++        const [tr, ti] = [RE[v] * TW_RE[tw] - IM[v] * TW_IM[tw], RE[v] * TW_IM[tw] + IM[v] * TW_RE[tw]];
++        [RE[v], IM[v], RE[u], IM[u]] = [RE[u] - tr, IM[u] - ti, RE[u] + tr, IM[u] + ti];
++      }
++    }
++  }
++}
++
++function estimatePitch(n, sr) {
++  const [minLag, maxLag, startLag] = [Math.max(16, Math.floor(sr / 450)), Math.min(n - 16, Math.ceil(sr / 75), CORR.length - 2), Math.max(8, Math.floor(sr / 450) - 8)];
++  for (let i = 0; i < n; i += 1) CUM[i + 1] = CUM[i] + RAW[i] * RAW[i];
++  if (CUM[n] < 1e-8) return { f0: 0, voicing: 0 };
++  let [pastZero, maxPeak, seenZero, best] = [false, 0, false, minLag];
++  for (let tau = startLag; tau <= maxLag; tau += 1) {
++    let sum = 0;
++    for (let i = 0; i < n - tau; i += 2) sum += RAW[i] * RAW[i + tau];
++    const r = (CORR[tau] = Math.min(1, (2 * sum) / (Math.sqrt(CUM[n - tau] * (CUM[n] - CUM[tau])) + 1e-12)));
++    if (r <= 0) pastZero = true;
++    if (pastZero && tau >= minLag && r > maxPeak) maxPeak = r;
++  }
++  if (maxPeak < 0.28) return { f0: 0, voicing: Math.max(0, maxPeak) };
++  for (let tau = startLag; tau < maxLag; tau += 1) {
++    if (CORR[tau] <= 0) seenZero = true;
++    if (seenZero && tau >= minLag && CORR[tau] >= CORR[tau - 1] && CORR[tau] >= CORR[tau + 1] && CORR[tau] >= 0.88 * maxPeak) { best = tau; break; }
++  }
++  const [y0, y1, y2] = [CORR[best - 1], CORR[best], CORR[best + 1]];
++  const den = 2 * (2 * y1 - y0 - y2);
++  return { f0: sr / (best + (Math.abs(den) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (y0 - y2) / den)) : 0)), voicing: Math.min(1, maxPeak) };
++}
++
++export function extractVoiceFeatures(pcm, sampleRate = SAMPLE_RATE) {
++  const s = new Int16Array(pcm);
++  const [n, lowMaxK, highMinK] = [Math.min(s.length, FFT_N), Math.floor((280 * FFT_N) / sampleRate), Math.ceil((1500 * FFT_N) / sampleRate)];
++  let [sumSq, crossings, totE, lowE, highE, weightedK, accE, rollK] = [0, 0, 1e-12, 0, 0, 0, 0, HALF];
++  IM.fill(0);
++  for (let i = 0; i < FFT_N; i += 1) {
++    const v = i < n ? s[i] : 0;
++    if (i < n) { sumSq += v * v; if (i > 0 && (v >= 0) !== (s[i - 1] >= 0)) crossings += 1; }
++    RE[BIT_REV[i]] = (RAW[i] = v / 32768) * HANN[i];
++  }
++  fft512();
++  for (let k = 1; k <= HALF; k += 1) {
++    const p = (POW[k] = RE[k] * RE[k] + IM[k] * IM[k]);
++    totE += p; weightedK += k * p;
++    if (k <= lowMaxK) lowE += p;
++    if (k >= highMinK) highE += p;
++  }
++  for (let k = 1; k <= HALF; k += 1) if ((accE += POW[k]) >= 0.85 * totE) { rollK = k; break; }
++  const bank = melBankFor(sampleRate);
++  for (let m = 0; m < MEL_BANDS; m += 1) {
++    let e = 1e-10;
++    for (let j = 0; j < bank[m].w.length; j += 1) e += POW[bank[m].start + j] * bank[m].w[j];
++    LOG_MEL[m] = Math.log(e);
++  }
++  const [{ f0, voicing }, rms, zcr] = [estimatePitch(n, sampleRate), s.length ? Math.sqrt(sumSq / s.length) : 0, n > 1 ? crossings / (n - 1) : 0];
++  const [centroid, rolloff, highBandRatio, lowBandRatio, features] = [weightedK / (totE * HALF), rollK / HALF, highE / totE, lowE / totE, new Float32Array(20)];
++  [features[0], features[1], features[15], features[16], features[17], features[18], features[19]] = [f0 / 500, voicing, centroid, rolloff, zcr, highBandRatio, lowBandRatio];
++  for (let c = 0; c < CEP_DIM; c += 1) for (let m = 0; m < MEL_BANDS; m += 1) features[2 + c] += DCT[c * MEL_BANDS + m] * LOG_MEL[m];
++  const isRumble = rms >= 60 && lowBandRatio > 0.97 && highBandRatio < 0.03;
++  const isWhisper = !isRumble && rms >= 90 && voicing < 0.62 && lowBandRatio < 0.1 && highBandRatio >= 0.22 && zcr >= 0.12;
++  return { features, rms, f0, voicing, centroid, rolloff, zcr, highBandRatio, lowBandRatio, isWhisper, isRumble };
++}
++
++function cosine(a, b) {
++  let [dot, na, nb] = [0, 0, 0];
++  for (let i = 0; i < a.length; i += 1) [dot, na, nb] = [dot + a[i] * b[i], na + a[i] * a[i], nb + b[i] * b[i]];
++  return na > 1e-12 && nb > 1e-12 ? dot / Math.sqrt(na * nb) : 0;
++}
++
++function boostWhisper(pcm, rms) {
++  const gain = Math.min(WHISPER_MAX_GAIN, TARGET_WHISPER_RMS / Math.max(rms, 1));
++  return gain <= 1.05 ? pcm : Int16Array.from(new Int16Array(pcm), (v) => Math.round(32767 * Math.tanh((v * gain) / 32767))).buffer;
++}
++
++const INCOMPLETE_RE = /(?:\b(?:the|a|an|this|that|these|those|my|your|our|their|in|on|at|to|for|of|with|from|into|under|beside|near|between|by|and|or|but|because|if|when|uh|um|er|erm)|[把给在向往到跟和与的]|(?:那个|这个|那封|这封|那件|这件))[\s.,:…，。：]*$/iu;
++export const isIncompleteClause = (text) => Boolean(text && INCOMPLETE_RE.test(String(text).trim()));
++
++export class SpeakerGate {
++  #mode = 'open'; #pttHeld = false; #tailLeft = 0; #enrollLeft = 0;
++  #enrollAcc = []; #profile = null; #embeddingHook = null; #pttStarts = new Set(); #listeners = [];
++  get mode() { return this.#mode; }
++  get pttHeld() { return this.#pttHeld; }
++  get isPttOpen() { return this.#pttHeld || this.#tailLeft > 0; }
++  get isEnrolled() { return Boolean(this.#profile); }
++  get isEnrolling() { return this.#enrollLeft > 0; }
++  get profile() { return this.#profile; }
++  setMode(mode) { if (['open', 'ptt', 'patient'].includes(mode)) this.#mode = mode; if (this.#mode !== 'ptt') [this.#pttHeld, this.#tailLeft] = [false, 0]; }
++  onPttStart(fn) { return (this.#pttStarts.add(fn), () => this.#pttStarts.delete(fn)); }
++  registerListener(listener) { this.#listeners.push(new WeakRef(listener)); }
++  setEmbeddingHook(fn) { this.#embeddingHook = typeof fn === 'function' ? fn : null; }
++  startEnrollment(durationMs = 3000) { [this.#enrollAcc, this.#enrollLeft] = [[], Math.max(1, Math.ceil(durationMs / CHUNK_MS))]; }
++  clearEnrollment() { [this.#enrollLeft, this.#enrollAcc, this.#profile] = [0, [], null]; }
++  reset() { this.clearEnrollment(); [this.#embeddingHook, this.#pttHeld, this.#tailLeft, this.#mode] = [null, false, 0, 'open']; }
++  enrollEmbedding(vec) { if (vec?.length) this.#profile = { ...(this.#profile ?? { f0Mean: 0, refRms: 800, hasFormants: false, meanVec: new Float32Array(20) }), embedding: Float32Array.from(vec) }; }
++  setPttHeld(held) {
++    const next = Boolean(held);
++    if (next === this.#pttHeld) return;
++    [this.#pttHeld, this.#tailLeft] = [next, PTT_TAIL_CHUNKS];
++    if (next) for (const fn of this.#pttStarts) fn();
++    this.#listeners = this.#listeners.filter((ref) => (ref.deref()?.onPttChange?.(next), Boolean(ref.deref())));
++  }
++  enrollFrames(frames, sampleRate = SAMPLE_RATE) {
++    this.startEnrollment(frames.length * CHUNK_MS);
++    for (const pcm of frames) this.processFrame(pcm, sampleRate);
++    return (this.#enrollLeft > 0 && this.#finalize(), this.#profile);
++  }
++  #finalize() {
++    const [items, meanVec, f0s, rmsList] = [this.#enrollAcc, new Float32Array(20), [], []];
++    [this.#enrollLeft, this.#enrollAcc] = [0, []];
++    if (!items.length) return;
++    let embAcc = null;
++    for (const it of items) {
++      for (let j = 0; j < 20; j += 1) meanVec[j] += it.features[j] / items.length;
++      if (it.voicing >= 0.28 && it.f0 > 0) f0s.push(it.f0);
++      rmsList.push(it.rms);
++      if (it.emb) { embAcc ??= new Float32Array(it.emb.length); for (let k = 0; k < it.emb.length; k += 1) embAcc[k] += it.emb[k] / items.length; }
++    }
++    f0s.sort((a, b) => a - b); rmsList.sort((a, b) => a - b);
++    this.#profile = { meanVec, f0Mean: f0s[f0s.length >> 1] ?? 0, refRms: rmsList[rmsList.length >> 1] || 800, hasFormants: meanVec[18] >= 0.01, embedding: embAcc };
++  }
++  processFrame(pcm, sampleRate = SAMPLE_RATE) {
++    const zero = () => new ArrayBuffer(pcm.byteLength);
++    if (this.#mode === 'ptt' && !this.#pttHeld) return this.#tailLeft > 0 ? (this.#tailLeft -= 1, pcm) : zero();
++    const info = extractVoiceFeatures(pcm, sampleRate);
++    if (this.#enrollLeft > 0) {
++      if (info.rms >= 220 && !info.isRumble) this.#enrollAcc.push({ ...info, emb: this.#embeddingHook ? this.#embeddingHook(pcm) : null });
++      return ((this.#enrollLeft -= 1) === 0 && this.#finalize(), pcm);
++    }
++    if (info.isRumble) return zero();
++    if (!this.#profile) return info.isWhisper ? boostWhisper(pcm, info.rms) : pcm;
++    const p = this.#profile;
++    if (p.embedding && this.#embeddingHook && cosine(this.#embeddingHook(pcm), p.embedding) < 0.6) return zero();
++    if (info.isWhisper) return !p.hasFormants || cosine(info.features.subarray(4, 15), p.meanVec.subarray(4, 15)) >= 0.3 ? boostWhisper(pcm, info.rms) : zero();
++    if (info.rms < 90 || 20 * Math.log10(Math.max(info.rms, 1) / Math.max(p.refRms, 1)) < -11.5) return zero();
++    if (info.voicing >= 0.28 && info.f0 > 0 && p.f0Mean > 0 && ((p.f0Mean < 265 && info.f0 > 300) || Math.abs(Math.log2(info.f0 / p.f0Mean)) > 0.65)) return zero();
++    return p.meanVec[1] > 0.1 && cosine(info.features.subarray(3, 15), p.meanVec.subarray(3, 15)) < 0.45 ? zero() : pcm;
++  }
++}
++
++export const speakerGate = new SpeakerGate();
+--- a/apps/vlive/web/tasks/job/talk.mjs
++++ b/apps/vlive/web/tasks/job/talk.mjs
+@@ -10,7 +10,10 @@ export { goesOn };
+ 
+ // Whether a job breaks off before the words that it is about, such as “Reply to my sister that” or “Write to Ann.” What comes
+ // next sounds like words for her, but it is the text.
+-export const isUnfinished = (job) => WITHOUT_TEXT.some((one) => one.test(withoutShortForms(job)));
++import { isIncompleteClause, speakerGate } from '../../runtime/speaker_gate.mjs';
++
++export const isUnfinished = (job, patient = speakerGate.mode === 'patient') =>
++  WITHOUT_TEXT.some((one) => one.test(withoutShortForms(job))) || (Boolean(patient) && isIncompleteClause(job));
+ const WITHOUT_TEXT = [
+   /\b(?:that|say|says|saying|with|and|or|but|to|for|of|the|a|an|my|his|her|their|if|whether)[\s.,:…]*$/i,
+   /^(?:please )?(?:write|reply|respond|answer|text|tell|ask)(?: back)?(?: to| in| on)?(?: [^\s.]+){1,3}[\s.,:…]*$/i,
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -303,6 +303,7 @@ export const job = {
+     large: false, // a larger picture for a large page, not counted yet
+     //
+     // (end of experimental switches)
++    patientPause: false, // wait +750 ms before cutting unfinished spoken clauses
+ 
+     // ---- 9. Pre-submit checks & commit confirmation guards
+     submit: true, // the check before the last press
+--- a/tests/apps/vlive_web_requests.txt
++++ b/tests/apps/vlive_web_requests.txt
+@@ -4222,5 +4222,6 @@ like job, a yes by voice, then the next one, 2
+  "written",
+  "map",
+  "empty",
+- "large"
++ "large",
++ "patientPause"
+ ]
+--- /dev/null
++++ b/tests/apps/vlive_web_speaker_gate.mjs
+@@ -0,0 +1,280 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Automated tests for Item 18 (Human Audio Resilience): Push-to-Talk (#mic-mode, #ptt-talk, #enroll-voice outside #settings),
++// 3-second zero-dep 20-D target-speaker voiceprint (adult 130 Hz vs toddler 380 Hz vs -15 dB chatter vs 120 Hz street rumble),
++// formant-matched unvoiced whisper soft-knee boost, pluggable neural embedding hook, and +750 ms incomplete-clause patience.
++
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import { test } from 'node:test';
++
++import { Listening } from '../../apps/vlive/web/runtime/listening.mjs';
++import { Recording } from '../../apps/vlive/web/runtime/recording.mjs';
++import {
++  extractVoiceFeatures,
++  isIncompleteClause,
++  PATIENT_PAUSE_MS,
++  PTT_TAIL_MS,
++  SpeakerGate,
++  speakerGate,
++  TARGET_WHISPER_RMS,
++} from '../../apps/vlive/web/runtime/speaker_gate.mjs';
++import { isUnfinished } from '../../apps/vlive/web/tasks/job/talk.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++
++const SR = 16_000;
++const FRAME = 512;
++
++function rmsOf(buf) {
++  const s = new Int16Array(buf);
++  if (!s.length) return 0;
++  let sum = 0;
++  for (let i = 0; i < s.length; i += 1) sum += s[i] * s[i];
++  return Math.sqrt(sum / s.length);
++}
++
++function makeHarmonic(f0, amp = 5500, phaseOffset = 0, len = FRAME) {
++  const out = new Int16Array(len);
++  for (let i = 0; i < len; i += 1) {
++    const t = (i + phaseOffset) / SR;
++    const v =
++      0.5 * Math.sin(2 * Math.PI * f0 * t) +
++      0.28 * Math.sin(4 * Math.PI * f0 * t) +
++      0.14 * Math.sin(6 * Math.PI * f0 * t) +
++      0.08 * Math.sin(8 * Math.PI * f0 * t);
++    out[i] = Math.max(-32767, Math.min(32767, Math.round(amp * v)));
++  }
++  return out.buffer;
++}
++
++function biquadResonance(src, freq, bw) {
++  const r = Math.exp((-Math.PI * bw) / SR);
++  const a1 = -2 * r * Math.cos((2 * Math.PI * freq) / SR);
++  const a2 = r * r;
++  const g = 1 - r;
++  const y = new Float32Array(src.length);
++  let [y1, y2] = [0, 0];
++  for (let i = 0; i < src.length; i += 1) {
++    y[i] = g * src[i] - a1 * y1 - a2 * y2;
++    [y2, y1] = [y1, y[i]];
++  }
++  return y;
++}
++
++function makeFormantSpeech({ f0 = 130, formants = [520, 1560, 2600], whispered = false, targetRms = 2400, len = FRAME, seed0 = 0x12345678 }) {
++  const exc = new Float32Array(len);
++  let seed = seed0 >>> 0;
++  let prev = 0;
++  for (let i = 0; i < len; i += 1) {
++    if (whispered) {
++      seed = (seed * 1664525 + 1013904223) >>> 0;
++      const w = (seed / 0xffffffff) * 2 - 1;
++      exc[i] = w - 0.85 * prev;
++      prev = w;
++    } else {
++      const t = i / SR;
++      let v = 0;
++      for (let k = 1; f0 * k < 4500; k += 1) v += (1 / k) * Math.sin(2 * Math.PI * f0 * k * t + k * 0.25);
++      exc[i] = v;
++    }
++  }
++  const [p1, p2, p3] = [biquadResonance(exc, formants[0], 90), biquadResonance(exc, formants[1], 130), biquadResonance(exc, formants[2], 180)];
++  let sq = 0;
++  const mix = new Float32Array(len);
++  for (let i = 0; i < len; i += 1) {
++    mix[i] = p1[i] + 0.75 * p2[i] + 0.5 * p3[i];
++    sq += mix[i] * mix[i];
++  }
++  const scale = targetRms / (Math.sqrt(sq / len) || 1);
++  return Int16Array.from(mix, (v) => Math.max(-32767, Math.min(32767, Math.round(v * scale)))).buffer;
++}
++
++function makeStreetRumble(amp = 480, len = FRAME) {
++  const out = new Int16Array(len);
++  for (let i = 0; i < len; i += 1) {
++    const t = i / SR;
++    out[i] = Math.round(amp * (0.72 * Math.sin(2 * Math.PI * 90 * t) + 0.28 * Math.sin(2 * Math.PI * 150 * t)));
++  }
++  return out.buffer;
++}
++
++test('UI controls sit outside <fieldset id="settings"> and defaults stay non-invasive', () => {
++  const html = readFileSync(new URL('../../apps/vlive/web/index.html', import.meta.url), 'utf8');
++  for (const id of ['mic-mode', 'ptt-talk', 'enroll-voice']) {
++    assert.match(html, new RegExp(`\\bid=["']${id}["']`), `index.html must include #${id}`);
++  }
++  const settingsBody = /<fieldset\b[^>]*\bid=["']settings["'][^>]*>([\s\S]*?)<\/fieldset>/i.exec(html)?.[1] ?? '';
++  assert.doesNotMatch(settingsBody, /\bid=["'](?:mic-mode|ptt-talk|enroll-voice)["']/);
++  assert.equal(job.fixes.patientPause, false);
++  assert.equal(speakerGate.mode, 'open');
++  assert.equal(PTT_TAIL_MS, 200);
++  assert.equal(PATIENT_PAUSE_MS, 750);
++  assert.equal(TARGET_WHISPER_RMS, 1280);
++});
++
++test('Push-to-Talk blocks unheld room speech, fires instant barge-in on press, and pads 200ms tail on release', () => {
++  const gate = new SpeakerGate();
++  let starts = 0;
++  const off = gate.onPttStart(() => {
++    starts += 1;
++  });
++  gate.setMode('ptt');
++  const frame = makeHarmonic(140, 6000);
++  assert.equal(rmsOf(gate.processFrame(frame)), 0, 'unheld PTT must gate room chatter to 0 RMS');
++
++  gate.setPttHeld(true);
++  assert.equal(starts, 1);
++  assert.ok(rmsOf(gate.processFrame(frame)) > 1500, 'held PTT must pass user speech');
++
++  gate.setPttHeld(false);
++  // 200ms tail @ 32ms/chunk = 7 tail chunks stay open, then frame 8 drops to 0 RMS
++  for (let i = 0; i < 7; i += 1) {
++    assert.ok(rmsOf(gate.processFrame(frame)) > 1500, `tail chunk ${i} must pass trailing consonant`);
++  }
++  assert.equal(rmsOf(gate.processFrame(frame)), 0, 'after 200ms tail, PTT must close back to 0 RMS');
++  off();
++  gate.reset();
++});
++
++test('PTT hold coalesces a 2.5s mid-sentence pause into one unbroken Recording sentence', async () => {
++  speakerGate.reset();
++  speakerGate.setMode('ptt');
++  const notes = [];
++  const clears = [];
++  const rec = new Recording({ task: {}, screen: { question: '', values: {} }, continues: (soon) => soon });
++  for (let i = 0; i < 400; i += 1) rec.add(makeHarmonic(130, 4000, i * FRAME));
++
++  const listener = new Listening({
++    screen: { heard() {} },
++    task: { fixes: { patientPause: false } },
++    send: (ev) => clears.push(ev),
++    screenshot: () => '',
++    note: (kind, fields) => {
++      notes.push({ kind, ...fields });
++      rec.remember(kind, fields);
++    },
++    ask: async () => '',
++    recorded: () => rec.sentence,
++    end() {},
++  });
++
++  try {
++    speakerGate.setPttHeld(true);
++    assert.equal(notes[0].kind, 'speech_started');
++    assert.equal(notes[0].ptt, true, 'pressing PTT emits immediate speech_started for TTS barge-in');
++
++    // First real VAD speech at 640ms..1920ms, followed by 2.5s pause and continuation at 4480ms..6400ms
++    listener.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: 640 });
++    listener.handle({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: 1920 });
++    assert.equal(notes.filter((n) => n.kind === 'speech_stopped').length, 0, 'held PTT must not cut turn during pause');
++
++    listener.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: 4480 });
++    speakerGate.setPttHeld(false);
++    listener.handle({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: 6400 });
++
++    const stops = notes.filter((n) => n.kind === 'speech_stopped');
++    assert.equal(stops.length, 1, 'entire PTT hold emits exactly one speech_stopped');
++    assert.equal(clears.length, 1);
++    assert.ok(rec.sentence.length > 150, `coalesced sentence must span from 640ms through 6400ms, got ${rec.sentence.length} chunks`);
++
++    // Empty PTT tap & release without speaking resets status to `waiting` after PTT_TAIL_MS
++    const beforeWaitCount = notes.filter((n) => n.kind === 'waiting').length;
++    speakerGate.setPttHeld(true);
++    speakerGate.setPttHeld(false);
++    await new Promise((r) => setTimeout(r, PTT_TAIL_MS + 50));
++    assert.equal(notes.filter((n) => n.kind === 'waiting').length, beforeWaitCount + 1, 'empty PTT tap emits waiting reset');
++  } finally {
++    listener.stop();
++    speakerGate.reset();
++  }
++});
++
++test('3s voiceprint passes 130Hz target speaker & whispers while rejecting 380Hz toddler, -15dB chatter, and 120Hz street rumble', () => {
++  const gate = new SpeakerGate();
++  const enrollClip = Array.from({ length: 95 }, (_, i) =>
++    makeFormantSpeech({ f0: 130, formants: [520, 1560, 2600], targetRms: 2500, seed0: i + 1 }),
++  );
++  const profile = gate.enrollFrames(enrollClip, SR);
++  assert.ok(gate.isEnrolled && profile.f0Mean > 120 && profile.f0Mean < 142, `expected ~130Hz F0, got ${profile?.f0Mean}`);
++
++  const adultFrame = makeFormantSpeech({ f0: 134, formants: [520, 1560, 2600], targetRms: 2450 });
++  const toddlerFrame = makeFormantSpeech({ f0: 380, formants: [860, 2350, 3600], targetRms: 2500 });
++  const farFieldFrame = makeFormantSpeech({ f0: 132, formants: [520, 1560, 2600], targetRms: 410 }); // -15.7 dB
++  const rumbleFrame = makeStreetRumble(480);
++  const sameWhisper = makeFormantSpeech({ whispered: true, formants: [520, 1560, 2600], targetRms: 340 });
++
++  assert.ok(rmsOf(gate.processFrame(adultFrame)) > 2000, 'enrolled adult voice must pass');
++  assert.equal(rmsOf(gate.processFrame(toddlerFrame)), 0, '380Hz toddler voice must be rejected');
++  assert.equal(rmsOf(gate.processFrame(farFieldFrame)), 0, '-15dB far-field room chatter must be rejected');
++  assert.equal(rmsOf(gate.processFrame(rumbleFrame)), 0, 'low-frequency street rumble must be rejected');
++
++  const boostedWhisperRms = rmsOf(gate.processFrame(sameWhisper));
++  assert.ok(boostedWhisperRms >= 950, `enrolled user whisper must pass and boost >=950 RMS for barge-in, got ${boostedWhisperRms}`);
++
++  const feat = extractVoiceFeatures(adultFrame, SR);
++  assert.equal(feat.features.length, 20, 'voiceprint feature vector must be 20-D');
++
++  const t0 = performance.now();
++  for (let i = 0; i < 400; i += 1) gate.processFrame(adultFrame);
++  const avgMs = (performance.now() - t0) / 400;
++  assert.ok(avgMs < 1.0, `DSP gate must stay sub-millisecond per 32ms frame, got ${avgMs.toFixed(3)}ms`);
++});
++
++test('pluggable neural speaker-embedding vector hook fuses cleanly with acoustic gate', () => {
++  const gate = new SpeakerGate();
++  const targetEmb = Float32Array.of(0.8, 0.6, 0.0, 0.0);
++  const impostorEmb = Float32Array.of(0.0, 0.0, 0.8, 0.6);
++  let currentEmb = targetEmb;
++  gate.setEmbeddingHook(() => currentEmb);
++  gate.enrollEmbedding(targetEmb);
++
++  const frame = makeHarmonic(145, 5000);
++  assert.ok(rmsOf(gate.processFrame(frame)) > 1500, 'matching neural embedding passes');
++  currentEmb = impostorEmb;
++  assert.equal(rmsOf(gate.processFrame(frame)), 0, 'orthogonal impostor neural embedding is gated to 0 RMS');
++});
++
++test('adaptive patience (+750ms) coalesces mid-clause pauses and detects incomplete EN/ZH clauses', async () => {
++  speakerGate.reset();
++  assert.equal(isIncompleteClause('Put the blue mug in the'), true);
++  assert.equal(isIncompleteClause('Click on, um...'), true);
++  assert.equal(isIncompleteClause('帮我把那个'), true);
++  assert.equal(isIncompleteClause('Open the settings menu.'), false);
++  assert.equal(isUnfinished('Put the blue mug in', false), false);
++  assert.equal(isUnfinished('Put the blue mug in', true), true);
++  assert.equal(isUnfinished('帮我把那封', true), true);
++  assert.equal(isUnfinished('Sort the list by price.', true), false);
++
++  const notes = [];
++  const listener = new Listening({
++    screen: { heard() {} },
++    task: { fixes: { patientPause: true } },
++    send() {},
++    screenshot: () => '',
++    note: (kind, fields) => notes.push({ kind, ...fields }),
++    ask: async () => '',
++    recorded: () => [],
++    end() {},
++  });
++
++  try {
++    listener.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: 100 });
++    listener.handle({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: 900 });
++    assert.equal(notes.filter((n) => n.kind === 'speech_stopped').length, 0, 'patientPause holds speech_stopped');
++
++    // Resume speaking after 200ms (< 750ms PATIENT_PAUSE_MS) -> coalesced!
++    await new Promise((r) => setTimeout(r, 80));
++    listener.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: 1100 });
++    assert.equal(notes.filter((n) => n.kind === 'speech_started').length, 1, 'resumed speech coalesces into active turn');
++
++    listener.handle({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: 2100 });
++    await new Promise((r) => setTimeout(r, PATIENT_PAUSE_MS + 70));
++    const stops = notes.filter((n) => n.kind === 'speech_stopped');
++    assert.equal(stops.length, 1);
++    assert.equal(stops[0].ms, 2100);
++  } finally {
++    listener.stop();
++    speakerGate.reset();
++  }
++});

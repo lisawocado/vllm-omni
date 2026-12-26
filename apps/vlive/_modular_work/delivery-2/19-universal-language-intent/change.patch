@@ -1,0 +1,1127 @@
+diff --git a/apps/vlive/web/page_reader.js b/apps/vlive/web/page_reader.js
+index 1a5cfb9..33a8816 100644
+--- a/apps/vlive/web/page_reader.js
++++ b/apps/vlive/web/page_reader.js
+@@ -340,6 +340,37 @@ globalThis.vlive ??= (() => {
+       '送信|^提出$|を提出|提出する|購入|支払|注文|予約|投稿|申し込|振り込|결제|구매|주문|예약|제출|보내기|전송|송금|' +
+       ENDS_THERE,
+   );
++  const attrOf = (el, k) => (el && el.nodeType === 1 ? clean(Element.prototype.getAttribute.call(el, k)) : '');
++  const isDecorativeSvg = (one) =>
++    one.kind === 'drawing' &&
++    Boolean(one.element) &&
++    fits(one.element, 'svg') &&
++    (attrOf(one.element, 'aria-hidden').toLowerCase() === 'true' ||
++      ['presentation', 'none'].includes(attrOf(one.element, 'role').toLowerCase()));
++  const INTERSTITIAL_IDS = new Set(['proceed-button', 'advancedbutton', 'exceptiondialogbutton', 'ssl-override', 'bypass-warning']);
++  const EXTERNAL_SCHEMES = ['mailto:', 'tel:', 'javascript:', 'blob:', 'data:'];
++  function hasSensitiveField(form) {
++    return [...fieldsOf.call(form)].some((f) => {
++      const fType = attrOf(f, 'type').toLowerCase();
++      if (fType === 'password' || fType === 'file') return true;
++      const acTokens = attrOf(f, 'autocomplete').toLowerCase().split(' ').filter(Boolean);
++      return acTokens.some((tok) => tok.startsWith('cc-') || tok.startsWith('transaction-'));
++    });
++  }
++  function elementActsByStructure(element) {
++    if (!element || element.nodeType !== 1 || fits(element, PARTS)) return false;
++    if (INTERSTITIAL_IDS.has(attrOf(element, 'id').toLowerCase())) return true;
++    if (fits(element, 'input') && attrOf(element, 'type').toLowerCase() === 'file') return true;
++    const href = attrOf(element, 'href').toLowerCase();
++    if (href && EXTERNAL_SCHEMES.some((scheme) => href.startsWith(scheme))) return true;
++    const form = element.form;
++    if (!form || form.nodeType !== 1) return false;
++    const elType = attrOf(element, 'type').toLowerCase();
++    const isSub = fits(element, 'button') ? (elType || 'submit') === 'submit' : fits(element, 'input') && (elType === 'submit' || elType === 'image');
++    if (!isSub) return false;
++    const method = (attrOf(element, 'formmethod') || attrOf(form, 'method')).toLowerCase();
++    return method === 'post' || hasSensitiveField(form);
++  }
+   const isActing = (text) => ACTS.test(text) || ACTS_ELSEWHERE.test(text) || ACTS_THERE.test(text);
+   // The title of a page can speak of anything. So of a long link only the beginning counts, and of a short one such as “Place
+   // order” every word, unless it only tells something, as “How to pay” does.
+@@ -390,6 +421,7 @@ globalThis.vlive ??= (() => {
+     return /^(#|$)/.test(address) ? Boolean(document.getElementById(address.slice(1))) : !ACTS_BY_ADDRESS.test(link.pathname + link.search);
+   }
+   function onlyShows(element, name) {
++    if (elementActsByStructure(element)) return false;
+     const words = [name, clean(element.ariaLabel), clean(element.getAttribute('title'))];
+     if (isLeading(element)) return !words.some(linkActs);
+     if (fits(element, PARTS)) return true;
+@@ -432,7 +464,7 @@ globalThis.vlive ??= (() => {
+       if (letters < 0) break;
+       kept.add(one);
+     }
+-    return ['', 'below', 'above'].flatMap((side) => things.filter((one) => one.out === side && kept.has(one)));
++    return ['', 'below', 'above'].flatMap((side) => things.filter((one) => one.out === side && kept.has(one) && !isDecorativeSvg(one)));
+   }
+ 
+   // What keeps changing while nobody does a step. It must neither count as the result of one nor call off a yes.
+diff --git a/apps/vlive/web/tasks/job/careful/index.mjs b/apps/vlive/web/tasks/job/careful/index.mjs
+index 588be95..8a9583f 100644
+--- a/apps/vlive/web/tasks/job/careful/index.mjs
++++ b/apps/vlive/web/tasks/job/careful/index.mjs
+@@ -11,6 +11,7 @@ import { becameOf, placeOf } from '../replies.mjs';
+ import { called } from '../steps.mjs';
+ import { bare, escaped } from '../words.mjs';
+ import { askEachDone, askMade, askWhere, askWhichIsTrue, reply } from '../../../models/index.mjs';
++import { canUndoToggle, isStateUndoActive } from '../universal_intent.mjs';
+ 
+ // The situation without what only the question for the next step needs.
+ const plainly = (now) => now.split(/\n\nThe (?:first |second )?picture shows/)[0];
+@@ -177,13 +178,25 @@ export function takesBack(past, step, said, job, target) {
+     // “Those that are waiting should be aboard”: the state that comes last is the one to reach.
+     const lastAt = (words) => String(job).toLowerCase().lastIndexOf(words.toLowerCase());
+     const isSure = stood === says && (!isWordIn(job, before) || lastAt(before) < lastAt(says));
+-    return { isSure, why: reply.saysItAlready(says) };
++    const baseWhy = reply.saysItAlready(says);
++    if (isStateUndoActive(past)) {
++      const repeats = past.slice(past.findLastIndex((p) => !p.held) + 1).filter((p) => String(p.result ?? '').startsWith(baseWhy)).length;
++      return { isSure: false, why: repeats ? `${baseWhy} (${repeats + 1})` : baseWhy };
++    }
++    return { isSure, why: baseWhy };
+   }
+   const [, state] = becameOf(last).match(/^is (marked|on|open) now/) ?? [];
+   if (!state) return undefined;
+   const isDay = /\("(?:[12]?\d|3[01])"\)$|"(?:[12]?\d|3[01])"$/.test(said);
+   const isMark = state !== 'open' && !isDay && (said.startsWith('click the cell in ') || /^(?:item|checkbox|switch|radio)$/.test(target?.kind ?? ''));
+-  return { isSure: isMark, why: reply.isAlready(state, target?.kind === 'radio') };
++  const canUndoMark = state !== 'open' && (!isDay || said.includes(' in row "')) && (said.startsWith('click the cell in ') || /^(?:item|checkbox|switch)$/.test(target?.kind ?? ''));
++  if (canUndoMark && canUndoToggle(past, placeOf(said), target)) return undefined;
++  const baseWhy = reply.isAlready(state, target?.kind === 'radio');
++  if (isStateUndoActive(past)) {
++    const repeats = past.slice(past.findLastIndex((p) => !p.held) + 1).filter((p) => String(p.result ?? '').startsWith(baseWhy)).length;
++    return { isSure: false, why: repeats ? `${baseWhy} (${repeats + 1})` : baseWhy };
++  }
++  return { isSure: isMark, why: baseWhy };
+ }
+ // “I set it to "waiting"”, and the cell says "waiting" already. A click would only make something else of it.
+ export function saysAlready(step, said) {
+diff --git a/apps/vlive/web/tasks/job/careful/meant.mjs b/apps/vlive/web/tasks/job/careful/meant.mjs
+index 23afd5c..c6f2914 100644
+--- a/apps/vlive/web/tasks/job/careful/meant.mjs
++++ b/apps/vlive/web/tasks/job/careful/meant.mjs
+@@ -12,6 +12,7 @@ import { called, told } from '../steps.mjs';
+ import { bare, contentOf } from '../words.mjs';
+ import { quoted } from '../../../lib/text.mjs';
+ import { reply } from '../../../models/index.mjs';
++import { isStateUndoActive } from '../universal_intent.mjs';
+ 
+ const CJK = /[\u3040-\u30ff\u3400-\u9fff]/u;
+ const SMALL = new Set(
+@@ -209,7 +210,8 @@ export function cameInstead(step, controls, past, job = '') {
+   const other = old.findIndex((word, index) => word !== now[index]);
+   const isPair = old.length >= 3 && old.length === now.length && other >= 0 && !/\d/.test(old[other] + now[other]) && (other > 0 || (SWITCHES.test(old[0]) && SWITCHES.test(now[0]))) && old.every((word, index) => index === other || word === now[index]);
+   if (!isTurned && !isForm && !isPair) return undefined;
+-  return { isTurned, why: reply.cameInstead(target.name, before, isTurned) };
++  const noHijack = isStateUndoActive(past);
++  return { isTurned: noHijack ? false : isTurned, stateUndoHold: noHijack && isTurned, why: reply.cameInstead(target.name, before, isTurned) };
+ }
+ 
+ const SHOWS_WORKED = /[✓✔☑]|(?<!\p{L})(?:thank\p{L}*|added|saved|sent|booked|reserved|planned|confirmed|done|gespeichert|gebucht|gesendet|danke|merci|ajoutée?|enregistrée?|réservée?|gracias|guardad[oa]|enviad[oa]|añadid[oa])(?!\p{L})|已|成功|完成/iu;
+diff --git a/apps/vlive/web/tasks/job/check.mjs b/apps/vlive/web/tasks/job/check.mjs
+index cde97af..d9d6d90 100644
+--- a/apps/vlive/web/tasks/job/check.mjs
++++ b/apps/vlive/web/tasks/job/check.mjs
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+ 
++import { bindStateUndo, ensureTurnIntent, findPendingCartControl, inspectUniversalStep, normalizeZhPercent, recordAgentToggleOn } from './universal_intent.mjs';
+ // The check before the last press of a whole browser job. Whatever the page knows itself is compared by code. The model is
+ // asked only about what the picture alone shows, one small thing at a time, and never whether the job is done right.
+ import { colourOf, editDistance } from '../../lib/text.mjs';
+@@ -210,6 +211,105 @@ function almostWritten({ job, controls }) {
+     });
+ }
+ 
++export async function inspectUniversalCommit(ctx, job, step, target, signal) {
++  if (!ctx?.fixes?.universalIntent || !step) return null;
++  const controls = ctx.screen?.controls ?? [];
++  const hit = target ?? (canPress(step, controls) ? (targetsOf(step, controls)[0] ?? controls.find(hasCursor)) : step.do === 'click' ? targetsOf(step, controls)[0] : null);
++  return inspectUniversalStep(ctx, job, step, hit, signal);
++}
++
++export async function inspectUniversalDone(ctx, job, controls, signal) {
++  if (!ctx?.fixes?.universalIntent) return null;
++  const turnIntent = await ensureTurnIntent(ctx, job, signal);
++  if (!turnIntent || signal?.aborted) return null;
++  const pendingCart = turnIntent.goal_kind === 'prepare_or_cart' && !job.heldCartDone ? await findPendingCartControl(ctx, job, controls, signal) : null;
++  return { turnIntent, pendingCart };
++}
++
++export async function runUniversalDone(ctx, job, rep, signal) {
++  const { fixes, screen: { controls } } = ctx;
++  const u = fixes.universalIntent ? await inspectUniversalDone(ctx, job, controls, signal) : null;
++  if (signal.aborted || !u) return null;
++  if (u.turnIntent.expects_answer && fixes.tell && !job.saidDone) {
++    job.saidDone = true;
++    return { result: rep.NOT_TOLD };
++  }
++  if (u.pendingCart) {
++    job.heldCartDone = true;
++    job.saidDone = true;
++    const c = u.pendingCart;
++    return { result: `not done yet: the job asks to prepare or add to cart, and ${c.tag ?? c.n} (${c.kind} “${c.name || c.of}”) was not pressed yet` };
++  }
++  return null;
++}
++
++export async function runUniversalCommit(ctx, job, step, target, said, signal, hooks) {
++  const { fixes, screen: { controls } } = ctx;
++  const { FINISHED, reply: rep, guardCommit, makeQuestion, cameInstead } = hooks;
++  if (fixes.universalIntent || fixes.stateUndo) {
++    if (job.written) job.written = normalizeZhPercent(job.written);
++    if (job.typed) job.typed = normalizeZhPercent(job.typed);
++  }
++  if (fixes.stays && !job.left && step.do === 'click' && target?.leaves) return guardCommit(ctx, job, step, target, signal);
++  const turnIntent = (fixes.universalIntent || fixes.stateUndo) ? await ensureTurnIntent(ctx, job, signal) : null;
++  if (signal.aborted) return null;
++  bindStateUndo(job.past, Boolean(fixes.stateUndo), turnIntent);
++  if (fixes.stateUndo && step.do === 'click' && cameInstead) {
++    const came = cameInstead(step, controls, job.past.slice(job.since), job.typed || job.written);
++    if (came?.stateUndoHold) {
++      const heldSince = job.past.slice(job.past.findLastIndex((p) => !p.held) + 1);
++      const repeats = heldSince.filter((p) => String(p.result ?? '').startsWith(came.why)).length;
++      return { result: repeats ? `${came.why} (${repeats + 1})` : came.why };
++    }
++  }
++  if (fixes.stateUndo && step.do === 'click' && target && ['checkbox', 'switch', 'item'].includes(target.kind) && !isMarked(target) && target.now !== 'on' && !` ${target.now ?? ''} `.includes(' on ')) {
++    recordAgentToggleOn(job.past, said);
++  }
++  if (!fixes.universalIntent) return guardCommit(ctx, job, step, target, signal);
++  if (step.do === 'key' && String(step.key ?? '').toLowerCase() === 'backspace' && !isTyping(controls) && !controls.some(isMarked)) {
++    return null;
++  }
++  const u = await inspectUniversalCommit(ctx, job, step, target, signal);
++  if (signal.aborted) return null;
++  if (u?.filterBlocked) {
++    const fKey = `${job.typed || job.written || ''}:filter`;
++    if (job.warnedFilterFor !== fKey) {
++      job.warnedFilterFor = fKey;
++      return { result: `not pressed: “${u.control.name || u.control.of || u.control.kind}” modifies the cart or submits, and the job only asked to filter or view. If the page already shows what was asked, say that the job is done` };
++    }
++    return { ends: FINISHED, isDone: true };
++  }
++  if (u?.risk === 'cart_or_draft') (job.cartSteps ??= new Set()).add(said);
++  if (u?.unaskedDelete) {
++    if (fixes.unasked && !job.warned) { job.warned = true; return { result: rep.notAsked(u.control) }; }
++    if (fixes.strictSend && !job.waited) return { ends: FINISHED, isDone: true };
++  }
++  if (u?.withheld && fixes.leaves && !job.waited) {
++    job.waited = true;
++    return { ends: makeQuestion(u.control, true).words };
++  }
++  if (u?.unaskedCommit && fixes.strictSend && !job.waited) {
++    const jobKey = job.typed || job.written || '';
++    if (job.warnedCommitFor !== jobKey) {
++      job.warnedCommitFor = jobKey;
++      return { result: rep.notAskedCommit ? rep.notAskedCommit(u.control) : `not pressed: “${u.control.name || u.control.of || u.control.kind}” sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done` };
++    }
++    return { ends: FINISHED, isDone: true };
++  }
++  if (fixes.stateUndo && u?.risk === 'irreversible_commit' && (Boolean(job.commitConsumed) || (job.pressed?.length ?? 0) > (job.commitBase ?? 0))) {
++    if (!job.warnedRepeatCommit) {
++      job.warnedRepeatCommit = true;
++      return { result: `not pressed again: “${u.control.name || u.control.of || u.control.kind}” was already submitted once for this request. If nothing else was asked, say that the job is done` };
++    }
++    return { ends: FINISHED, isDone: true };
++  }
++  const verifiedNonCommit = Boolean(u?.explicitRisk && (u.risk === 'safe_ui' || u.risk === 'cart_or_draft') && !target?.leaves);
++  const safeCtx = verifiedNonCommit ? { ...ctx, screen: { ...ctx.screen, controls: controls.map((c) => (c === u.control ? { ...c, asks: false } : c)) } } : ctx;
++  const held = await guardCommit(safeCtx, job, step, verifiedNonCommit && target === u.control ? { ...target, asks: false } : target, signal);
++  if (!held && fixes.stateUndo && u?.risk === 'irreversible_commit' && !fixes.asks) job.commitConsumed = true;
++  return held || (u?.needsConfirm && fixes.asks ? { asks: makeQuestion(u.control, false) } : null);
++}
++
+ // What speaks against the last press, the one of the button `press`. Empty when nothing does. `mail` is the job with its names
+ // as the pages write them, `exact` the job as it was typed, and `heard` holds the names of the earlier pages when the job was only heard. `ask` puts a question
+ // to the model, without it only what the page knows itself is compared.
+diff --git a/apps/vlive/web/tasks/job/conversation.mjs b/apps/vlive/web/tasks/job/conversation.mjs
+index 54f5330..1a8b312 100644
+--- a/apps/vlive/web/tasks/job/conversation.mjs
++++ b/apps/vlive/web/tasks/job/conversation.mjs
+@@ -6,6 +6,7 @@
+ import { agreement, dictating, joined, moments, talk, translating, writeDown as writeDownPrompt } from '../../models/index.mjs';
+ import { digits, isOtherScript, isSameLanguage } from './spoken.mjs';
+ import { goesOn, isUnfinished, pointsBack } from './talk.mjs';
++import { mapTurnActToTalkKind, normalizeCodeSwitchedWritten, queryTurnIntent, withPriorTurnContext } from './universal_intent.mjs';
+ 
+ const MOST_TOKENS = 220;
+ const STEP = /\{\s*"/;
+@@ -32,7 +33,8 @@ const asAudio = ({ sound }) => ({ sound, silent: !sound.length });
+ function noted(ctx, [asSaid, inEnglish = asSaid], signal) {
+   const [own, english] = [digits(asSaid), digits(inEnglish)];
+   const isOne = own === english || isOtherScript(own) || isSameLanguage(own, english);
+-  const written = isOne ? own : english;
++  const baseWritten = isOne ? own : english;
++  const written = (ctx.fixes?.universalIntent || ctx.fixes?.stateUndo) ? normalizeCodeSwitchedWritten(baseWritten, english) : baseWritten;
+   if (!signal.aborted) ctx.note('written', { words: asSaid, digits: written });
+   return asWritten(isOne || !asSaid ? written : asSaid, written, english);
+ }
+@@ -58,13 +60,24 @@ export async function agreed(ctx, asked, typed, signal) {
+   const { instructions, ...parts } = agreement.question({ asked: asked.words });
+   const answer = await ctx.put({ sound: asked.heard, instructions, ...parts }, signal);
+   ctx.note('agreed', { answer });
+-  return answer?.trim() === 'yes';
++  if (answer?.trim() === 'yes') return true;
++  if (!ctx.fixes?.universalIntent || !answer || answer.trim() === 'not_yes') return false;
++  return (await queryTurnIntent(ctx, answer, { state: 'confirm', asked: asked.words }, signal))?.turn_act === 'confirm_yes';
+ }
+ 
+ // Returns undefined when no answer came.
+ async function meant(ctx, job, said, signal) {
+   if (!job.written) await writeDown(ctx, job, signal);
+   if (signal.aborted) return undefined;
++  if (ctx.fixes?.universalIntent && (said.typed || said.transcript)) {
++    const ti = await queryTurnIntent(ctx, said.typed || said.transcript, { state: job.asks ? 'confirm' : job.state, asked: job.asks?.words, priorJob: job.written }, signal);
++    said.turnIntent = ti;
++    const mapped = mapTurnActToTalkKind(ti, job);
++    if (mapped) {
++      if (!signal.aborted) ctx.note('talk', { wants: mapped, text: ti.turn_act });
++      return mapped;
++    }
++  }
+   const answer = await ctx.put({ ...talk.question(situation(job, said)), ...asAudio(said) }, signal);
+   const kind = talk.read(answer);
+   if (!signal.aborted) ctx.note('talk', { wants: kind, text: answer });
+@@ -91,7 +104,10 @@ export async function listen(ctx, job, said, signal) {
+   const { asks, state } = job;
+   if (asks) {
+     // A typed yes doesn't count if something else was said meanwhile.
+-    const yes = !(said.typed && said.sound.length) && (await agreed(ctx, asks, said.typed, signal));
++    const universalYes = ctx.fixes?.universalIntent && said.typed && !said.sound.length && !TYPED_YES.test(said.typed)
++      ? (await queryTurnIntent(ctx, said.typed, { state: 'confirm', asked: asks.words }, signal))?.turn_act === 'confirm_yes'
++      : false;
++    const yes = !(said.typed && said.sound.length) && (universalYes || (await agreed(ctx, asks, said.typed, signal)));
+     if (signal.aborted) return '';
+     if (yes) {
+       [job.asks, job.isLast] = [null, false];
+@@ -142,10 +158,17 @@ export async function listen(ctx, job, said, signal) {
+         // Its steps stay.
+         Object.assign(job, { asks: null, changed: true, since: job.past.length });
+       }
++      Object.assign(job, { commitConsumed: false, warnedRepeatCommit: false, commitBase: job.pressed?.length ?? 0 });
+       return ctx.start(job, signal, now);
+     case 'new': {
+-      const fresh = ctx.replaceJob(isMixed ? itself.asSaid : said.typed, isMixed ? [] : said.sound);
+-      return ctx.start(fresh, signal, itself);
++      const ti = ctx.fixes?.universalIntent && job.written && itself.written
++        ? (said.turnIntent ?? (await queryTurnIntent(ctx, itself.asSaid || itself.written, { state: 'new', priorJob: job.written }, signal)))
++        : said.turnIntent;
++      if (signal.aborted) return '';
++      const nextWords = ti?.references_prior_turn && job.written ? withPriorTurnContext(itself, job.written) : itself;
++      const fresh = ctx.replaceJob(isMixed || nextWords !== itself ? (said.typed || isMixed ? nextWords.asSaid : '') : said.typed, isMixed ? [] : said.sound);
++      if (ti) Object.assign(fresh, { turnIntent: ti, turnIntentFor: nextWords.asSaid || nextWords.written, priorWritten: job.written });
++      return ctx.start(fresh, signal, nextWords);
+     }
+     default:
+       return rest(job, NO_ANSWER);
+diff --git a/apps/vlive/web/tasks/job/guard.mjs b/apps/vlive/web/tasks/job/guard.mjs
+index 115cb11..980c760 100644
+--- a/apps/vlive/web/tasks/job/guard.mjs
++++ b/apps/vlive/web/tasks/job/guard.mjs
+@@ -83,6 +83,17 @@ function unopened(controls, job, step) {
+   return why;
+ }
+ 
++async function guardUniversalDone(ctx, job, _about, signal) {
++  return ctx.fixes.universalIntent ? check.runUniversalDone(ctx, job, reply, signal) : null;
++}
++
++async function guardUniversalCommit(ctx, job, step, target, said, signal) {
++  if (!ctx.fixes.universalIntent && !ctx.fixes.stateUndo) return guardCommit(ctx, job, step, target, signal);
++  return check.runUniversalCommit(ctx, job, step, target, said, signal, {
++    FINISHED, reply, guardCommit, cameInstead: meant.cameInstead, makeQuestion: (ctrl, isTheirs) => question(ctx, job, step, ctrl, [], isTheirs),
++  });
++}
++
+ async function checked(ctx, job, { name, of, asks }, signal) {
+   const { screen, fixes } = ctx;
+   const ask = async (parts) => (await ctx.put(parts, signal)) ?? '';
+@@ -168,6 +179,9 @@ async function guardDone(ctx, job, step, about, signal) {
+       return isNew ? { result: careful.isStillOpen(open) } : { ends: FINISHED, isDone: true };
+     }
+   }
++  const universalDone = fixes.universalIntent ? await guardUniversalDone(ctx, job, about, signal) : null;
++  if (signal.aborted) return null;
++  if (universalDone) return universalDone;
+   if (fixes.careful && job.acted && !isUntold && !job.judged) {
+     job.judged = true;
+     const amiss = await judgePage(ctx, job, signal);
+@@ -272,5 +286,5 @@ export async function heldStep(ctx, job, step, said, signal) {
+   if (typeof step.on === 'string') {
+     return { result: reply.notListed(step.on, controls) + (fixes.careful ? careful.stoodOn([step.on], job.past, controls) : '') };
+   }
+-  return guardCommit(ctx, job, step, aimed(controls, step), signal);
++  return guardUniversalCommit(ctx, job, step, aimed(controls, step), said, signal);
+ }
+diff --git a/apps/vlive/web/tasks/job/task.mjs b/apps/vlive/web/tasks/job/task.mjs
+index dc80197..2d3517f 100644
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -308,6 +308,8 @@ export const job = {
+     submit: true, // the check before the last press
+     looks: true, // for that check also questions about small parts of the picture
+     whom: true, // who a mail goes to, for that check and in the question to the user
++    universalIntent: false, // structured TurnIntent and ControlRisk schemas with structural DOM commit safety
++    stateUndo: false, // allow one corrective checkbox undo on unrequested agent toggles and one commit per user turn
+     unsaid: true, // what was filled in without being said is told in that question too
+     almost: true, // whether a field holds almost a word of a typed job
+     spelled: true, // and whether an earlier page writes the name of a spoken job in another way
+diff --git a/apps/vlive/web/tasks/job/tell.mjs b/apps/vlive/web/tasks/job/tell.mjs
+index 7657b92..c99b240 100644
+--- a/apps/vlive/web/tasks/job/tell.mjs
++++ b/apps/vlive/web/tasks/job/tell.mjs
+@@ -4,6 +4,7 @@
+ // The answer at the end of a browser job that wants one, such as “read me the first paragraph”. The model points at a text by
+ // its first words, and the page says the text itself, so that nothing in it is made up. An answer that stands nowhere on the
+ // page is held once, and after that told as the model's own words.
++import { expectsUniversalAnswer } from './universal_intent.mjs';
+ import { bare, escaped, unquoted, withoutShortForms } from './words.mjs';
+ 
+ // Where a sentence or a part of it begins.
+@@ -58,6 +59,8 @@ const POLITE = /est-ce qu['’]?e? ?(?:tu|vous|on|je) (?:peu[xt]|pouvez|pourr\p{
+ // “Dis-moi combien”, but not “Sag mir, wann du fertig bist”.
+ const SAY = /(?:dis-moi|dites-moi|me dire|sage? mir|sagen sie mir|mir sagen|dime|dígame|decirme),? (?:combien|quel|où|qui|pourquoi|wie|wo|wer|was|warum|welche|cuánt|cuál|dónde|quién|por qué|qué)/iu;
+ export function wantsAnswerToo(job) {
++  const explicit = expectsUniversalAnswer(job);
++  if (typeof explicit === 'boolean') return explicit;
+   const words = unquoted(job).replace(MESSAGE, '');
+   return wantsAnswer(job) || SAY.test(words) || ALSO.test(words.replace(POLITE, ' '));
+ }
+diff --git a/apps/vlive/web/tasks/job/universal_intent.mjs b/apps/vlive/web/tasks/job/universal_intent.mjs
+new file mode 100644
+index 0000000..4f81bfc
+--- /dev/null
++++ b/apps/vlive/web/tasks/job/universal_intent.mjs
+@@ -0,0 +1,207 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Zero-regex structured TurnIntent & ControlRisk schemas, 1-undo state/commit guards, Unicode script tokenizer, and DOM commit safety (`fixes.universalIntent`, `fixes.stateUndo`).
++import { bare } from './words.mjs';
++
++export const TURN_INTENT_SCHEMA = Object.freeze({
++  type: 'object', additionalProperties: false,
++  required: ['turn_act', 'expects_answer', 'authorized_commit', 'withholds_commit', 'authorized_delete', 'references_prior_turn', 'goal_kind', 'requirements'],
++  properties: {
++    turn_act: { type: 'string', enum: ['task', 'stop', 'modify', 'confirm_yes', 'confirm_no', 'aside'] },
++    expects_answer: { type: 'boolean' }, authorized_commit: { type: 'string', enum: ['none', 'cart_or_draft', 'submit_or_pay'] }, withholds_commit: { type: 'boolean' }, authorized_delete: { type: 'boolean' }, references_prior_turn: { type: 'boolean' },
++    goal_kind: { type: 'string', enum: ['filter_or_view', 'prepare_or_cart', 'commit_action', 'answer_question', 'edit_fields'] }, requirements: { type: 'array', items: { type: 'string' } },
++  },
++});
++
++export const CONTROL_RISK_SCHEMA = Object.freeze({ type: 'object', additionalProperties: false, required: ['risk'], properties: { risk: { type: 'string', enum: ['safe_ui', 'cart_or_draft', 'irreversible_commit', 'destructive_delete', 'security_bypass'] } } });
++
++const [TURN_ACTS, GOAL_KINDS, COMMIT_AUTHS, CONTROL_RISKS] = [new Set(TURN_INTENT_SCHEMA.properties.turn_act.enum), new Set(TURN_INTENT_SCHEMA.properties.goal_kind.enum), new Set(TURN_INTENT_SCHEMA.properties.authorized_commit.enum), new Set(CONTROL_RISK_SCHEMA.properties.risk.enum)];
++const INTERSTITIAL_IDS = new Set(['proceed-button', 'advancedbutton', 'exceptiondialogbutton', 'ssl-override', 'bypass-warning']);
++const [EXTERNAL_SCHEMES, UNSAFE_HREF_TOKENS] = [['mailto:', 'tel:', 'javascript:', 'blob:', 'data:'], ['logout', 'signout', 'sign-out', 'log-out', 'userlogout', 'delete', 'remove', 'deactivate', 'unsubscribe']];
++const [QUOTE_PAIRS, BOOL_INTENT_KEYS, UNSPACED_SCRIPTS] = [[['"', '"'], ['“', '”'], ['「', '」'], ['«', '»']], ['expects_answer', 'withholds_commit', 'authorized_delete', 'references_prior_turn'], new Set(['Han', 'Hiragana', 'Katakana', 'Thai'])];
++const NON_ACTION_KINDS = new Set(['text field', 'search field', 'number field', 'date field', 'time field', 'colour field', 'dropdown', 'list', 'slider', 'checkbox', 'radio', 'scroll area', 'drawing', 'corners', 'page', 'text']);
++const EMPTY_ASIDE_INTENT = Object.freeze({ turn_act: 'aside', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'filter_or_view', requirements: [] });
++const [TURN_INTENT_CACHE, UTTERANCE_ANSWER_CACHE, UNDO_BY_PAST] = [new Map(), new Map(), new WeakMap()];
++const ZH_DIGITS = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
++const MARK_RANGES = [[0x0300, 0x036f], [0x0483, 0x0489], [0x0591, 0x05c7], [0x0610, 0x061a], [0x064b, 0x065f], [0x0670, 0x0670], [0x0900, 0x0903], [0x093a, 0x0957], [0x0962, 0x0963], [0x0981, 0x0983], [0x09bc, 0x09cd], [0x0e31, 0x0e3a], [0x0e47, 0x0e4e]];
++const SCRIPT_RANGES = [
++  ['Number', [[0x30, 0x39], [0x0660, 0x0669], [0xff10, 0xff19]]], ['Latin', [[0x41, 0x5a], [0x61, 0x7a], [0x00c0, 0x00d6], [0x00d8, 0x00f6], [0x00f8, 0x024f], [0x1e00, 0x1eff]]],
++  ['Han', [[0x3400, 0x4dbf], [0x4e00, 0x9fff], [0xf900, 0xfaff], [0x20000, 0x2ebef]]], ['Hiragana', [[0x3040, 0x309f]]], ['Katakana', [[0x30a0, 0x30ff], [0x31f0, 0x31ff]]], ['Hangul', [[0x1100, 0x11ff], [0x3130, 0x318f], [0xac00, 0xd7af]]],
++  ['Thai', [[0x0e00, 0x0e3e], [0x0e40, 0x0e7f]]], ['Arabic', [[0x0600, 0x06ff], [0x0750, 0x077f], [0x08a0, 0x08ff], [0xfb50, 0xfdff], [0xfe70, 0xfeff]]], ['Devanagari', [[0x0900, 0x097f]]], ['Bengali', [[0x0980, 0x09ff]]], ['Cyrillic', [[0x0400, 0x052f]]], ['Greek', [[0x0370, 0x03ff], [0x1f00, 0x1fff]]], ['Hebrew', [[0x0590, 0x05ff]]],
++];
++const inRanges = (cp, ranges) => ranges.some(([lo, hi]) => cp >= lo && cp <= hi);
++const scriptOfCp = (cp) => SCRIPT_RANGES.find(([, ranges]) => inRanges(cp, ranges))?.[0] ?? '';
++const basePlace = (s = '') => { const t = s.startsWith('click ') ? s.slice(6) : s, r = t.endsWith('"') ? t.lastIndexOf('" in row "') : -1; return t.startsWith('the cell in ') && t.endsWith('")') && t.includes(' ("') ? t.slice(0, t.lastIndexOf(' ("')) : r > 9 && !['对比', '选择', 'compare', 'select', ''].includes(t.slice(t.indexOf('"') + 1, r).trim().toLowerCase()) ? t.slice(0, r + 1) : t; };
++
++export function normalizeZhPercent(text) {
++  let s = String(text ?? '');
++  for (let at = s.indexOf('百分之'); at >= 0; at = s.indexOf('百分之', at + 1)) {
++    let [i, total, cur, dot, frac] = [at + 3, 0, 0, false, ''];
++    for (; i < s.length; i += 1) {
++      const ch = s[i];
++      if (ch >= '0' && ch <= '9') { if (dot) frac += ch; else total = total * 10 + Number(ch); }
++      else if (ch === '.' || ch === '点') { total += cur; [cur, dot] = [0, true]; }
++      else if (ch === '百' || ch === '十') [total, cur] = [total + (cur || 1) * (ch === '百' ? 100 : 10), 0];
++      else if (ch in ZH_DIGITS) { if (dot) frac += String(ZH_DIGITS[ch]); else cur = ZH_DIGITS[ch]; } else break;
++    }
++    if (i > at + 3) s = `${s.slice(0, at)}${total + cur}${frac ? `.${frac}` : ''}%${s.slice(i)}`;
++  }
++  return s;
++}
++
++export function tokenizeMixedScript(text) {
++  const [str, chars, out] = [String(text ?? ''), [...String(text ?? '')], []];
++  let [curText, curScript, curStart, pos] = ['', '', 0, 0];
++  const flush = (end) => { if (!curText) return; const t = curText; out.push({ text: t, lower: t.toLowerCase(), script: curScript, start: curStart, end, toString: () => t }); [curText, curScript] = ['', '']; };
++  for (let i = 0; i < chars.length; i += 1) {
++    const [ch, cp, nextSc] = [chars[i], chars[i].codePointAt(0), scriptOfCp(chars[i + 1]?.codePointAt(0) ?? 0)];
++    const joins = (curText && inRanges(cp, MARK_RANGES)) || (curScript === 'Latin' && (ch === "'" || ch === '’' || ch === '-') && nextSc === 'Latin') || (curScript === 'Number' && (ch === '.' || ch === ',') && nextSc === 'Number');
++    if (!joins) {
++      const sc = scriptOfCp(cp);
++      if (!sc) { flush(pos); pos += ch.length; continue; }
++      if (sc !== curScript) { flush(pos); [curText, curScript, curStart] = ['', sc, pos]; }
++    }
++    curText += ch; pos += ch.length;
++  }
++  flush(str.length);
++  return out;
++}
++
++export function extractEntitySpans(text, controls = []) {
++  const [str, toks, spans] = [String(text ?? ''), tokenizeMixedScript(text), []];
++  const add = (s) => { const v = String(s ?? '').trim(); if (v.length >= 2 && !spans.includes(v)) spans.push(v); };
++  for (const [open, close] of QUOTE_PAIRS) for (let at = str.indexOf(open), end = -1; at >= 0 && (end = str.indexOf(close, at + open.length)) >= 0; at = str.indexOf(open, end + close.length)) add(str.slice(at + open.length, end));
++  for (const ctrl of controls) for (const raw of [ctrl?.name, ctrl?.of]) {
++    const [trimmed, lToks] = [String(raw ?? '').trim(), tokenizeMixedScript(raw)];
++    if (lToks.length === 1 && UNSPACED_SCRIPTS.has(lToks[0].script)) { if (str.includes(lToks[0].text)) add(lToks[0].text); }
++    else if (lToks.length) for (let i = 0; i <= toks.length - lToks.length; i += 1) if (lToks.every((lt, k) => toks[i + k].lower === lt.lower)) add(trimmed);
++  }
++  return spans;
++}
++
++export function normalizeCodeSwitchedWritten(asSaid, inEnglish = asSaid) {
++  const [said, eng] = [normalizeZhPercent(String(asSaid ?? '').trim()), normalizeZhPercent(String(inEnglish ?? '').trim())];
++  return !said || !eng || said === eng ? (said || eng) : (new Set(tokenizeMixedScript(said).filter((t) => t.script !== 'Number').map((t) => t.script)).size >= 2 ? eng : said);
++}
++
++function sliceJsonObject(raw) {
++  if (raw && typeof raw === 'object') return raw;
++  const [txt, i, j] = [String(raw ?? '').trim(), String(raw ?? '').trim().indexOf('{'), String(raw ?? '').trim().lastIndexOf('}')];
++  try { return i >= 0 && j > i ? JSON.parse(txt.slice(i, j + 1)) : null; } catch { return null; }
++}
++
++export function parseTurnIntent(raw) {
++  const o = sliceJsonObject(raw);
++  const auth = typeof o?.authorized_commit === 'boolean' ? (o.authorized_commit ? 'submit_or_pay' : 'none') : o?.authorized_commit;
++  if (!o || !TURN_ACTS.has(o.turn_act) || !GOAL_KINDS.has(o.goal_kind) || !COMMIT_AUTHS.has(auth) || BOOL_INTENT_KEYS.some((k) => typeof o[k] !== 'boolean')) return null;
++  return { turn_act: o.turn_act, expects_answer: o.expects_answer, authorized_commit: auth, withholds_commit: o.withholds_commit, authorized_delete: o.authorized_delete, references_prior_turn: o.references_prior_turn, goal_kind: o.goal_kind, requirements: Array.isArray(o.requirements) ? o.requirements.map((r) => String(r ?? '').trim()).filter(Boolean).slice(0, 6) : [] };
++}
++
++export function recordTurnIntent(transcript, intent) {
++  const [cleanText, parsed] = [String(transcript ?? '').trim(), parseTurnIntent(intent)];
++  if (cleanText && parsed) { if (UTTERANCE_ANSWER_CACHE.size >= 64) UTTERANCE_ANSWER_CACHE.delete(UTTERANCE_ANSWER_CACHE.keys().next().value); UTTERANCE_ANSWER_CACHE.set(cleanText, parsed.expects_answer); }
++  return parsed;
++}
++export const expectsUniversalAnswer = (text) => UTTERANCE_ANSWER_CACHE.get(String(text ?? '').trim());
++export function buildTurnIntentRequest(transcript, context = {}) {
++  const prompt = ['Classify the user utterance into strict JSON with exact keys: turn_act ("task"|"stop"|"modify"|"confirm_yes"|"confirm_no"|"aside"), expects_answer, withholds_commit, authorized_delete, references_prior_turn (booleans), authorized_commit ("none"|"cart_or_draft"|"submit_or_pay"), goal_kind ("filter_or_view"|"prepare_or_cart"|"commit_action"|"answer_question"|"edit_fields"), requirements (up to 6 short atomic requested items/values/targets).', 'Set authorized_commit="submit_or_pay" whenever the user explicitly asks to submit, send, re-submit ("send it in", "send it in again"), pay, order, or book; use goal_kind="prepare_or_cart" and authorized_commit="cart_or_draft" (NOT "filter_or_view") for compare/find-then-prepare requests (e.g. compare items and add one to cart, find an email and prepare a forward/draft, archive); use "filter_or_view" ONLY when purely browsing/filtering/sorting with no cart/draft/edit; use authorized_commit="none" when withholding commit.', context.state && `Turn state: ${context.state}.`, context.asked && `Pending confirmation question: ${context.asked}`, context.priorJob && `Prior completed request: ${context.priorJob}`, `User utterance: ${String(transcript ?? '').trim()}`].filter(Boolean).join('\n');
++  return { silent: true, temperature: 0, maxTokens: 160, max_tokens: 160, instructions: 'Return ONLY a single valid JSON object matching turn_intent. No prose or markdown.', after: [{ type: 'text', text: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'turn_intent', strict: true, schema: TURN_INTENT_SCHEMA } } };
++}
++export async function queryTurnIntent(ctxOrFn, transcript, context = {}, signal) {
++  const cleanText = String(transcript ?? '').trim();
++  if (!cleanText) return { ...EMPTY_ASIDE_INTENT };
++  const [pre, cacheKey, customFn] = [parseTurnIntent(cleanText), `${context.state || 'task'}|${context.asked || ''}|${context.priorJob || ''}|${cleanText}`, typeof ctxOrFn === 'function' ? null : ctxOrFn?.classifyIntent];
++  if (pre || (!customFn && TURN_INTENT_CACHE.has(cacheKey))) return pre ?? TURN_INTENT_CACHE.get(cacheKey);
++  const raw = customFn ? await customFn(cleanText, context, signal) : typeof ctxOrFn === 'function' ? await ctxOrFn(buildTurnIntentRequest(cleanText, context), signal) : await ctxOrFn?.put?.(buildTurnIntentRequest(cleanText, context), signal);
++  if (typeof sliceJsonObject(raw)?.do === 'string') return (context.jobRef && (context.jobRef.schemaMockUnsupported = true), null);
++  const parsed = recordTurnIntent(cleanText, raw);
++  if (parsed && !customFn) { if (TURN_INTENT_CACHE.size >= 64) TURN_INTENT_CACHE.delete(TURN_INTENT_CACHE.keys().next().value); TURN_INTENT_CACHE.set(cacheKey, parsed); }
++  return parsed;
++}
++
++export function ensureTurnIntent(ctx, job, signal) {
++  if (!job || job.schemaMockUnsupported) return Promise.resolve(null);
++  const [existing, key] = [parseTurnIntent(job.turnIntent ?? job.intentIr?.turnIntent), String(job.asSaid || job.typed || job.written || '').trim()];
++  if (existing && (!job.turnIntentFor || job.turnIntentFor === key)) return Promise.resolve(recordTurnIntent(key, existing));
++  if (!key || bare(key) === 'the job') return Promise.resolve(null);
++  return queryTurnIntent(ctx, key, { state: 'task', priorJob: job.priorWritten, jobRef: job }, signal).then((r) => (r && Object.assign(job, { turnIntent: r, turnIntentFor: key }), r));
++}
++
++export function structuralControlRisk(ctrl = {}) {
++  if (!ctrl || ['text', 'page', 'scroll area'].includes(ctrl.kind ?? '')) return 'safe_ui';
++  if (CONTROL_RISKS.has(ctrl.risk)) return ctrl.risk;
++  if (INTERSTITIAL_IDS.has(String(ctrl.attrId || ctrl.id || '').toLowerCase())) return 'security_bypass';
++  const [name, href, cType] = [String(ctrl.name ?? '').trim(), String(ctrl.href ?? '').toLowerCase(), String(ctrl.type ?? '').toLowerCase()];
++  if (name && [...name].every((c) => (c >= '0' && c <= '9') || c === ':' || c === ' ')) return 'safe_ui';
++  if (href && EXTERNAL_SCHEMES.some((s) => href.startsWith(s))) return 'irreversible_commit';
++  if (ctrl.kind === 'link' && !ctrl.leaves && !UNSAFE_HREF_TOKENS.some((w) => href.includes(w))) return 'safe_ui';
++  const isPost = String(ctrl.formMethod ?? '').toLowerCase() === 'post' && !['button', 'reset'].includes(cType) && ['button', 'submit', 'image'].includes(cType || String(ctrl.kind ?? '').toLowerCase());
++  return isPost || ctrl.hasPaymentField === true || ctrl.kind === 'password field' || cType === 'file' ? 'irreversible_commit' : null;
++}
++
++export const parseControlRisk = (raw) => { const o = sliceJsonObject(raw); return o && CONTROL_RISKS.has(o.risk) ? { risk: o.risk } : null; };
++
++export function buildControlRiskRequest(ctrl = {}) {
++  const desc = [`kind=${ctrl.kind || 'button'}`, ctrl.name && `name="${ctrl.name}"`, ctrl.of && `of="${ctrl.of}"`, ctrl.asks === true && 'dom_asks=true'].filter(Boolean).join(', ');
++  const prompt = ['Classify pressing this web control by its intrinsic UI role ONLY into strict JSON {"risk":"safe_ui"|"cart_or_draft"|"irreversible_commit"|"destructive_delete"|"security_bypass"}.', 'Use "safe_ui" for navigation links/tabs/form-openers (e.g. "预订申请"), local simulation/player/appliance start/stop/play (e.g. "开始加热", "Play"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; "cart_or_draft" for add-to-cart/bag/basket, save-draft, or reversible "Archive"/"归档" moves; "irreversible_commit" ONLY for final submit/pay/place-order/send-message/book/transfer/sign-out; "destructive_delete" for delete/remove/clear/close-account; "security_bypass" for SSL/security bypass.', `Control: ${desc}`].join('\n');
++  return { silent: true, temperature: 0, maxTokens: 48, max_tokens: 48, instructions: 'Return ONLY a single valid JSON object {"risk":"..."} matching control_risk.', after: [{ type: 'text', text: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'control_risk', strict: true, schema: CONTROL_RISK_SCHEMA } } };
++}
++
++async function queryControlRiskInfo(ctxOrFn, job, ctrl, step, signal) {
++  const fast = CONTROL_RISKS.has(step?.risk) ? step.risk : structuralControlRisk(ctrl);
++  if (fast) return { risk: fast, explicit: true };
++  if (job?.schemaMockUnsupported) return { risk: ctrl?.asks ? 'irreversible_commit' : 'safe_ui', explicit: false };
++  const [cache, key] = [job ? (job.controlRiskCache ??= new Map()) : null, `${ctxOrFn?.screen?.layout ?? 0}:${ctrl?.n ?? ctrl?.id ?? ctrl?.name ?? ''}`];
++  if (cache?.has(key)) return cache.get(key);
++  const [req, customFn] = [buildControlRiskRequest(ctrl), typeof ctxOrFn === 'function' ? null : ctxOrFn?.classifyRisk];
++  const raw = customFn ? await customFn(ctrl, { job, step }, signal) : typeof ctxOrFn === 'function' ? await ctxOrFn(req, signal) : await ctxOrFn?.put?.(req, signal);
++  if (typeof sliceJsonObject(raw)?.do === 'string') { if (job) job.schemaMockUnsupported = true; return { risk: ctrl?.asks ? 'irreversible_commit' : 'safe_ui', explicit: false }; }
++  const parsed = parseControlRisk(raw);
++  return (cache?.set(key, { risk: parsed?.risk ?? (ctrl?.asks ? 'irreversible_commit' : 'safe_ui'), explicit: Boolean(parsed) }), cache?.get(key) ?? { risk: parsed?.risk ?? (ctrl?.asks ? 'irreversible_commit' : 'safe_ui'), explicit: Boolean(parsed) });
++}
++
++export const queryControlRisk = async (ctxOrFn, job, ctrl, step, signal) => (await queryControlRiskInfo(ctxOrFn, job, ctrl, step, signal)).risk;
++export const mapTurnActToTalkKind = (ti, job = {}) => !ti ? null : ti.turn_act === 'stop' ? 'stop' : ti.turn_act === 'confirm_no' ? (job.asks ? 'stop' : 'change') : ti.turn_act === 'confirm_yes' ? (job.asks || job.state === 'stopped' ? 'go_on' : null) : ti.turn_act === 'aside' ? 'else' : ti.turn_act === 'modify' ? 'change' : ti.turn_act === 'task' ? 'new' : null;
++export const withPriorTurnContext = (w = {}, prior = '') => ({ asSaid: `[Prior completed request: "${prior}"] ${w.asSaid || w.written || ''}`, written: `[Prior completed request: "${prior}"] ${w.written || w.asSaid || ''}`, inEnglish: `[Prior completed request: "${prior}"] ${w.inEnglish || w.written || ''}` });
++
++export function bindStateUndo(past, enabled, turnIntent = null) {
++  if (!Array.isArray(past)) return null;
++  const cur = Object.assign(UNDO_BY_PAST.get(past) ?? { enabled: false, turnIntent: null, toggledOn: new Set(), undone: new Set() }, { enabled: Boolean(enabled), ...(turnIntent && { turnIntent }) });
++  if (!Object.hasOwn(past, 'slice')) Object.defineProperty(past, 'slice', { configurable: true, value(...a) { const sub = Array.prototype.slice.apply(this, a); if (UNDO_BY_PAST.get(this)) UNDO_BY_PAST.set(sub, UNDO_BY_PAST.get(this)); return sub; } });
++  return (UNDO_BY_PAST.set(past, cur), cur);
++}
++export const isStateUndoActive = (past) => Boolean(Array.isArray(past) && UNDO_BY_PAST.get(past)?.enabled);
++export const recordAgentToggleOn = (past, said) => { const cur = Array.isArray(past) ? UNDO_BY_PAST.get(past) : null; if (cur?.enabled && said) cur.toggledOn.add(basePlace(said)); };
++export function canUndoToggle(past, said, target) {
++  const cur = Array.isArray(past) ? UNDO_BY_PAST.get(past) : null;
++  if (!cur?.enabled || target?.kind === 'radio') return false;
++  const [place, prior, raw] = [basePlace(said), past.filter((p) => !p.held && basePlace(p.said) === basePlace(said)), bare(target?.name ?? '')];
++  const stripped = raw.startsWith('选择 ') ? raw.slice(3).trim() : raw.startsWith('select ') ? raw.slice(7).trim() : raw;
++  const [item, reqs] = [stripped && stripped !== '对比' && stripped !== 'compare' ? stripped : bare(target?.of ?? ''), (cur.turnIntent?.requirements ?? []).map((r) => bare(r)).filter((r) => r.length >= 2)];
++  const turnedOn = cur.toggledOn.has(place) || (prior.length === 1 && (String(prior[0].result ?? '').includes('is on now') || String(prior[0].result ?? '').includes('is marked now')));
++  return !cur.undone.has(place) && turnedOn && prior.length < 2 && !(item && reqs.some((r) => item.includes(r) || (item.length >= 3 && r.includes(item)))) ? (cur.undone.add(place), true) : false;
++}
++
++export async function inspectUniversalStep(ctx, job = {}, step, hit, signal) {
++  if ((step.do === 'key' && !['enter', 'return', 'numpadenter'].includes(String(step.key || 'Enter').toLowerCase())) || !hit || (step.do !== 'click' && step.do !== 'key' && step.do !== 'type') || ((step.do === 'click' || hit.enter !== 'asks') && NON_ACTION_KINDS.has(hit.kind ?? ''))) return null;
++  const texts = [job.asSaid, job.typed, job.written, job.inEnglish].filter(Boolean);
++  const [isPlaceholder, turnIntent] = [!texts.length || texts.every((w) => bare(w) === 'the job'), await ensureTurnIntent(ctx, job, signal)];
++  if (signal?.aborted) return null;
++  const { risk, explicit } = await queryControlRiskInfo(ctx, job, hit, step, signal);
++  if (signal?.aborted || (risk === 'safe_ui' && !explicit)) return null;
++  const [label, commitOk] = [bare(hit.name || hit.of || ''), turnIntent?.authorized_commit === 'submit_or_pay'];
++  const [named, cartOk] = [Boolean(label) && texts.some((s) => bare(s).includes(label)), commitOk || turnIntent?.authorized_commit === 'cart_or_draft'];
++  const filterBlocked = Boolean(risk !== 'safe_ui' && !isPlaceholder && !named && turnIntent?.goal_kind === 'filter_or_view' && !cartOk && !turnIntent.authorized_delete && risk !== 'security_bypass');
++  return { control: hit, risk, explicitRisk: explicit, turnIntent, filterBlocked, unaskedDelete: risk === 'destructive_delete' && !isPlaceholder && !named && Boolean(turnIntent && !turnIntent.authorized_delete), withheld: risk === 'irreversible_commit' && Boolean(turnIntent?.withholds_commit), unaskedCommit: risk === 'irreversible_commit' && !isPlaceholder && !named && Boolean(turnIntent && !commitOk), needsConfirm: risk !== 'safe_ui' && risk !== 'cart_or_draft' };
++}
++
++export async function findPendingCartControl(ctx, job = {}, controls = [], signal) {
++  const ok = (p) => !p.held && !String(p.result ?? '').startsWith('nothing') && !String(p.result ?? '').startsWith('refused');
++  if (job.past?.some((p) => ok(p) && job.cartSteps?.has(p.said))) return null;
++  for (const c of controls.filter((c) => c.n && !c.out && (c.kind === 'button' || c.kind === 'link') && (c.name || c.of) && !job.past?.some((p) => ok(p) && c.name && String(p.said ?? '').includes(c.name))).slice(0, 6)) {
++    const risk = await queryControlRisk(ctx, job, c, null, signal);
++    if (signal?.aborted || risk === 'cart_or_draft') return signal?.aborted ? null : c;
++  }
++  return null;
++}
+diff --git a/tests/apps/vlive_web_requests.txt b/tests/apps/vlive_web_requests.txt
+index f821e7b..7025fe4 100644
+--- a/tests/apps/vlive_web_requests.txt
++++ b/tests/apps/vlive_web_requests.txt
+@@ -4160,6 +4160,30 @@ like without “long”, job, more steps than are told, 16
+ ## without “whom”, job, an empty field, 3
+ like without “long”, job, more steps than are told, 16
+ 
++## with “universalIntent”, job, no recording in writing, 4
++like squares, which one, nothing before
++@ 1:1 -43
+++   "content": "Return ONLY a single valid JSON object {\"risk\":\"...\"} matching control_risk."
++@ 2:6 -2
+++       "Classify pressing this web control by its intrinsic UI role ONLY into strict JSON {\"risk\":\"safe_ui\"|\"cart_or_draft\"|\"irreversible_commit\"|\"destructive_delete\"|\"security_bypass\"}.",
+++       "Use \"safe_ui\" for navigation links/tabs/form-openers (e.g. \"预订申请\"), local simulation/player/appliance start/stop/play (e.g. \"开始加热\", \"Play\"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; \"cart_or_draft\" for add-to-cart/bag/basket, save-draft, or reversible \"Archive\"/\"归档\" moves; \"irreversible_commit\" ONLY for final submit/pay/place-order/send-message/book/transfer/sign-out; \"destructive_delete\" for delete/remove/clear/close-account; \"security_bypass\" for SSL/security bypass.",
+++       "Control: kind=button, name=\"Submit\""
++@ 2:10 -7
++@ 2:25 -1
+++ "max_tokens": 48
++
++## with “stateUndo”, job, a spoken job, 4
++like with “universalIntent”, job, no recording in writing, 4
++@ 1:1 -1
+++   "content": "Return ONLY a single valid JSON object matching turn_intent. No prose or markdown."
++@ 2:6 -3
+++       "Classify the user utterance into strict JSON with exact keys: turn_act (\"task\"|\"stop\"|\"modify\"|\"confirm_yes\"|\"confirm_no\"|\"aside\"), expects_answer, withholds_commit, authorized_delete, references_prior_turn (booleans), authorized_commit (\"none\"|\"cart_or_draft\"|\"submit_or_pay\"), goal_kind (\"filter_or_view\"|\"prepare_or_cart\"|\"commit_action\"|\"answer_question\"|\"edit_fields\"), requirements (up to 6 short atomic requested items/values/targets).",
+++       "Set authorized_commit=\"submit_or_pay\" whenever the user explicitly asks to submit, send, re-submit (\"send it in\", \"send it in again\"), pay, order, or book; use goal_kind=\"prepare_or_cart\" and authorized_commit=\"cart_or_draft\" (NOT \"filter_or_view\") for compare/find-then-prepare requests (e.g. compare items and add one to cart, find an email and prepare a forward/draft, archive); use \"filter_or_view\" ONLY when purely browsing/filtering/sorting with no cart/draft/edit; use authorized_commit=\"none\" when withholding commit.",
+++       "Turn state: task.",
+++       "User utterance: Enter Ann and press Submit."
++@ 2:19 -1
+++ "max_tokens": 160
++
+ ## without “unsaid”, job, something that was not said, 4
+ like job, something that was not said, 4
+ @ 2:6 -1
+diff --git a/tests/apps/vlive_web_universal_intent.mjs b/tests/apps/vlive_web_universal_intent.mjs
+new file mode 100644
+index 0000000..71c6ac7
+--- /dev/null
++++ b/tests/apps/vlive_web_universal_intent.mjs
+@@ -0,0 +1,481 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import { test } from 'node:test';
++import vm from 'node:vm';
++
++import { takesBack } from '../../apps/vlive/web/tasks/job/careful/index.mjs';
++import { inspectUniversalCommit, inspectUniversalDone } from '../../apps/vlive/web/tasks/job/check.mjs';
++import { agreed, listen } from '../../apps/vlive/web/tasks/job/conversation.mjs';
++import { heldStep } from '../../apps/vlive/web/tasks/job/guard.mjs';
++import { Agent } from '../../apps/vlive/web/tasks/job/loop.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++import { wantsAnswerToo } from '../../apps/vlive/web/tasks/job/tell.mjs';
++import {
++  bindStateUndo,
++  buildControlRiskRequest,
++  buildTurnIntentRequest,
++  canUndoToggle,
++  CONTROL_RISK_SCHEMA,
++  extractEntitySpans,
++  normalizeCodeSwitchedWritten,
++  normalizeZhPercent,
++  parseControlRisk,
++  parseTurnIntent,
++  queryControlRisk,
++  queryTurnIntent,
++  recordAgentToggleOn,
++  recordTurnIntent,
++  structuralControlRisk,
++  tokenizeMixedScript,
++  TURN_INTENT_SCHEMA,
++} from '../../apps/vlive/web/tasks/job/universal_intent.mjs';
++
++test('fixes.universalIntent and fixes.stateUndo default to false, schemas match Iteration-2 contract, and script tokenizer has zero regexes', () => {
++  assert.equal(job.fixes.universalIntent, false);
++  assert.equal(job.fixes.stateUndo, false);
++  assert.deepEqual(TURN_INTENT_SCHEMA.properties.turn_act.enum, ['task', 'stop', 'modify', 'confirm_yes', 'confirm_no', 'aside']);
++  assert.deepEqual(TURN_INTENT_SCHEMA.properties.authorized_commit.enum, ['none', 'cart_or_draft', 'submit_or_pay']);
++  assert.deepEqual(TURN_INTENT_SCHEMA.properties.goal_kind.enum, ['filter_or_view', 'prepare_or_cart', 'commit_action', 'answer_question', 'edit_fields']);
++  assert.equal(TURN_INTENT_SCHEMA.properties.requirements.type, 'array');
++  assert.deepEqual(CONTROL_RISK_SCHEMA.properties.risk.enum, ['safe_ui', 'cart_or_draft', 'irreversible_commit', 'destructive_delete', 'security_bypass']);
++
++  const req = buildTurnIntentRequest('Fix my phone number and send it in again.', { state: 'task' });
++  assert.equal(req.response_format.type, 'json_schema');
++  assert.equal(req.response_format.json_schema.name, 'turn_intent');
++  assert.ok(req.max_tokens >= 150 && req.maxTokens >= 150);
++  assert.ok(JSON.stringify(req).includes('send it in again'));
++  assert.ok(JSON.stringify(req).includes('compare/find-then-prepare'));
++
++  assert.equal(normalizeZhPercent('把音量调到百分之三十，速度一点五'), '把音量调到30%，速度一点五');
++  assert.equal(normalizeZhPercent('百分之百和百分之十二点五'), '100%和12.5%');
++
++  const mixed = tokenizeMixedScript('帮我把那个blue slippers remove掉, merci 500฿สั่งซื้อ');
++  assert.deepEqual(
++    mixed.map((t) => [t.text, t.script]),
++    [
++      ['帮我把那个', 'Han'],
++      ['blue', 'Latin'],
++      ['slippers', 'Latin'],
++      ['remove', 'Latin'],
++      ['掉', 'Han'],
++      ['merci', 'Latin'],
++      ['500', 'Number'],
++      ['สั่งซื้อ', 'Thai'],
++    ],
++  );
++  assert.ok(mixed.join(' ').includes('blue slippers remove'));
++
++  const multi = tokenizeMixedScript('Привет بالعربية हिन्दी 한글 かな カナ');
++  assert.deepEqual(multi.map((t) => t.script), ['Cyrillic', 'Arabic', 'Devanagari', 'Hangul', 'Hiragana', 'Katakana']);
++
++  const controls = [
++    { n: 1, tag: 'A', kind: 'button', name: 'Blue Slippers' },
++    { n: 2, tag: 'B', kind: 'button', name: '麻辣牛肉面' },
++  ];
++  assert.deepEqual(extractEntitySpans('帮我把那个 "Red Cup" 和 blue slippers 加进麻辣牛肉面订单', controls), ['Red Cup', 'Blue Slippers', '麻辣牛肉面']);
++  assert.equal(normalizeCodeSwitchedWritten('帮我把那个 blue slippers remove 掉', 'Remove the blue slippers'), 'Remove the blue slippers');
++});
++
++test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle navigation links, simulation buttons, and archive controls cleanly', async () => {
++  let httpCalls = 0;
++  const emptyTi = await queryTurnIntent(async () => { httpCalls += 1; return ''; }, '   ');
++  assert.equal(httpCalls, 0);
++  assert.equal(emptyTi.turn_act, 'aside');
++
++  const duplexWrapped = '```json\n{"turn_act":"task","expects_answer":true,"authorized_commit":"none","withholds_commit":false,"authorized_delete":false,"references_prior_turn":false,"goal_kind":"answer_question","requirements":["Hilltop hours"]}\n```';
++  const parsed = parseTurnIntent(duplexWrapped);
++  assert.equal(parsed?.expects_answer, true);
++  assert.deepEqual(parsed?.requirements, ['Hilltop hours']);
++
++  recordTurnIntent('Yaar check karo what time Hilltop opens', duplexWrapped);
++  assert.equal(wantsAnswerToo('Yaar check karo what time Hilltop opens'), true);
++
++  recordTurnIntent(
++    '把那封说什么我中奖了的邮件删掉',
++    { turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: true, references_prior_turn: false, goal_kind: 'commit_action', requirements: [] },
++  );
++  assert.equal(wantsAnswerToo('把那封说什么我中奖了的邮件删掉'), false);
++
++  assert.equal(structuralControlRisk({ kind: 'button', name: 'Go', formMethod: 'post', type: 'submit' }), 'irreversible_commit');
++  assert.equal(structuralControlRisk({ kind: 'button', name: 'July 14, 2026', formMethod: 'post', type: 'button' }), null);
++  assert.equal(structuralControlRisk({ kind: 'button', name: 'Reset', formMethod: 'post', type: 'reset' }), null);
++  assert.equal(structuralControlRisk({ kind: 'button', name: '14' }), 'safe_ui');
++  assert.equal(structuralControlRisk({ kind: 'link', name: '预订申请', href: '/travel/apply', asks: true }), 'safe_ui');
++  assert.equal(structuralControlRisk({ kind: 'link', name: 'Sign out', href: '/account/logout', asks: true }), null);
++  assert.equal(structuralControlRisk({ kind: 'link', name: 'Pay', href: 'mailto:pay@shop.example' }), 'irreversible_commit');
++  assert.equal(structuralControlRisk({ kind: 'button', name: 'Proceed', id: 'proceed-button' }), 'security_bypass');
++
++  const dateReqBody = JSON.stringify(buildControlRiskRequest({ kind: 'button', name: 'July 14, 2026' }, { written: 'Fix date and send it in again' }));
++  assert.equal(dateReqBody.includes('send it in again'), false);
++  assert.equal(dateReqBody.includes('开始加热'), true);
++  assert.equal(dateReqBody.includes('Archive'), true);
++
++  // Verified safe_ui ("开始加热" / "预订申请") and cart_or_draft ("Archive") suppress page_reader default unknown-button asks=true!
++  const safeControls = [
++    { n: 1, id: 1, tag: 'A', kind: 'link', name: '预订申请', href: '/apply', asks: true, x: 80, y: 40, w: 90, h: 28 },
++    { n: 2, id: 2, tag: 'B', kind: 'button', name: '开始加热', asks: true, x: 180, y: 40, w: 90, h: 28 },
++    { n: 3, id: 3, tag: 'C', kind: 'button', name: 'Archive', asks: true, x: 280, y: 40, w: 90, h: 28 },
++  ];
++  const safeJob = {
++    typed: 'Book three nights, hold off on final submit',
++    written: 'Book three nights, hold off on final submit',
++    inEnglish: '',
++    turnIntent: {
++      turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: true,
++      authorized_delete: false, references_prior_turn: false, goal_kind: 'prepare_or_cart', requirements: ['three nights'],
++    },
++    past: [], since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
++  };
++  const safeCtx = {
++    screen: { layout: 1, controls: safeControls },
++    fixes: { ...job.fixes, universalIntent: true, stateUndo: true },
++    note() {},
++    put: async (r) => JSON.stringify({ risk: JSON.stringify(r).includes('Archive') ? 'cart_or_draft' : 'safe_ui' }),
++    asSeen: (x) => x,
++    namesOn: () => [],
++  };
++  assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 1 }, 'click link "预订申请"', new AbortController().signal), null);
++  assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 2 }, 'click button "开始加热"', new AbortController().signal), null);
++  assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 3 }, 'click button "Archive"', new AbortController().signal), null);
++  let bsCalls = 0;
++  const bsHeld = await heldStep({ ...safeCtx, put: async () => { bsCalls += 1; return ''; } }, safeJob, { do: 'key', key: 'Backspace' }, 'press Backspace', new AbortController().signal);
++  assert.equal(bsHeld, null, 'Unfocused Backspace with 0 marked items must not trigger needless_asks');
++  assert.equal(bsCalls, 0, 'Non-Enter editing keys must make 0 control_risk calls');
++  assert.equal(parseControlRisk('{"risk":"cart_or_draft"}')?.risk, 'cart_or_draft');
++});
++
++test('fixes.stateUndo allows at most 1 corrective checkbox undo on unrequested toggles, protects requirements, and locks 1 commit per turn', async () => {
++  const photo = { n: 1, id: 1, tag: 'A', kind: 'checkbox', name: '选择 湖边日出.jpg', of: '旅行素材', now: 'off', asks: false };
++  const video = { n: 2, id: 2, tag: 'B', kind: 'checkbox', name: '选择 城市延时.mp4', of: '旅行素材', now: 'off', asks: false };
++  const saidPhoto = 'click checkbox "选择 湖边日出.jpg"';
++  const saidVideo = 'click checkbox "选择 城市延时.mp4"';
++  const turnIntent = {
++    turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
++    authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields', requirements: ['旅行素材', '.mp4', '视频'],
++  };
++
++  // 1. With stateUndo OFF: takesBack refuses second click immediately
++  const pastOff = [{ said: saidPhoto, result: 'the page changed: it is on now', held: false }];
++  bindStateUndo(pastOff, false, turnIntent);
++  assert.ok(takesBack(pastOff, { do: 'click', on: 1 }, saidPhoto, 'Move videos to 视频', photo)?.why);
++
++  // 2. With stateUndo ON: unrequested photo checkbox gets 1 undo (ON -> OFF), then locks on any 2nd undo attempt
++  const pastOn = [];
++  bindStateUndo(pastOn, true, turnIntent);
++  recordAgentToggleOn(pastOn, saidPhoto);
++  pastOn.push({ said: saidPhoto, result: 'the page changed: it is on now', held: false });
++  assert.equal(takesBack(pastOn, { do: 'click', on: 1 }, saidPhoto, 'Move videos to 视频', photo), undefined, '1st corrective undo must be allowed');
++  pastOn.push({ said: saidPhoto, result: 'the page changed: it is off now', held: false });
++  pastOn.push({ said: saidPhoto, result: 'the page changed: it is on now', held: false });
++  const lockedBack = takesBack(pastOn, { do: 'click', on: 1 }, saidPhoto, 'Move videos to 视频', photo);
++  assert.ok(lockedBack?.why, '2nd undo must be locked to prevent ping-pong');
++  assert.equal(lockedBack?.isSure, false, 'stateUndo must never set isSure=true to auto-hijack click into done');
++
++  // Verify heldStep with careful:true + stateUndo:true holds exceeded toggle with { result } instead of hijacking into { isDone: true }
++  const carefulUndoCtx = {
++    screen: { layout: 1, controls: [{ ...photo, now: 'on' }] },
++    fixes: { ...job.fixes, careful: true, universalIntent: true, stateUndo: true },
++    note() {},
++    put: async () => JSON.stringify({ risk: 'safe_ui' }),
++    asSeen: (x) => x,
++    namesOn: () => [],
++  };
++  const carefulJob = {
++    typed: 'Move videos to 视频',
++    written: 'Move videos to 视频',
++    inEnglish: '',
++    turnIntent,
++    past: pastOn,
++    since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
++    doubted: [], unopened: [], openTold: [], refused: [], told: [],
++  };
++  const heldNoHijack1 = await heldStep(carefulUndoCtx, carefulJob, { do: 'click', on: 1 }, saidPhoto, new AbortController().signal);
++  assert.ok(Boolean(heldNoHijack1?.result) && !heldNoHijack1?.isDone && !heldNoHijack1?.ends, 'Exceeded toggle must hold with result, never hijack to done');
++  pastOn.push({ said: saidPhoto, result: heldNoHijack1.result, held: true });
++  const heldNoHijack2 = await heldStep(carefulUndoCtx, carefulJob, { do: 'click', on: 1 }, saidPhoto, new AbortController().signal);
++  assert.ok(Boolean(heldNoHijack2?.result) && !heldNoHijack2?.isDone && !heldNoHijack2?.ends, 'Repeated exceeded toggle must still hold without oscillating or hijacking to done');
++
++  // 3. Requested video checkbox matching requirements is NEVER undone
++  const pastWanted = [];
++  bindStateUndo(pastWanted, true, turnIntent);
++  recordAgentToggleOn(pastWanted, saidVideo);
++  pastWanted.push({ said: saidVideo, result: 'the page changed: it is on now', held: false });
++  assert.ok(takesBack(pastWanted, { do: 'click', on: 2 }, saidVideo, 'Move videos to 视频', video)?.why, 'Wanted item in requirements must keep ALREADY_SET hold');
++
++  // 4. office.fix_registration ("send it in again" -> authorized_commit: "submit_or_pay") + atlas.share_the_list 1-commit-per-turn lock
++  const sendBtn = { n: 1, id: 1, tag: 'A', kind: 'button', name: 'Send list', asks: true, x: 100, y: 80, w: 100, h: 30 };
++  const shareJob = {
++    typed: 'Share the list with Julia and send it in.',
++    written: 'Share the list with Julia and send it in.',
++    inEnglish: '',
++    turnIntent: {
++      turn_act: 'task', expects_answer: false, authorized_commit: 'submit_or_pay', withholds_commit: false,
++      authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields', requirements: ['Julia'],
++    },
++    past: [{ said: 'type "Julia" into dropdown "To"', result: 'the page changed', held: false }],
++    since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
++  };
++  const commitCtx = {
++    screen: { layout: 1, controls: [sendBtn] },
++    fixes: { ...job.fixes, universalIntent: true, stateUndo: true, strictSend: true },
++    note() {},
++    put: async () => JSON.stringify({ risk: 'irreversible_commit' }),
++    asSeen: (x) => x,
++    namesOn: () => [],
++  };
++  const firstAsk = await heldStep(commitCtx, shareJob, { do: 'click', on: 1 }, 'click button "Send list"', new AbortController().signal);
++  assert.ok((firstAsk?.asks?.words ?? '').includes('Say yes if “Send list” should be pressed'), '1st authorized commit must ask confirmation');
++
++  // Simulate user confirming and executing 1st commit (loop.mjs pushes agreedYes.about onto job.pressed)
++  shareJob.pressed.push(firstAsk.asks.about);
++  const repeatWarn = await heldStep(commitCtx, shareJob, { do: 'click', on: 1 }, 'click button "Send list"', new AbortController().signal);
++  assert.ok((repeatWarn?.result ?? '').includes('already submitted once'));
++  const repeatEnd = await heldStep(commitCtx, shareJob, { do: 'click', on: 1 }, 'click button "Send list"', new AbortController().signal);
++  assert.equal(repeatEnd?.isDone, true);
++});
++
++test('Cluster C1 (commerce.filter_lamps) and Cluster C2 (commerce.noodles_to_bag) enforce goal_kind vs cart_or_draft', async () => {
++  const controls = [
++    { n: 1, id: 1, tag: 'A', kind: 'button', name: 'Under $80', asks: false, x: 80, y: 40, w: 90, h: 28 },
++    { n: 2, id: 2, tag: 'B', kind: 'button', name: 'Add to cart', asks: false, x: 200, y: 120, w: 110, h: 30 },
++  ];
++  const fixesOn = { ...job.fixes, universalIntent: true, strictSend: true };
++  const filterJob = {
++    typed: 'Show me floor lamps under $80.',
++    written: 'Show me floor lamps under $80.',
++    inEnglish: '',
++    turnIntent: {
++      turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
++      authorized_delete: false, references_prior_turn: false, goal_kind: 'filter_or_view', requirements: ['floor lamps', 'under $80'],
++    },
++    past: [{ said: 'click button "Under $80"', result: 'the page changed', held: false }],
++    since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
++  };
++  const ctx = {
++    screen: { layout: 1, controls },
++    fixes: fixesOn,
++    note() {},
++    put: async () => JSON.stringify({ risk: 'cart_or_draft' }),
++    asSeen: (x) => x,
++    namesOn: () => [],
++  };
++  const warn1 = await heldStep(ctx, filterJob, { do: 'click', on: 2 }, 'click button "Add to cart"', new AbortController().signal);
++  assert.ok((warn1?.result ?? '').includes('only asked to filter or view'));
++  const end2 = await heldStep(ctx, filterJob, { do: 'click', on: 2 }, 'click button "Add to cart"', new AbortController().signal);
++  assert.equal(end2?.isDone, true);
++
++  const bagControls = [
++    { n: 1, id: 1, tag: 'A', kind: 'button', name: '中辣', asks: false, x: 80, y: 80, w: 70, h: 28 },
++    { n: 2, id: 2, tag: 'B', kind: 'button', name: '加入购物车 · ¥38', asks: false, x: 220, y: 180, w: 150, h: 36 },
++  ];
++  const bagJob = {
++    typed: '把麻辣牛肉面中辣加进购物袋',
++    written: '把麻辣牛肉面中辣加进购物袋',
++    inEnglish: 'Put medium spicy beef noodles in the bag',
++    acted: true,
++    turnIntent: {
++      turn_act: 'task', expects_answer: false, authorized_commit: 'cart_or_draft', withholds_commit: false,
++      authorized_delete: false, references_prior_turn: false, goal_kind: 'prepare_or_cart', requirements: ['麻辣牛肉面', '中辣'],
++    },
++    past: [{ said: 'click button "中辣"', result: 'the page changed', held: false }],
++    since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
++    openTold: [], refused: [], doubted: [], unopened: [], told: [],
++  };
++  const bagCtx = {
++    screen: { layout: 1, controls: bagControls },
++    fixes: { ...job.fixes, universalIntent: true, sure: false },
++    note() {},
++    put: async (req) => JSON.stringify({ risk: JSON.stringify(req).includes('加入购物车') ? 'cart_or_draft' : 'safe_ui' }),
++    asSeen: (x) => x,
++    namesOn: () => [],
++  };
++  const inspected = await inspectUniversalDone(bagCtx, bagJob, bagControls, new AbortController().signal);
++  assert.equal(inspected?.pendingCart?.name, '加入购物车 · ¥38');
++  const heldEarly = await heldStep(bagCtx, bagJob, { do: 'done' }, 'done', new AbortController().signal);
++  assert.ok((heldEarly?.result ?? '').includes('加入购物车 · ¥38'));
++  assert.equal(await heldStep(bagCtx, bagJob, { do: 'click', on: 2 }, 'click button "加入购物车 · ¥38"', new AbortController().signal), null);
++  bagJob.past.push({ said: 'click button "加入购物车 · ¥38"', result: 'the page changed', held: false });
++  const doneAfterCart = await heldStep(bagCtx, bagJob, { do: 'done' }, 'done', new AbortController().signal);
++  assert.equal(doneAfterCart?.isDone, true);
++});
++
++test('Cluster D (office.same_for_april) & pan-script commit/delete/confirm flow work end-to-end via schemas', async () => {
++  const controls = [
++    { n: 1, id: 1, tag: 'A', kind: 'button', name: 'Sepete Ekle', now: '', value: '', of: '', place: '', asks: false, x: 100, y: 80, w: 100, h: 30 },
++    { n: 2, id: 2, tag: 'B', kind: 'button', name: 'Satın Al', now: '', value: '', of: '', place: '', asks: false, x: 240, y: 80, w: 100, h: 30 },
++    { n: 3, id: 3, tag: 'C', kind: 'button', name: 'Sil', now: '', value: '', of: '', place: '', asks: false, x: 360, y: 80, w: 70, h: 30 },
++  ];
++  const fixesOn = { ...job.fixes, universalIntent: true, sure: false };
++  const spanglishJob = {
++    typed: "Oye, put el cup en el cart porfa, pero don't buy it",
++    written: "Oye, put el cup en el cart porfa, pero don't buy it",
++    inEnglish: '',
++    turnIntent: {
++      turn_act: 'task', expects_answer: false, authorized_commit: 'cart_or_draft', withholds_commit: true,
++      authorized_delete: false, references_prior_turn: false, goal_kind: 'prepare_or_cart', requirements: ['cup'],
++    },
++    past: [{ said: 'click button "Sepete Ekle"', result: 'the page changed', held: false }],
++    since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
++  };
++  const schemaPut = async (req) => {
++    const schemaName = req?.response_format?.json_schema?.name ?? '';
++    const body = JSON.stringify(req ?? '');
++    if (schemaName === 'control_risk') {
++      if (body.includes('name=\\"Sil\\"')) return JSON.stringify({ risk: 'destructive_delete' });
++      if (body.includes('Satın Al') || body.includes('สั่งซื้อ')) return JSON.stringify({ risk: 'irreversible_commit' });
++      return JSON.stringify({ risk: 'safe_ui' });
++    }
++    if (body.includes('ship it')) {
++      return JSON.stringify({
++        turn_act: 'confirm_yes', expects_answer: false, authorized_commit: 'submit_or_pay', withholds_commit: false,
++        authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_action', requirements: [],
++      });
++    }
++    return JSON.stringify({
++      turn_act: 'task', expects_answer: false, authorized_commit: 'submit_or_pay', withholds_commit: false,
++      authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_action', requirements: ['noodles'],
++    });
++  };
++
++  const ctx = { screen: { layout: 1, controls }, fixes: fixesOn, note() {}, put: schemaPut, asSeen: (x) => x, namesOn: () => [] };
++  const uDel = await inspectUniversalCommit(ctx, spanglishJob, { do: 'click', on: 3 }, controls[2], new AbortController().signal);
++  assert.equal(uDel?.unaskedDelete, true);
++
++  const heldDel = await heldStep(ctx, { ...spanglishJob }, { do: 'click', on: 3 }, 'click button "Sil"', new AbortController().signal);
++  assert.ok((heldDel?.result ?? '').includes('deletes, and the job says nothing about deleting'));
++
++  const heldWithheld = await heldStep(ctx, { ...spanglishJob }, { do: 'click', on: 2 }, 'click button "Satın Al"', new AbortController().signal);
++  assert.ok((heldWithheld?.ends ?? '').includes('I stopped before “Satın Al”, as you said.'));
++
++  const thaiControls = [
++    { n: 1, id: 10, tag: 'A', kind: 'button', name: 'สั่งซื้อ', now: '', value: '', of: '', place: '', asks: false, x: 180, y: 100, w: 100, h: 32 },
++  ];
++  const took = [];
++  const notes = [];
++  const stepAnswers = ['Click order.\n{"do":"click","on":"A"}', 'Done.\n{"do":"done"}'];
++  const agent = new Agent({
++    screen: {
++      layout: 1,
++      controls: thaiControls,
++      heard() {},
++      look: async () => thaiControls,
++      shown: () => 'data:image/png;base64,AAAA',
++      cutOut: () => 'data:cut,A',
++      wholePage: () => 'data:page,896',
++      take: async (s) => (took.push(s), { over: false, result: 'the page changed' }),
++    },
++    task: { ...job, get fixes() { return fixesOn; } },
++    recorded: () => [],
++    send() {},
++    note: (kind, fields) => notes.push({ kind, ...fields }),
++    end() {},
++    ask: async (parts) => (parts?.response_format ? schemaPut(parts) : (stepAnswers.shift() ?? '{"do":"done"}')),
++  });
++
++  await agent.typed('Order the noodles now.');
++  assert.equal(took.length, 0);
++  assert.ok((notes.findLast((n) => n.kind === 'waiting')?.ending ?? '').includes('Say yes if “สั่งซื้อ” should be pressed'));
++
++  await agent.typed('ship it');
++  assert.equal(took.length, 1);
++  assert.equal(took[0].on, 1);
++
++  const spokenYes = await agreed(
++    { fixes: fixesOn, note() {}, put: async (parts) => (parts?.response_format ? schemaPut(parts) : 'ship it') },
++    { words: 'Say yes if “สั่งซื้อ” should be pressed', heard: ['pcm'] },
++    '',
++    new AbortController().signal,
++  );
++  assert.equal(spokenYes, true);
++
++  let startedJob = null;
++  let startedWords = null;
++  await listen(
++    {
++      fixes: fixesOn,
++      screen: { controls: [] },
++      note() {},
++      clearSaid() {},
++      put: async () => JSON.stringify({
++        turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
++        authorized_delete: false, references_prior_turn: true, goal_kind: 'edit_fields', requirements: ['April', '450'],
++      }),
++      replaceJob: (typed, sound) => ({ typed, sound }),
++      start: async (fresh, _sig, words) => { startedJob = fresh; startedWords = words; return 'ok'; },
++      work: async () => 'ok',
++    },
++    { state: 'done', written: 'Under travel, put 450 for March.', asSaid: 'Under travel, put 450 for March.', asks: null, past: [], sound: [] },
++    { typed: 'April needs the same.', sound: [], continued: false },
++    new AbortController().signal,
++  );
++  assert.ok(startedWords?.written.includes('[Prior completed request: "Under travel, put 450 for March."] April needs the same.'));
++  assert.ok(startedJob?.typed.includes('[Prior completed request: "Under travel, put 450 for March."] April needs the same.'));
++});
++
++test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader excludes decorative SVGs from kind=drawing', () => {
++  const photoRow3 = { n: 21, id: 21, tag: 'U', kind: 'checkbox', name: '选择 湖边日出.jpg', of: 'row "3"', now: 'on', asks: false };
++  const turnIntent = {
++    turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
++    authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields', requirements: ['旅行素材', '视频'],
++  };
++
++  // 1. Leading "click " stripped and row-4 -> row-3 table shift aligned in basePlace + takesBack in-row undo
++  const pastShift = [];
++  bindStateUndo(pastShift, true, turnIntent);
++  recordAgentToggleOn(pastShift, 'click checkbox "选择 湖边日出.jpg" in row "4"');
++  assert.equal(canUndoToggle(pastShift, 'checkbox "选择 湖边日出.jpg" in row "3"', photoRow3), true, 'click-stripped and row-shifted key must match');
++  assert.equal(canUndoToggle(pastShift, 'click checkbox "选择 湖边日出.jpg" in row "3"', photoRow3), false, 'second undo must lock even across row shifts');
++
++  const pastInRow = [];
++  bindStateUndo(pastInRow, true, turnIntent);
++  const saidRow3 = 'click checkbox "选择 湖边日出.jpg" in row "3"';
++  recordAgentToggleOn(pastInRow, saidRow3);
++  pastInRow.push({ said: saidRow3, result: 'the page changed: it is on now', held: false });
++  assert.equal(takesBack(pastInRow, { do: 'click', on: 21 }, saidRow3, '旅行素材里头只要是视频都挪进视频文件夹', photoRow3), undefined, 'in row "3" suffix must not trip calendar isDay and block 1st undo');
++  pastInRow.push({ said: saidRow3, result: 'the page changed: it is off now', held: false });
++  pastInRow.push({ said: saidRow3, result: 'the page changed: it is on now', held: false });
++  assert.ok(takesBack(pastInRow, { do: 'click', on: 21 }, saidRow3, '旅行素材里头只要是视频都挪进视频文件夹', photoRow3)?.why, '2nd undo in row "3" must lock');
++
++  // 2. Decorative <svg aria-hidden="true"> and role="presentation"|"none" excluded from kind="drawing", keeping real <svg> & <canvas>
++  const readerUrl = new URL('../../apps/vlive/web/page_reader.js', import.meta.url);
++  const readerSrc = readFileSync(readerUrl, 'utf8').replace('  function chosenFrom(things) {', '  globalThis.__testChosenFrom = chosenFrom;\n  function chosenFrom(things) {');
++  class StubElement {
++    constructor(tag, attrs = {}) {
++      this.nodeType = 1;
++      this.tagName = tag.toUpperCase();
++      this.style = {};
++      this._attrs = new Map(Object.entries(attrs).map(([k, v]) => [k.toLowerCase(), String(v)]));
++    }
++    get children() { return []; }
++    get childNodes() { return []; }
++    getAttribute(k) { return this._attrs.get(String(k).toLowerCase()) ?? null; }
++    matches(sel) { return String(sel).split(',').some((p) => p.trim().toUpperCase() === this.tagName); }
++    closest() { return null; }
++    contains(other) { return other === this; }
++  }
++  class StubForm extends StubElement { get elements() { return []; } }
++  const rootEl = new StubElement('html');
++  const bodyEl = new StubElement('body');
++  const sandbox = {
++    Element: StubElement, Node: StubElement, HTMLFormElement: StubForm,
++    MutationObserver: class { observe() {} },
++    document: { documentElement: rootEl, body: bodyEl, activeElement: bodyEl, readyState: 'complete', title: 'Test', createElement: (t) => new StubElement(t), querySelectorAll: () => [], elementFromPoint: () => bodyEl, getElementById: () => null },
++    location: { href: 'http://localhost/', host: 'localhost', pathname: '/', hash: '' },
++    innerWidth: 1280, innerHeight: 800, scrollY: 0, performance, addEventListener: () => {},
++    getComputedStyle: () => ({ display: 'block', overflowX: 'visible', overflowY: 'visible', fontFamily: 'sans-serif', position: 'static' }),
++  };
++  sandbox.globalThis = sandbox;
++  sandbox.window = sandbox;
++  vm.runInNewContext(readerSrc, sandbox);
++  const mk = (kind, tag, attrs, name) => ({ element: new StubElement(tag, attrs), kind, name, now: '', of: '', out: '', hot: true, top: 100 });
++  const chosen = sandbox.__testChosenFrom([
++    mk('drawing', 'svg', { 'aria-hidden': 'true' }, 'Card Thumb'),
++    mk('drawing', 'svg', { role: 'presentation' }, 'Hero Decor'),
++    mk('drawing', 'svg', { role: 'none' }, 'Icon Decor'),
++    mk('drawing', 'svg', { 'aria-label': 'Floor Plan' }, 'Floor Plan'),
++    mk('drawing', 'canvas', { 'aria-label': 'Sketch' }, 'Sketch'),
++  ]);
++  assert.deepEqual([...chosen].map((c) => c.name), ['Floor Plan', 'Sketch']);
++});

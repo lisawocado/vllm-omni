@@ -1,0 +1,668 @@
+diff --git a/apps/vlive/web/tasks/job/facts/index.mjs b/apps/vlive/web/tasks/job/facts/index.mjs
+index 166a1b4..fa1f8ed 100644
+--- a/apps/vlive/web/tasks/job/facts/index.mjs
++++ b/apps/vlive/web/tasks/job/facts/index.mjs
+@@ -3,6 +3,7 @@
+ 
+ // Plain facts that the page itself checks against the job, by code and without a model. No kind of page is known by name.
+ // Every fact is a sentence for the model, with the words of words/. `differs` says that the page doesn't show yet what the job asks for.
++import { recordRelationalStep, relationalFacts } from '../relational.mjs';
+ import { counted, extremes, isDrawn, listedWords, nthWord, offers, sizeOf, sizesOf, TWO_SIZES } from './finds.mjs';
+ import { inTheseLetters, moreOf, similarBoxes, twoPeople, wayTo, withoutPicture } from './more.mjs';
+ import { pairsLeft } from './pairs.mjs';
+@@ -295,14 +296,15 @@ function names({ job, things, ref }) {
+ // `job` is the job in writing, `seen` holds the pages of results so far (see `remember`), and `ref` says how a thing on the
+ // page is pointed at behind its name. `more` adds what job_finds.mjs finds, for which `past` holds the steps so far, and
+ // `further` what job_more.mjs finds. `pairs` is what the model has said about similar words (job_pairs.mjs).
+-export function factsOf({ job, controls, seen = {}, past = [], pairs = null, more = false, further = false, ref = letterOf }) {
++export function factsOf({ job, controls, seen = {}, past = [], pairs = null, more = false, further = false, relational = false, ref = letterOf }) {
+   const things = wholePage(controls);
+   const at = (one) => [one.name, ref(one)];
+   const about = { job, controls, things, seen, past, pairs, more, further, ref, at };
++  if (relational) recordRelationalStep(past, controls, job);
+   const newest = further ? [moreOf] : [];
+   const finds = more ? [offers, extremes, nthWord] : [];
+   const checks = [boxes, marks, amounts, dates, results, spellings, ...newest, oddOrEven, ...finds, drawings];
+   const facts = checks.flatMap((check) => check(about));
+   const named = facts.some(({ text }) => text.startsWith(tell.NAMED)) ? [] : names(about);
+-  return [...facts, ...named, ...(further ? twoPeople(about) : [])];
++  return [...facts, ...named, ...(further ? twoPeople(about) : []), ...(relational ? relationalFacts(about) : [])];
+ }
+diff --git a/apps/vlive/web/tasks/job/moment.mjs b/apps/vlive/web/tasks/job/moment.mjs
+index 49aba7a..aca4674 100644
+--- a/apps/vlive/web/tasks/job/moment.mjs
++++ b/apps/vlive/web/tasks/job/moment.mjs
+@@ -198,7 +198,7 @@ function stepsSoFar(past, fixes) {
+ // What the page finds out itself about the job, as sentences for the model.
+ export const checked = ({ written, controls, seen, past, pairs }, fixes) =>
+   fixes.check && written
+-    ? factsOf({ job: written, controls, seen, past, pairs, more: fixes.finds, further: fixes.more }).map(({ text }) => text)
++    ? factsOf({ job: written, controls, seen, past, pairs, more: fixes.finds, further: fixes.more, relational: Boolean(fixes.relational) }).map(({ text }) => text)
+     : [];
+ 
+ // Every name on the page, also those inside of its drawings and boxes.
+diff --git a/apps/vlive/web/tasks/job/relational.mjs b/apps/vlive/web/tasks/job/relational.mjs
+new file mode 100644
+index 0000000..284f439
+--- /dev/null
++++ b/apps/vlive/web/tasks/job/relational.mjs
+@@ -0,0 +1,232 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Multi-Surface Episodic Scene & State-Transition Graph + Query-Activated Set Algebra (`fixes.relational`).
++import { colourOf } from '../../lib/text.mjs';
++import { called } from './steps.mjs';
++import { bare, BIG, isMarked } from './words.mjs';
++
++export const [MAX_RECENT_TARGETS, MAX_EPISODES, MAX_BELONGING_DISTANCE_PX, DEFAULT_SURFACE_ID] = [12, 16, 220, 'tab:active'];
++const [DEFAULT_BOX_W, DEFAULT_BOX_H, RELOCATE_RADIUS_PX, ALIGN_SLACK_PX, BESIDE_Y_PAD_PX, MAX_EPISODE_FACTS, MAX_FRONTIER_HINTS, MIN_AXIS_DELTA_PX, DIRECTION_CONE_RATIO, CROSS_AXIS_PENALTY, RARE_IDF_RATIO] = [40, 20, 48, 36, 36, 8, 4, 4, 1.6, 2.5, 0.12];
++const [INTERACTIVE_KIND, MEDIA_KIND, NAV_KIND, FILTER_INPUT_KIND, APPLY_BTN_RE, FAILED_RESULT] = [/^(?:button|link|checkbox|radio(?: button)?|switch|item|dropdown|(?:text|number|date|time) field|field|slider)$/i, /^(?:picture|image|img|drawing|drawn\b|shape\b)/i, /^(?:link|button|item)$/i, /^(?:dropdown|checkbox|radio(?: button)?|switch|slider|(?:text|number|date|time) field|field)$/i, /^(?:apply|filter|update)(?:\s+(?:filters?|results?|changes?))?$|^(?:筛选|应用|更新)$/iu, /^(?:nothing|not |refused)/i];
++const STOP_WORDS = new Set('the that this one ones thing click press select choose pick tap open check tick now please button buttons link links box boxes square squares tile tiles circle circles item items row rows photo picture image card under below above over next beside closest nearest furthest farthest left right from to of in inside for all every except other than another bigger biggest larger largest smaller smallest widest narrowest tallest tab window page'.split(' '));
++const [COLOUR_NAMES, ZH_COLOURS] = ['red green blue yellow orange purple pink black white grey gray brown cyan'.split(' '), { 红: 'red', 绿: 'green', 蓝: 'blue', 黄: 'yellow', 橙: 'orange', 紫: 'purple', 粉: 'pink', 黑: 'black', 白: 'white', 灰: 'grey' }];
++const KIND_PATTERNS = [[/\bbuttons?\b|按钮/iu, (n) => n.kind === 'button'], [/\blinks?\b|链接/iu, (n) => n.kind === 'link'], [/\bcheckbox(?:es)?\b|复选框|勾选框/iu, (n) => n.kind === 'checkbox'], [/\b(?:photos?|pictures?|images?|illustrations?)\b|照片|图片|图/iu, (n) => n.media], [/\b(?:text\s+)?(?:fields?|inputs?)\b|输入框|文本框/iu, (n) => /field/.test(n.kind)], [/\b(?:rows?|entries|cards?)\b|那一行|这一行|条目|卡片/iu, (n) => /^(?:item|link|button|text)$/.test(n.kind)], [/\b(?:boxes|squares?|tiles?|circles?)\b|方块|色块|格子|圆/iu, (n, chk) => (chk ? n.kind === 'checkbox' : /^(?:item|checkbox)$/.test(n.kind) || n.media)]];
++const SIZE_RULES = [[/\b(?:biggest|largest|bigger|larger)\b|最大|较大|大的那个|大一点/iu, (n) => n.area, -1, 'largest'], [/\b(?:smallest|smaller|tiniest)\b|最小|较小|小的那个|小一点/iu, (n) => n.area, 1, 'smallest'], [/\b(?:widest|wider)\b|最宽|宽的那个/iu, (n) => n.w, -1, 'widest'], [/\b(?:narrowest|narrower)\b|最窄|窄的那个/iu, (n) => n.w, 1, 'narrowest'], [/\b(?:tallest|taller)\b|最高(?:的框|的图|的按钮)|长的那个/iu, (n) => n.h, -1, 'tallest'], [/\b(?:highest|higher)\b|数值最高|最大数/iu, (n) => n.numVal, -1, 'highest'], [/\b(?:lowest|lower)\b|数值最低|最小数/iu, (n) => n.numVal, 1, 'lowest']];
++const EDGE_RULES = [[/^(?:under|below|beneath|underneath|下|下面|下方|底下)$/i, 'BELOW'], [/^(?:above|over|on top of|上|上面|上方)$/i, 'ABOVE'], [/^(?:right of|to the right of|右边|右侧)$/i, 'RIGHT_OF'], [/^(?:left of|to the left of|左边|左侧)$/i, 'LEFT_OF'], [/^(?:next to|beside|旁边|紧挨着)$/i, 'BESIDE'], [/^(?:furthest(?: from)?|farthest(?: from)?|最远)$/i, 'FURTHEST'], [/^(?:inside|in|within|for|里|里面)$/i, 'INSIDE']];
++const [EN_PREP_RE, ZH_POST_RE, CLAUSE_SPLIT_RE] = [/^(.*?)\b(under|below|beneath|underneath|above|over|on top of|next to|beside|closest to|nearest to|furthest from|farthest from|(?:to the )?(?:right|left) of|inside)\s+(.+)$/i, /^(.+)(?:的)?(旁边|紧挨着|下面|下方|底下|上面|上方|左边|左侧|右边|右侧)(?:的)?([^\s，。！？?]*)$/u, /(?:[.;!?。！？]+|,\s*(?:and|then)\b|\b(?:and then|then)\b|\band\s+(?=(?:the|that|all|every|click|press|select|choose|pick)\b)|，\s*(?:再|然后|接着|以及|还有)?)/i];
++
++const SCENE_CACHE = new WeakMap();
++const [asFact, refOf] = [(text, differs = false) => ({ text, ...(differs ? { differs: true } : {}), toString: () => text }), (one) => (/^[A-Z]{1,2}$/.test(one.id ?? '') && /^[A-Z]{3,}$/.test(one.tag ?? '') ? one.id : (one.tag ?? one.id ?? one.n))];
++const [labelOf, tokenize, parseEdge] = [(node) => `${refOf(node.control ?? node)} (${called(node.control ?? node)})`, (s) => (String(s ?? '').toLowerCase().match(/[\p{L}\p{N}#]+/gu) ?? []).filter((t) => t.length >= 2 && !STOP_WORDS.has(t)), (word) => EDGE_RULES.find(([re]) => re.test(word.trim()))?.[1] ?? 'NEAREST'];
++const [centerDist, boxGap] = [(a, b) => Math.hypot(a.x - b.x, a.y - b.y), (a, b) => Math.hypot(Math.max(0, Math.abs(a.x - b.x) - (a.w + b.w) / 2), Math.max(0, Math.abs(a.y - b.y) - (a.h + b.h) / 2))];
++const sigOf = (surfaceId, nodes) => `${surfaceId}#${nodes.length}:${nodes.sig ?? 0}`;
++const extractColours = (text) => [...COLOUR_NAMES.filter((c) => new RegExp(`\\b${c}\\b`, 'i').test(text ?? '')).map((c) => (c === 'gray' ? 'grey' : c)), ...Object.entries(ZH_COLOURS).filter(([zh]) => String(text ?? '').includes(zh)).map(([, en]) => en)];
++
++function nodesOf(controls = []) {
++  if (typeof controls === 'object' && controls !== null && SCENE_CACHE.has(controls)) return SCENE_CACHE.get(controls);
++  let h = 2166136261;
++  const nodes = controls.map((one, idx) => {
++    const [x, y, w, hBox, colour, bareName, bareOf, kind, num] = [Number(one.x ?? 0), Number(one.y ?? 0), Number(one.w || DEFAULT_BOX_W), Number(one.h || DEFAULT_BOX_H), extractColours(`${one.colour ? (colourOf(one.colour)?.name ?? one.colour) : ''} ${one.name ?? ''} ${one.of ?? ''}`)[0] ?? '', bare(one.name ?? ''), bare(one.of ?? ''), one.kind ?? '', `${one.name ?? ''} ${one.value ?? ''} ${one.now ?? ''}`.match(/-?\d+(?:\.\d+)?/)];
++    const entityKey = `${kind}|${bareName}|${bareOf}|${colour}`;
++    const stamp = `${entityKey}=${one.now ?? ''}=${one.value ?? ''}|`;
++    for (let i = 0; i < stamp.length; i += 1) h = Math.imul(h ^ stamp.charCodeAt(i), 16777619);
++    return { idx, n: one.n, tag: refOf(one), kind, name: one.name ?? '', of: one.of ?? '', bareName, bareOf, colour, x, y, w, h: hBox, left: x - w / 2, right: x + w / 2, top: y - hBox / 2, bottom: y + hBox / 2, area: w * hBox, numVal: num ? Number(num[0]) : NaN, interactive: Boolean(one.n) && INTERACTIVE_KIND.test(kind), media: MEDIA_KIND.test(kind), entityKey, key: `${entityKey}|${Math.round(x)},${Math.round(y)}`, tokens: tokenize(`${colour} ${one.name ?? ''} ${one.of ?? ''}`), control: one };
++  });
++  nodes.sig = h >>> 0;
++  if (typeof controls === 'object' && controls !== null) SCENE_CACHE.set(controls, nodes);
++  return nodes;
++}
++
++export function createEpisodicGraph(maxTargets = MAX_RECENT_TARGETS, maxEpisodes = MAX_EPISODES) {
++  let [episodes, acted, bySurface, visits, edges, pending, epSeq, actSeq, cursor] = [[], [], new Map(), new Map(), new Map(), null, 0, 0, { jobKey: '', count: 0, jobText: '' }];
++  const linkEdge = (fromSig, node, toSig) => fromSig && node && fromSig !== toSig && (edges.get(fromSig) ?? edges.set(fromSig, new Map()).get(fromSig)).set(node.entityKey, { label: node.name || called(node.control), toSig });
++  const observe = (controls = [], meta = {}) => {
++    const [surfaceId, nodes] = [meta.surfaceId || DEFAULT_SURFACE_ID, nodesOf(controls)];
++    if (!nodes.length) return nodes;
++    const [sig, prevEp, prevSurf] = [sigOf(surfaceId, nodes), episodes.at(-1), bySurface.get(surfaceId)];
++    if (pending && pending.surfaceId === surfaceId && pending.sig !== sig) { linkEdge(pending.sig, pending.node, sig); pending = null; }
++    if (prevSurf?.sig !== sig) visits.set(sig, (visits.get(sig) ?? 0) + 1);
++    if (prevEp?.sig !== sig || prevEp?.surfaceId !== surfaceId) {
++      const df = new Map();
++      for (const n of nodes) for (const t of new Set(n.tokens)) df.set(t, (df.get(t) ?? 0) + 1);
++      const [rareTokens, facts] = [new Set([...df].filter(([, c]) => c <= Math.max(2, Math.ceil(RARE_IDF_RATIO * nodes.length))).map(([t]) => t)), nodes.map((n) => (n.control.full ?? n.name ?? '').trim()).filter((s) => s.length >= 4).slice(0, MAX_EPISODE_FACTS)];
++      const ep = { id: ++epSeq, precededBy: prevEp?.id ?? 0, surfaceId, edgeFromPrev: prevEp && prevEp.surfaceId !== surfaceId ? 'SWITCHED_SURFACE' : 'TRANSITIONED', sig, url: meta.url ?? '', job: meta.jobText ?? '', nodes, rareTokens, facts };
++      episodes = [...episodes, ep].slice(-maxEpisodes);
++      bySurface.set(surfaceId, ep);
++    }
++    return nodes;
++  };
++  const record = (raw, meta = {}) => {
++    if (!raw) return;
++    const [surfaceId, node] = [meta.surfaceId || DEFAULT_SURFACE_ID, raw.control ? raw : nodesOf([raw])[0]];
++    const fromSig = meta.fromSig || bySurface.get(surfaceId)?.sig || '';
++    pending = fromSig ? { surfaceId, sig: fromSig, node } : null;
++    acted = [...acted, { ...node, surfaceId, actId: ++actSeq, precededBy: acted.at(-1)?.actId ?? 0, said: meta.said ?? '', jobText: meta.jobText ?? '' }].slice(-maxTargets);
++  };
++  const stateStatus = (controls = [], surfaceId = DEFAULT_SURFACE_ID) => {
++    const [nodes, lastAct] = [nodesOf(controls), acted.at(-1)];
++    const [sig, triedMap] = [nodes.length ? sigOf(surfaceId, nodes) : '', edges.get(nodes.length ? sigOf(surfaceId, nodes) : '')];
++    const [tried, unexplored] = [triedMap ? [...triedMap.values()].map((v) => v.label) : [], nodes.filter((n) => n.n && NAV_KIND.test(n.kind) && n.name && !BIG.test(n.name) && !triedMap?.has(n.entityKey)).slice(0, MAX_FRONTIER_HINTS)];
++    const pendingApply = lastAct && lastAct.surfaceId === surfaceId && FILTER_INPUT_KIND.test(lastAct.kind) ? nodes.find((n) => n.n && n.kind === 'button' && APPLY_BTN_RE.test(n.name.trim()) && boxGap(lastAct, n) <= MAX_BELONGING_DISTANCE_PX) ?? null : null;
++    return { cycle: (visits.get(sig) ?? 0) >= 2 && tried.length > 0, visits: visits.get(sig) ?? 0, tried, unexplored, pendingApply };
++  };
++  return {
++    observe, record, stateStatus, episodes: () => [...episodes], surface: (id = DEFAULT_SURFACE_ID) => bySurface.get(id) ?? null, surfaces: () => new Map(bySurface), recent: () => acted.map((a) => a.control ?? a), actedNodes: () => [...acted],
++    reset: () => ([episodes, acted, bySurface, visits, edges, pending, epSeq, actSeq, cursor] = [[], [], new Map(), new Map(), new Map(), null, 0, 0, { jobKey: '', count: 0, jobText: '' }]),
++    syncSteps(past = [], controls = [], jobText = '', surfaceId = DEFAULT_SURFACE_ID, url = '') {
++      if (!past.length && jobText && jobText !== cursor.jobText) { visits = new Map(); edges = new Map(); pending = null; bySurface.delete(surfaceId); }
++      const [prevSurf, curNodes, valid] = [bySurface.get(surfaceId), nodesOf(controls), past.filter((p) => !p.held && !FAILED_RESULT.test(p.result ?? '') && /^(?:click|press|type)\b/i.test(p.said ?? ''))];
++      const [curSig, jobKey] = [curNodes.length ? sigOf(surfaceId, curNodes) : '', `${surfaceId}::${jobText}::${valid[0]?.said ?? ''}@${(valid[0]?.from ?? valid[0]?.at)?.join(',') ?? ''}`];
++      if (!valid.length || jobKey !== cursor.jobKey || valid.length < cursor.count) cursor = { jobKey, count: 0, jobText };
++      const prevSet = new Set(prevSurf?.sig && prevSurf.sig !== curSig ? prevSurf.nodes.filter((n) => n.n) : []);
++      const pool = [...prevSet, ...curNodes.filter((n) => n.n)];
++      for (let i = cursor.count; i < valid.length; i += 1) {
++        const [step, pt] = [valid[i], valid[i].from ?? valid[i].at];
++        let hits = pool.filter((n) => step.said.includes(called(n.control)) || (n.name && step.said.includes(`"${n.name}"`)));
++        if (!hits.length && pt) hits = pool.filter((n) => Math.hypot(n.x - pt[0], n.y - pt[1]) <= RELOCATE_RADIUS_PX);
++        if (pt && hits.length > 1) hits.sort((a, b) => Math.hypot(a.x - pt[0], a.y - pt[1]) - Math.hypot(b.x - pt[0], b.y - pt[1]));
++        if (hits[0]) { record(hits[0], { said: step.said, jobText, surfaceId, fromSig: prevSet.has(hits[0]) ? prevSurf.sig : curSig }); if (prevSet.has(hits[0])) { linkEdge(prevSurf.sig, hits[0], curSig); pending = null; } }
++      }
++      observe(controls, { jobText, surfaceId, url });
++      cursor = { jobKey, count: valid.length, jobText };
++    },
++  };
++}
++
++export const createTargetMemory = createEpisodicGraph;
++const SESSION_GRAPH = createEpisodicGraph();
++export const [resetTargetMemory, getRecentTargets, detectStateCycle] = [() => SESSION_GRAPH.reset(), (graph = SESSION_GRAPH) => graph.recent(), (controls, surfaceId = DEFAULT_SURFACE_ID, graph = SESSION_GRAPH) => graph.stateStatus(controls, surfaceId)];
++
++export function recordRelationalStep(pastOrEntry, controls = [], jobText = '', graph = SESSION_GRAPH) {
++  if (Array.isArray(pastOrEntry)) return graph.syncSteps(pastOrEntry, controls, jobText);
++  if (!pastOrEntry || typeof pastOrEntry !== 'object') return;
++  const [surfaceId, nodes, ref] = [pastOrEntry.surfaceId || DEFAULT_SURFACE_ID, graph.observe(pastOrEntry.controls ?? controls, { jobText: pastOrEntry.job ?? jobText, url: pastOrEntry.url ?? '', surfaceId: pastOrEntry.surfaceId }), pastOrEntry.step?.on];
++  const hit = pastOrEntry.control ?? nodes.find((n) => n.tag === ref || n.n === ref || n.control?.id === ref)?.control;
++  if (hit) graph.record(hit, { said: pastOrEntry.said ?? '', jobText: pastOrEntry.job ?? jobText, surfaceId });
++}
++
++const relocateNode = (entry, nodes) => !entry ? null : ((nodes.some((n) => n.n && n.entityKey === entry.entityKey) ? nodes.filter((n) => n.n && n.entityKey === entry.entityKey) : nodes.filter((n) => n.n && centerDist(n, entry) <= RELOCATE_RADIUS_PX)).sort((a, b) => centerDist(a, entry) - centerDist(b, entry))[0] ?? null);
++const filterKind = (pool, cue) => { const [chk, rule] = [pool.some((n) => n.n && n.kind === 'checkbox'), KIND_PATTERNS.find(([re]) => re.test(cue ?? ''))]; const hits = rule ? pool.filter((n) => rule[1](n, chk)) : []; return hits.length ? hits : pool; };
++const rankSet = (pool, cue) => { const r = SIZE_RULES.find(([re]) => re.test(cue ?? '')); const s = (r ? pool.filter((n) => Number.isFinite(r[1](n))) : []).map((n) => ({ n, v: r[1](n) })).sort((a, b) => r[2] * (a.v - b.v)); return s.length >= 2 && s[0].v !== s.at(-1).v ? { label: r[3], nodes: [s[0].n], ranked: s.map((x) => x.n) } : null; };
++
++function edgeCost(s, c, edge) {
++  const [dx, dy, gap, crossX, crossY] = [c.x - s.x, c.y - s.y, boxGap(s, c), Math.max(0, Math.abs(c.x - s.x) - (s.w + c.w) / 2), Math.max(0, Math.abs(c.y - s.y) - (s.h + c.h) / 2)];
++  if (edge === 'BELOW') return dy > MIN_AXIS_DELTA_PX && (crossX <= ALIGN_SLACK_PX || Math.abs(dx) <= dy * DIRECTION_CONE_RATIO) ? Math.max(0, c.top - s.bottom) + CROSS_AXIS_PENALTY * Math.abs(dx) : Infinity;
++  if (edge === 'ABOVE') return dy < -MIN_AXIS_DELTA_PX && (crossX <= ALIGN_SLACK_PX || Math.abs(dx) <= -dy * DIRECTION_CONE_RATIO) ? Math.max(0, s.top - c.bottom) + CROSS_AXIS_PENALTY * Math.abs(dx) : Infinity;
++  if (edge === 'RIGHT_OF') return dx > MIN_AXIS_DELTA_PX && (crossY <= ALIGN_SLACK_PX || Math.abs(dy) <= dx * DIRECTION_CONE_RATIO) ? Math.max(0, c.left - s.right) + CROSS_AXIS_PENALTY * Math.abs(dy) : Infinity;
++  if (edge === 'LEFT_OF') return dx < -MIN_AXIS_DELTA_PX && (crossY <= ALIGN_SLACK_PX || Math.abs(dy) <= -dx * DIRECTION_CONE_RATIO) ? Math.max(0, s.left - c.right) + CROSS_AXIS_PENALTY * Math.abs(dy) : Infinity;
++  if (edge === 'BESIDE') return Math.abs(dx) >= (s.w + c.w) / 2 - MIN_AXIS_DELTA_PX && Math.abs(dy) <= Math.max(s.h, c.h) / 2 + BESIDE_Y_PAD_PX ? gap + CROSS_AXIS_PENALTY * Math.abs(dy) : Infinity;
++  if (edge === 'INSIDE') return (s.bareName && c.bareOf.includes(s.bareName)) || gap <= ALIGN_SLACK_PX ? gap : Infinity;
++  return edge === 'FURTHEST' ? -centerDist(s, c) : gap + 0.01 * centerDist(s, c);
++}
++
++function hopSet(seeds, nodes, edge, headCue = '', keepCluster = false) {
++  const [typed, out] = [filterKind(nodes, headCue), []];
++  const pool = /\b(?:photos?|pictures?|images?)\b|照片|图片|图/iu.test(headCue) ? typed : typed.filter((n) => n.n);
++  for (const s of seeds) {
++    const maxGap = s.media && /\b(?:button|link|checkbox|item|control)\b|按钮|链接|复选框/iu.test(headCue) ? MAX_BELONGING_DISTANCE_PX : Infinity;
++    let scored = pool.filter((c) => c.key !== s.key && boxGap(s, c) <= maxGap).map((c) => ({ c, cost: edgeCost(s, c, edge) })).filter((x) => Number.isFinite(x.cost)).sort((a, b) => a.cost - b.cost);
++    if (!scored.length && edge === 'BESIDE') scored = pool.filter((c) => c.key !== s.key).map((c) => ({ c, cost: edgeCost(s, c, 'NEAREST') })).sort((a, b) => a.cost - b.cost);
++    for (const c of (keepCluster ? scored.filter((x) => boxGap(s, x.c) <= MAX_BELONGING_DISTANCE_PX).map((x) => x.c) : (scored[0] ? [scored[0].c] : []))) if (!out.some((o) => o.key === c.key)) out.push(c);
++  }
++  return out;
++}
++
++function seedSet(cue, nodes, graph, surfaceId = DEFAULT_SURFACE_ID) {
++  const [text, acted] = [String(cue ?? '').trim(), graph.actedNodes()];
++  const hitAt = (idx, kind) => { const h = relocateNode(acted.at(idx), nodes); return h ? { kind, nodes: [h], actIdx: idx < 0 ? acted.length + idx : idx } : { kind: 'none', nodes: [] }; };
++  if (/\b(?:one before that|previous one|second[- ]to[- ]last|prior one)\b|前一个|再上一个/iu.test(text)) return hitAt(-2, 'temporal:previous');
++  if (/\b(?:first one (?:you |I )?(?:clicked|chose|picked|selected|pressed))\b|第一个点的/iu.test(text)) return acted.length ? hitAt(0, 'temporal:first') : { kind: 'none', nodes: [] };
++  if (/\b(?:(?:one|button|item|box|square|link|thing) (?:you |I )?just (?:clicked|typed|chose|picked|pressed)|last one (?:you |I )?(?:clicked|chose|picked|pressed)|same one(?: again)?|^that(?: one)?$)\b|刚才点的|刚刚点的|上一个点的/iu.test(text)) return hitAt(-1, 'temporal:last');
++  if (/\b(?:previous|earlier|last|prior) page\b|what we saw|\b(?:other|[a-z0-9_-]+)\s+(?:tab|window|app)\b|上一页|刚才那页|另一个标签页|刚才那个标签页/iu.test(text)) {
++    const [otherSurfs, hintToks] = [[...graph.surfaces().values()].filter((ep) => ep.surfaceId !== surfaceId), tokenize(text)];
++    const targetSurf = otherSurfs.find((ep) => hintToks.some((t) => ep.surfaceId.toLowerCase().includes(t) || ep.url.toLowerCase().includes(t))) ?? otherSurfs.at(-1);
++    const rare = new Set([...(targetSurf ? targetSurf.rareTokens : graph.episodes().slice(0, -1).flatMap((ep) => [...ep.rareTokens])), ...acted.flatMap((a) => a.tokens ?? [])]);
++    const scored = filterKind(nodes.filter((n) => n.n), text).map((n) => ({ n, hits: n.tokens.filter((t) => rare.has(t)).length })).filter((x) => x.hits > 0).sort((a, b) => b.hits - a.hits);
++    return scored.length ? { kind: 'episodic:page', nodes: [scored[0].n], surfaceEp: targetSurf } : targetSurf?.facts.length ? { kind: 'episodic:surface', nodes: [], surfaceEp: targetSurf, recalledFacts: targetSurf.facts } : { kind: 'none', nodes: [] };
++  }
++  const other = text.match(/\b(?:the other|another)\s+([a-z0-9]+)(?:\s+[a-z]+)?\b|另一个\s*([\u4e00-\u9fff]{1,5})/iu);
++  if (other && acted.length) {
++    const [attr, actedKeys] = [(other[1] ?? other[2] ?? '').replace(/(?:色|的|方块|按钮|圆|框)+$/u, ''), new Set(acted.map((a) => a.key))];
++    const col = extractColours(attr)[0] ?? '';
++    const hit = filterKind(nodes.filter((n) => n.n && !actedKeys.has(n.key)), text).find((n) => (col ? n.colour === col : `${n.bareName} ${n.bareOf} ${n.kind}`.includes(bare(attr))));
++    return hit ? { kind: 'temporal:other', nodes: [hit] } : { kind: 'none', nodes: [] };
++  }
++  const [colours, cleanTokens] = [extractColours(text), tokenize(text.replace(/(?:照片|图片|图|方块|按钮|那个|色)/gu, ' '))];
++  const pool = filterKind(nodes, text).filter((n) => !colours.length || colours.includes(n.colour));
++  const byTok = cleanTokens.length ? pool.map((n) => ({ n, s: cleanTokens.filter((t) => `${n.bareName} ${n.bareOf}`.includes(t) || n.tokens.includes(t)).length })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s) : [];
++  if ((cleanTokens.length && !byTok.length && !colours.length) || (!cleanTokens.length && !colours.length && !/\b(?:photos?|pictures?|images?)\b|照片|图片|图/iu.test(text))) return { kind: 'none', nodes: [] };
++  return { kind: 'lexical', nodes: byTok.length ? byTok.filter((x) => x.s === byTok[0].s).map((x) => x.n) : pool };
++}
++
++export function resolveGraphQuery(controls, query, { past = [], graph = SESSION_GRAPH, surfaceId = DEFAULT_SURFACE_ID } = {}) {
++  const [text, nodes] = [String(query ?? '').trim(), graph.observe(controls, { jobText: String(query ?? ''), surfaceId })];
++  if (!text || !nodes.length) return null;
++  const [enEx, zhEx] = [text.match(/\b(?:all|every)\b([^.,;!?]*?)\b(?:except(?: for)?|but not|other than)\s+([^.,;!?]+)/i), text.match(/除了?\s*([^，。！？?]+?)\s*(?:以外|之外|外)[^，。！？?]*(?:所有|全部|都)/u)];
++  if (enEx || zhEx) {
++    const [groupCue, exclCue] = enEx ? [enEx[1], enEx[2]] : [text, zhEx[1]];
++    const basePool = filterKind(nodes.filter((n) => n.n), groupCue).filter((n) => /\bbuttons?\b|按钮/i.test(groupCue) || !(n.kind === 'button' && (BIG.test(n.name) || /^(?:submit|ok|done|next)$/i.test(n.bareName))));
++    const exclKeys = new Set(seedSet(exclCue, basePool, graph, surfaceId).nodes.map((n) => n.key));
++    const [excluded, matching] = [basePool.filter((n) => exclKeys.has(n.key)), basePool.filter((n) => !exclKeys.has(n.key))];
++    if (excluded.length && matching.length) {
++      const clicked = new Set(past.filter((p) => !p.held && !FAILED_RESULT.test(p.result ?? '')).map((p) => p.said));
++      const isDone = (n) => isMarked(n.control) || [...clicked].some((s) => s.includes(called(n.control)));
++      return { kind: 'exclusion', matching, excluded, done: matching.filter(isDone), remaining: matching.filter((n) => !isDone(n)) };
++    }
++  }
++  const beforeHop = text.match(/\b(?:the )?(?:one|button|item|box|square|tile|link)\s+before\s+(.+)$/i);
++  if (beforeHop) {
++    const inner = seedSet(beforeHop[1], nodes, graph, surfaceId);
++    const prev = typeof inner.actIdx === 'number' && inner.actIdx > 0 ? relocateNode(graph.actedNodes()[inner.actIdx - 1], nodes) : null;
++    if (prev) return { kind: 'temporal:previous', nodes: [prev], control: prev.control };
++  }
++  const evalPhrase = (phrase) => {
++    const zhDist = phrase.match(/^(?:点|点击|选|选择|按)?离([^\s，。！？?]+?)(最近|最远)(?:的)?(.*)$/u);
++    if (zhDist) {
++      const [inner, edge] = [evalPhrase(zhDist[1]), zhDist[2] === '最远' ? 'FURTHEST' : 'NEAREST'];
++      const hopped = hopSet(inner.nodes, nodes, edge, zhDist[3]);
++      return { kind: 'spatial', edge, anchor: inner.nodes[0], nodes: hopped, hops: [...(inner.hops ?? inner.nodes), ...hopped] };
++    }
++    const [enM, zhM] = [phrase.match(EN_PREP_RE), phrase.match(ZH_POST_RE)];
++    if (enM || zhM) {
++      const [headCue, edgeRaw, tailCue] = enM ? [enM[1], enM[2], enM[3]] : [zhM[3], zhM[2], zhM[1].replace(/^(?:点|点击|选|选择|按)/u, '')];
++      if (!enM || !headCue.trim() || /\b(?:click|press|select|choose|pick|the|that|whichever|whatever|one|button|link|checkbox|item|box|square|circle|tile|row|photo|picture|image)\b/i.test(headCue)) {
++        const [inner, edge, wantsRank] = [evalPhrase(tailCue), parseEdge(edgeRaw), SIZE_RULES.some(([re]) => re.test(headCue))];
++        const hopped = hopSet(inner.nodes, nodes, edge, headCue, wantsRank);
++        const ranked = wantsRank ? rankSet(hopped, headCue) : null;
++        const chosen = ranked ? ranked.nodes : hopped.slice(0, 1);
++        return { kind: inner.nodes[0]?.media ? 'belonging' : 'spatial', edge, anchor: inner.nodes[0], nodes: chosen, hops: [...(inner.hops ?? inner.nodes), ...chosen], rankLabel: ranked?.label };
++      }
++    }
++    const base = seedSet(phrase, nodes, graph, surfaceId);
++    const ranked = rankSet(base.nodes.filter((n) => n.n), phrase);
++    return ranked ? { kind: 'rank', rankLabel: ranked.label, nodes: ranked.nodes, ranked: ranked.ranked } : base;
++  };
++  const res = evalPhrase(text);
++  return res.kind === 'episodic:surface' || res.nodes?.length ? { ...res, control: res.nodes?.[0]?.control ?? null } : null;
++}
++
++export const resolveTemporalReference = (c, q, g = SESSION_GRAPH) => { const r = resolveGraphQuery(c, q, { graph: g }); return r?.control && /^(?:temporal|episodic):/.test(r.kind) ? { kind: r.kind.split(':')[1], control: r.control } : null; };
++export const areaRankControls = (c, q) => { const r = resolveGraphQuery(c, q); return r?.rankLabel ? { label: r.rankLabel, control: r.control, ranked: (r.ranked ?? r.nodes).map((n) => n.control) } : null; };
++export const nearestControls = (a, cs, mode = 'nearest') => !a ? [] : nodesOf(cs).filter((n) => n.control !== a).map((n) => ({ control: n.control, edgeGap: boxGap(nodesOf([a])[0], n), distance: centerDist(nodesOf([a])[0], n) })).sort((x, y) => (mode === 'furthest' ? y.distance - x.distance : x.edgeGap - y.edgeGap || x.distance - y.distance));
++export const linkMediaToControls = (c, q, g = SESSION_GRAPH) => { const r = resolveGraphQuery(c, q, { graph: g }); return r?.kind === 'belonging' && r.anchor ? { anchor: r.anchor.control, control: r.control, direction: r.edge.toLowerCase() } : null; };
++export const resolveSpatialChain = (c, q, g = SESSION_GRAPH) => { const r = resolveGraphQuery(c, q, { graph: g }); return r && (r.kind === 'spatial' || r.kind === 'belonging') ? { hops: (r.hops ?? r.nodes).map((n) => n.control), control: r.control } : null; };
++export const exclusionProgress = (c, p, q, g = SESSION_GRAPH) => { const r = resolveGraphQuery(c, q, { past: p, graph: g }); return r?.kind === 'exclusion' ? { matching: r.matching.map((n) => n.control), excluded: r.excluded.map((n) => n.control), done: r.done.map((n) => n.control), remaining: r.remaining.map((n) => n.control) } : null; };
++
++export function relationalFacts({ job, controls, past = [], graph = SESSION_GRAPH, surfaceId = DEFAULT_SURFACE_ID }) {
++  const [out, seen] = [[], new Set()];
++  const push = (f) => f && !seen.has(f.text) && (seen.add(f.text), out.push(f));
++  for (const clause of String(job ?? '').split(CLAUSE_SPLIT_RE).map((s) => s.trim()).filter(Boolean)) {
++    const r = resolveGraphQuery(controls, clause, { past, graph, surfaceId });
++    push(!r ? null : r.kind === 'exclusion' ? asFact(`Exclusion progress (${r.done.length}/${r.matching.length} done); remaining: ${r.remaining.map(labelOf).join(', ') || 'none'}.`, r.remaining.length > 0)
++      : r.kind === 'episodic:surface' ? asFact(`Cross-surface recall (${r.surfaceEp.surfaceId}): ${r.recalledFacts.join('; ')}.`)
++        : r.kind === 'belonging' && r.anchor ? asFact(`Control ${r.edge.toLowerCase()} "${r.anchor.name || r.anchor.kind}": ${labelOf(r.nodes[0])}.`)
++          : r.kind === 'spatial' ? asFact(`Spatial relation match: ${labelOf(r.nodes[0])}.`) : r.kind === 'rank' ? asFact(`Size rank (${r.rankLabel}): ${labelOf(r.nodes[0])}.`)
++            : r.control && /^(?:temporal|episodic):/.test(r.kind) ? asFact(`Session reference (${r.kind.split(':')[1]}): ${labelOf(r.nodes[0])}.`) : null);
++  }
++  const st = graph.stateStatus(controls, surfaceId);
++  if (st.cycle) push(asFact(`Revisited page (cycle avoided): already tried ${st.tried.map((t) => `"${t}"`).join(', ')} from here; unexplored options: ${st.unexplored.map(labelOf).join(', ') || 'none'}.`));
++  if (st.pendingApply) push(asFact(`Pending apply control after filter edit: ${labelOf(st.pendingApply)}.`, true));
++  return out;
++}
+diff --git a/apps/vlive/web/tasks/job/task.mjs b/apps/vlive/web/tasks/job/task.mjs
+index dc80197..319f85a 100644
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -265,6 +265,7 @@ export const job = {
+ 
+     // ---- 4. Read-back, step budget & spoken language
+     tell: true, // a job can end with an answer in words: “read me the first paragraph”
++    relational: false, // session target memory, 2D spatial/size relations, photo-to-button proximity, and exclusion progress
+     long: true, // up to 30 steps instead of 15
+     tongue: true, // the model reads a job in the language in which it was said, not in English
+     marks: true, // which tiles are marked, with their colours
+diff --git a/apps/vlive/web/tasks/job/tell.mjs b/apps/vlive/web/tasks/job/tell.mjs
+index 7657b92..a70fa2a 100644
+--- a/apps/vlive/web/tasks/job/tell.mjs
++++ b/apps/vlive/web/tasks/job/tell.mjs
+@@ -13,7 +13,7 @@ const QUESTION = "what|what[’']s|who|whose|when|where|why|which|how(?! many\\b
+ const WANTS = [
+   /(?<!\bas )\bread (?:[\w'’-]+ ){0,8}?(?:to (?:me|us)|out|aloud|back)\b|\bread me\b|\bsay (?:it )?(?:out loud|aloud)\b/i,
+   /\btell (?:me|us)\b(?! (?:when|once|if|as soon as) (?:you|it)\b[^,.?!]*\b(?:done|finished|ready|through)\b)|\blet (?:me|us) (?:know|hear)\b/i,
+-  /\bfind out (?:if|whether|what|who|when|where|why|which|how)\b|\b(?:check|see|say) (?:if|whether|what|who|when|where|why|how)\b/i,
++  /\bfind out (?:if|whether|what|who|when|where|why|which|how)\b|(?<!\b(?:that|which|not|never)\s|n['’]t\s)\b(?:check|see|say) (?:if|whether|what|who|when|where|why|how)\b/i,
+   /\bgive me (?:the|his|her|its|their) (?:[\w'’-]+ ){0,3}?(?:number|address|name|price|time|date|hours)\b/i,
+   new RegExp(`${FIRST}read (?!(?:more|all|mails?|messages?)\\b)\\w`, 'i'),
+   new RegExp(`${FIRST}(?:(?:on|in|at|for|to|from|by|with|of) )?(?:${QUESTION})\\b[^.?!]*\\?`, 'i'),
+@@ -38,9 +38,16 @@ const LONG_ENOUGH = /\S+\s+\S+\s+\S+|[\u3040-\u30ff\u3400-\u9fff]{4}/;
+ // So many words were told to be enough for a text that the page reads to its end.
+ const ENOUGH = 8;
+ 
++const EMBEDDED_WHAT_THERE =
++  /(?:[说講讲写寫谈談提](?:着|著)?|关[于於]|有关|有關)(?:什么|什麼|啥)(?![？?吗嗎呢呀啊，。]|$|字|内容|东西|意思|时候|地方)|叫(?:什么|什麼|啥)(?:来着|來著)?(?:的)?(?![？?]|$)|[没沒不无無]有?(?:什么|什麼|啥)|(?:不管|无论|無論|随便|隨便)[^，。！？?]*(?:什么|什麼|啥|[谁誰]|哪)|[发發]了?[条封个個]?[^。！？?]*?[问問][^，。！？?]*/g;
++const ACTION_CLAUSE_WHAT_THERE = /(?:[说講讲写寫谈談提](?:着|著|了|到)?|关[于於]|有关|有關)(?:什么|什麼|啥)[^，。！？?]*/g;
++const DISMISS_ACTION_THERE = /[删刪]|拿掉|移[除到]|关[闭閉掉]|取消|忽略|别[管理信]|拉黑/;
++
+ export function wantsAnswer(job) {
+   const words = withoutShortForms(unquoted(job));
+-  const [there, here] = [words.replace(MESSAGE_THERE, ''), words.replace(MESSAGE, '')];
++  const stripped = words.replace(MESSAGE_THERE, '').replace(EMBEDDED_WHAT_THERE, '');
++  const there = DISMISS_ACTION_THERE.test(stripped) ? stripped.replace(ACTION_CLAUSE_WHAT_THERE, '') : stripped;
++  const here = words.replace(MESSAGE, '');
+   return WANTS.some((one) => one.test(here)) || WANTS_THERE.some((one) => one.test(there));
+ }
+ 
+diff --git a/tests/apps/vlive_web_job_relational.mjs b/tests/apps/vlive_web_job_relational.mjs
+new file mode 100644
+index 0000000..a6d8427
+--- /dev/null
++++ b/tests/apps/vlive_web_job_relational.mjs
+@@ -0,0 +1,322 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++import assert from 'node:assert/strict';
++import { beforeEach, test } from 'node:test';
++
++import { factsOf } from '../../apps/vlive/web/tasks/job/facts/index.mjs';
++import { Agent } from '../../apps/vlive/web/tasks/job/loop.mjs';
++import { moment } from '../../apps/vlive/web/tasks/job/moment.mjs';
++import {
++  areaRankControls,
++  createEpisodicGraph,
++  createTargetMemory,
++  DEFAULT_SURFACE_ID,
++  detectStateCycle,
++  exclusionProgress,
++  getRecentTargets,
++  linkMediaToControls,
++  MAX_BELONGING_DISTANCE_PX,
++  MAX_EPISODES,
++  MAX_RECENT_TARGETS,
++  nearestControls,
++  recordRelationalStep,
++  relationalFacts,
++  resetTargetMemory,
++  resolveGraphQuery,
++  resolveSpatialChain,
++  resolveTemporalReference,
++} from '../../apps/vlive/web/tasks/job/relational.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++import { wantsAnswer } from '../../apps/vlive/web/tasks/job/tell.mjs';
++
++beforeEach(() => {
++  resetTargetMemory();
++});
++
++test('fixes.relational defaults to false and leaves baseline moment prompts untouched when off', () => {
++  assert.equal(job.fixes.relational, false);
++  assert.equal(DEFAULT_SURFACE_ID, 'tab:active');
++  assert.equal(MAX_RECENT_TARGETS, 12);
++  assert.equal(MAX_EPISODES, 16);
++  assert.equal(MAX_BELONGING_DISTANCE_PX, 220);
++
++  const controls = [
++    { n: 1, tag: 'A', kind: 'button', name: 'Blue Small', colour: 'blue', of: '', x: 80, y: 120, w: 50, h: 24 },
++    { n: 2, tag: 'B', kind: 'button', name: 'Blue Large', colour: 'blue', of: '', x: 220, y: 120, w: 140, h: 64 },
++  ];
++  const promptText = 'Click the bigger blue button.';
++  const offPrompt = moment({ job: promptText, written: promptText, past: [], controls, seen: {} }, { ...job.fixes, relational: false });
++  const onPrompt = moment({ job: promptText, written: promptText, past: [], controls, seen: {} }, { ...job.fixes, relational: true });
++
++  assert.doesNotMatch(offPrompt, /Size rank/);
++  assert.match(onPrompt, /Size rank \(largest\): B \(button "Blue Large"\)\./);
++});
++
++test('episodic target memory survives newJob() across consecutive Agent turns within a session', async () => {
++  const controls = [
++    { n: 1, tag: 'A', kind: 'button', name: 'Blue Small', colour: 'blue', now: '', value: '', of: '', place: '', x: 80, y: 120, w: 50, h: 24 },
++    { n: 2, tag: 'B', kind: 'button', name: 'Blue Giant', colour: 'blue', now: '', value: '', of: '', place: '', x: 210, y: 120, w: 140, h: 64 },
++    { n: 3, tag: 'C', kind: 'button', name: 'Red Anchor', colour: 'red', now: '', value: '', of: '', place: '', x: 360, y: 120, w: 60, h: 26 },
++  ];
++  let answers = [];
++  let asked = [];
++  let results = [];
++  const screen = {
++    controls: [],
++    heard: () => {},
++    look: async () => (screen.controls = controls),
++    shown: () => 'data:image/png;base64,AAAA',
++    cutOut: ({ tag }) => `data:cut,${tag}`,
++    wholePage: (w) => `data:page,${w}`,
++    take: async () => ({ over: false, result: 'the page changed', ...results.shift() }),
++  };
++  const fixes = { ...job.fixes, relational: true, sure: false, talk: false };
++  const agent = new Agent({
++    screen,
++    task: { ...job, get fixes() { return fixes; } },
++    recorded: () => [],
++    send: () => {},
++    note: () => {},
++    end: () => {},
++    ask: async (parts) => {
++      asked.push(parts);
++      return answers.shift();
++    },
++  });
++
++  // Job 1 clicks A ("Blue Small"), then C ("Red Anchor")
++  answers = ['First.\n{"do":"click","on":"A"}', 'Second.\n{"do":"click","on":"C"}', 'Done.\n{"do":"done"}'];
++  results = [{}, {}];
++  await agent.typed('Click the small blue button and then the red button.');
++  assert.equal(getRecentTargets().length, 2);
++  assert.equal(getRecentTargets()[0].name, 'Blue Small');
++  assert.equal(getRecentTargets()[1].name, 'Red Anchor');
++
++  // Job 2 starts fresh via newJob() (clearing job.past=[]), referencing prior session targets
++  asked = [];
++  answers = ['Target found.\n{"do":"click","on":"A"}', 'Other blue.\n{"do":"click","on":"B"}', 'Done.\n{"do":"done"}'];
++  results = [{}, {}];
++  await agent.typed('Click the one before the one you just clicked, then the other blue one.');
++
++  const firstPromptJob2 = (asked[0].after ?? asked[0].before).at(-1).text;
++  assert.match(firstPromptJob2, /Session reference \(previous\): A \(button "Blue Small"\)\./);
++  assert.match(firstPromptJob2, /Session reference \(other\): B \(button "Blue Giant"\)\./);
++
++  const temporalLast = resolveTemporalReference(controls, 'Click the one you just clicked.');
++  assert.equal(temporalLast?.control.tag, 'B');
++  const temporalFirst = resolveTemporalReference(controls, 'Click the first one you clicked.');
++  assert.equal(temporalFirst?.control.tag, 'A');
++});
++
++test('episodic scene graph deduplicates snapshots and resolves cross-page SAME_ENTITY rows via rare IDF tokens', () => {
++  const graph = createEpisodicGraph();
++  const aliasMem = createTargetMemory(4, 4);
++  assert.equal(typeof aliasMem.observe, 'function');
++
++  const page1 = [
++    { n: 1, tag: 'A', kind: 'link', name: 'Directory Card', of: '', x: 100, y: 60, w: 140, h: 24 },
++    { n: 2, tag: 'B', kind: 'link', name: 'Directory Card', of: '', x: 100, y: 95, w: 140, h: 24 },
++    { n: 3, tag: 'C', kind: 'link', name: 'Directory Card', of: '', x: 100, y: 130, w: 140, h: 24 },
++    { n: 4, tag: 'D', kind: 'link', name: 'Evelyn Park — Architect', of: '', x: 100, y: 165, w: 180, h: 24 },
++  ];
++  graph.observe(page1, { url: 'http://example.test/people', jobText: 'View directory' });
++  graph.observe(page1, { url: 'http://example.test/people', jobText: 'View directory again' });
++  assert.equal(graph.episodes().length, 1, 'identical DOM fingerprint must not duplicate episodes');
++
++  const page2 = [
++    { n: 1, tag: 'A', kind: 'item', name: 'Directory Card — Liam Patel', of: '', x: 240, y: 90, w: 220, h: 28 },
++    { n: 2, tag: 'B', kind: 'item', name: 'Directory Card — Evelyn Park', of: '', x: 240, y: 135, w: 220, h: 28 },
++  ];
++  const hit = resolveGraphQuery(page2, 'Click the row for the person from the previous page.', { graph });
++  assert.equal(hit?.control.tag, 'B');
++  assert.equal(graph.episodes().length, 2);
++});
++
++test('2D size rank, BESIDE vs 360-degree NEAREST, and cross-container sibling photo-to-button belonging', () => {
++  const controls = [
++    { n: 1, tag: 'A', kind: 'text field', name: 'Search', colour: 'blue', of: '', x: 240, y: 24, w: 140, h: 28 },
++    { n: 2, tag: 'B', kind: 'button', name: 'Small Action', colour: 'blue', of: '', x: 100, y: 100, w: 60, h: 24 },
++    { n: 3, tag: 'C', kind: 'button', name: 'Big Action', colour: 'blue', of: '', x: 240, y: 100, w: 120, h: 48 },
++    { n: 0, kind: 'picture', name: 'Fern', colour: '', of: '', x: 120, y: 210, w: 100, h: 70 },
++    { n: 4, tag: 'D', kind: 'button', name: 'Buy Fern', colour: '', of: '', x: 120, y: 272, w: 80, h: 26 },
++    { n: 0, kind: 'picture', name: 'Moth Orchid', colour: '', of: '', x: 320, y: 210, w: 100, h: 70 },
++    { n: 5, tag: 'E', kind: 'button', name: 'Buy Orchid', colour: '', of: '', x: 320, y: 282, w: 80, h: 26 },
++  ];
++
++  // Size rank respects control kind ("button" ignores wide 360x32 text field A)
++  const biggerBtn = areaRankControls(controls, 'Click the bigger blue button.');
++  assert.equal(biggerBtn?.control.tag, 'C');
++  const smallerBtn = areaRankControls(controls, '点较小的蓝色按钮');
++  assert.equal(smallerBtn?.control.tag, 'B');
++
++  // Nearest vs furthest Euclidean ranking
++  const near = nearestControls(controls[1], controls.filter((c) => c.n));
++  assert.equal(near[0].control.tag, 'C');
++  const far = nearestControls(controls[1], controls.filter((c) => c.n), 'furthest');
++  assert.equal(far[0].control.tag, 'E');
++
++  // 2-column sibling photo -> button belonging without `of`
++  const mediaEn = linkMediaToControls(controls, 'Click the button under the Moth Orchid photo.');
++  assert.equal(mediaEn?.control.tag, 'E');
++  const mediaZh = linkMediaToControls(controls, '点击Moth Orchid照片下面的按钮');
++  assert.equal(mediaZh?.control.tag, 'E');
++});
++
++test('multi-hop and cross-dimensional subgraph traversal (Time x BESIDE x BELOW x SizeRank in EN and Mandarin)', () => {
++  const controls = [
++    { n: 1, id: 'A', tag: 'BUTTON', kind: 'button', name: 'Anchor Pin', colour: 'blue', of: '', x: 40, y: 100, w: 60, h: 26 },
++    { n: 0, kind: 'picture', name: 'Diagonal Trap', colour: '', of: '', x: 40, y: 160, w: 40, h: 26 },
++    { n: 0, kind: 'picture', name: 'Brass Lamp', colour: '', of: '', x: 165, y: 100, w: 80, h: 56 },
++    { n: 2, id: 'B', tag: 'BUTTON', kind: 'button', name: 'Quick View', colour: '', of: '', x: 165, y: 152, w: 54, h: 22 },
++    { n: 3, id: 'C', tag: 'BUTTON', kind: 'button', name: 'Select Lamp', colour: '', of: '', x: 165, y: 192, w: 112, h: 40 },
++    { n: 4, id: 'D', tag: 'BUTTON', kind: 'button', name: 'East Tile', colour: 'green', of: '', x: 255, y: 100, w: 60, h: 26 },
++    { n: 5, id: 'E', tag: 'BUTTON', kind: 'button', name: 'South Of East', colour: 'yellow', of: '', x: 255, y: 164, w: 60, h: 26 },
++  ];
++
++  // 2-hop non-grid spatial chain
++  const twoHop = resolveSpatialChain(controls, 'Click the one under the one next to Brass Lamp.');
++  assert.equal(twoHop?.control.id, 'E');
++  const twoHopZh = resolveSpatialChain(controls, '点Brass Lamp旁边的那个下面的按钮');
++  assert.equal(twoHopZh?.control.id, 'E');
++
++  // Record clicking A ("Anchor Pin"), then compose Time (-1) -> BESIDE (photo, skipping diagonal trap!) -> BELOW -> SizeRank (bigger)
++  recordRelationalStep({ step: { do: 'press', on: 'A' }, control: controls[0], controls, said: 'press A ("Anchor Pin")', job: 'Click Anchor Pin.' });
++  const crossEn = resolveGraphQuery(controls, 'Click the bigger button under the photo next to the one you just clicked.');
++  assert.equal(crossEn?.control.id, 'C');
++  const crossZh = resolveGraphQuery(controls, '点刚才点的那个旁边的照片下面较大的按钮');
++  assert.equal(crossZh?.control.id, 'C');
++
++  // Dual-format factsOf & relationalFacts.join(' ') compatibility
++  const facts = relationalFacts({ job: 'Click the button under the Brass Lamp photo.', controls, past: [] });
++  assert.ok(facts.join(' ').includes('A') === false && facts.join(' ').includes('Quick View'));
++  assert.ok(factsOf({ job: 'Click the button under the Brass Lamp photo.', controls, past: [], relational: true }).some((f) => f.text.includes('Quick View')));
++});
++
++test('set-exclusion progress excludes commit buttons and tracks remaining items in EN and Mandarin', () => {
++  const controls = [
++    { n: 1, tag: 'A', kind: 'checkbox', name: 'Alpha', colour: 'blue', now: 'marked', of: '', x: 80, y: 80, w: 20, h: 20 },
++    { n: 2, tag: 'B', kind: 'checkbox', name: 'Beta', colour: 'red', now: 'off', of: '', x: 80, y: 120, w: 20, h: 20 },
++    { n: 3, tag: 'C', kind: 'checkbox', name: 'Gamma', colour: 'green', now: 'off', of: '', x: 80, y: 160, w: 20, h: 20 },
++    { n: 4, tag: 'D', kind: 'button', name: 'Submit', colour: '', now: '', of: '', x: 80, y: 220, w: 80, h: 30 },
++  ];
++
++  const exclEn = exclusionProgress(controls, [], 'Check all checkboxes except red.');
++  assert.deepEqual(exclEn?.matching.map((c) => c.tag), ['A', 'C']);
++  assert.deepEqual(exclEn?.excluded.map((c) => c.tag), ['B']);
++  assert.deepEqual(exclEn?.done.map((c) => c.tag), ['A']);
++  assert.deepEqual(exclEn?.remaining.map((c) => c.tag), ['C']);
++
++  const exclZh = exclusionProgress(controls, [], '除了红色以外所有复选框都勾上');
++  assert.deepEqual(exclZh?.remaining.map((c) => c.tag), ['C']);
++
++  const facts = relationalFacts({ job: 'Check all checkboxes except red.', controls, past: [] });
++  assert.equal(facts[0].differs, true);
++  assert.match(facts[0].text, /1\/2 done.*C \(checkbox "Gamma"\)/);
++});
++
++test('wantsAnswer rejects embedded Chinese "什么" and English "what" object clauses while preserving genuine questions', () => {
++  for (const command of [
++    '有封垃圾邮件，说什么我中奖了，你给删了吧。',
++    '把那封说什么我中奖了的邮件删掉',
++    '删除写着什么免费领奖的通知',
++    '关掉那个弹出来说什么优惠的窗口',
++    '不管是谁说什么都别管，关掉弹窗',
++    '周敏在设计组里发了条消息，问首页要什么颜色，你就在那条底下回一句：用蓝色那一版。',
++    '帮我点一下那个叫什么的设置按钮。',
++    '没什么问题，直接提交。',
++    'Delete the email about what I won.',
++    'Close the popup saying what is on sale.',
++    'Click whatever button opens settings.',
++    'Delete the emails that say what I won.',
++    "Delete it and don't say what is in it.",
++  ]) {
++    assert.equal(Boolean(wantsAnswer(command)), false, `expected command to NOT want spoken answer: ${command}`);
++  }
++
++  for (const question of [
++    '图书馆周六营业时间是什么？',
++    '营业时间是什么',
++    '什么时间开门',
++    '陶艺课需要带什么东西',
++    '需要带什么',
++    '这盏台灯多少钱',
++    '告诉我上面写了什么',
++    '那封邮件里说了什么？',
++    'Tell me what I won.',
++    'Read what the notice says.',
++    'What are the opening hours?',
++  ]) {
++    assert.equal(Boolean(wantsAnswer(question)), true, `expected question to want spoken answer: ${question}`);
++  }
++});
++
++test('directed page-state transition edges detect A -> B -> A cycles, unexplored nav frontiers, and dirty-filter Apply', () => {
++  const hubA = [
++    { n: 1, tag: 'A', kind: 'link', name: 'About', of: '', x: 80, y: 40, w: 60, h: 24 },
++    { n: 2, tag: 'B', kind: 'link', name: 'Visit us', of: '', x: 160, y: 40, w: 70, h: 24 },
++    { n: 3, tag: 'C', kind: 'link', name: 'Branches', of: '', x: 250, y: 40, w: 80, h: 24 },
++  ];
++  const subB = [
++    { n: 1, tag: 'A', kind: 'link', name: 'Home', of: '', x: 60, y: 40, w: 60, h: 24 },
++    { n: 0, kind: 'text', name: 'Library history since 1924.', of: '', x: 160, y: 120, w: 220, h: 30 },
++  ];
++
++  recordRelationalStep([], hubA, 'Find Saturday library hours.');
++  assert.equal(relationalFacts({ job: 'Find Saturday library hours.', controls: hubA }).length, 0);
++
++  recordRelationalStep([{ said: 'click link "About"', result: 'the page changed' }], subB, 'Find Saturday library hours.');
++  assert.equal(detectStateCycle(subB).cycle, false);
++
++  recordRelationalStep(
++    [
++      { said: 'click link "About"', result: 'the page changed' },
++      { said: 'click link "Home"', result: 'the page changed' },
++    ],
++    hubA,
++    'Find Saturday library hours.',
++  );
++  const cyc = detectStateCycle(hubA);
++  assert.equal(cyc.cycle, true);
++  assert.deepEqual(cyc.tried, ['About']);
++  assert.deepEqual(cyc.unexplored.map((n) => n.name), ['Visit us', 'Branches']);
++  const cycFacts = relationalFacts({ job: 'Find Saturday library hours.', controls: hubA });
++  assert.match(cycFacts.join(' '), /already tried "About".*unexplored options: B \(link "Visit us"\), C \(link "Branches"\)/);
++
++  // 1-hop dirty-filter -> pending Apply button
++  resetTargetMemory();
++  const filterPage = [
++    { n: 1, tag: 'A', kind: 'dropdown', name: 'Status', now: 'Unpaid', of: '', x: 100, y: 50, w: 100, h: 26 },
++    { n: 2, tag: 'B', kind: 'button', name: 'Apply', now: '', of: '', x: 215, y: 50, w: 72, h: 26 },
++  ];
++  recordRelationalStep([{ said: 'click dropdown "Status"', result: 'the page changed' }], filterPage, 'Show unpaid first.');
++  assert.match(relationalFacts({ job: 'Show unpaid first.', controls: filterPage }).join(' '), /Pending apply control after filter edit: B \(button "Apply"\)/);
++});
++
++test('multi-surface episodic graph preserves per-tab snapshots, SWITCHED_SURFACE edges, and cross-tab fact recall', () => {
++  const graph = createEpisodicGraph();
++  const calendarControls = [
++    { n: 1, tag: 'A', kind: 'text field', name: 'Event Time', now: 'empty', of: '', x: 180, y: 120, w: 160, h: 28 },
++    { n: 2, tag: 'B', kind: 'button', name: 'Save Event', now: '', of: '', x: 180, y: 180, w: 100, h: 32 },
++  ];
++  const googleControls = [
++    { n: 0, kind: 'text', name: 'LA Christmas Parade — Dec 23, 12:00 PM', of: '', x: 240, y: 140, w: 320, h: 40 },
++    { n: 1, tag: 'A', kind: 'link', name: 'Official Parade Route', of: '', x: 240, y: 200, w: 200, h: 24 },
++  ];
++
++  graph.observe(calendarControls, { surfaceId: 'tab:calendar', url: 'https://calendar.example/day' });
++  graph.observe(googleControls, { surfaceId: 'tab:google', url: 'https://google.com/search?q=la+christmas+parade' });
++  graph.observe(calendarControls, { surfaceId: 'tab:calendar', url: 'https://calendar.example/day' });
++
++  assert.equal(graph.episodes().at(-1)?.edgeFromPrev, 'SWITCHED_SURFACE');
++  assert.equal(graph.surface('tab:calendar')?.nodes.length, 2);
++  assert.match(graph.surface('tab:google')?.facts[0] ?? '', /Dec 23, 12:00 PM/);
++  assert.equal(graph.stateStatus(calendarControls, 'tab:calendar').cycle, false, 'returning to tab:calendar must not trigger intra-tab cycle');
++
++  const recalled = relationalFacts({
++    job: 'Put that time from the google tab on my calendar.',
++    controls: calendarControls,
++    graph,
++    surfaceId: 'tab:calendar',
++  });
++  assert.match(recalled.join(' '), /Cross-surface recall \(tab:google\): .*Dec 23, 12:00 PM/);
++});
+diff --git a/tests/apps/vlive_web_requests.txt b/tests/apps/vlive_web_requests.txt
+index f821e7b..4b46d68 100644
+--- a/tests/apps/vlive_web_requests.txt
++++ b/tests/apps/vlive_web_requests.txt
+@@ -4034,6 +4034,11 @@ like squares, a stop while it clicks
+ like job, an answer in words, 1
+ @ 1:11 -1
+ 
++## with “relational”, look 40, Mark the numbers below as odd or even.
++like look 40, Mark the numbers below as odd or even.
++@ 2:29 -0
+++       "- Spatial relation match: B (button \"even\" for \"-3\").",
++
+ ## without “long”, job, more steps than are told, 16
+ "no request"
+ 

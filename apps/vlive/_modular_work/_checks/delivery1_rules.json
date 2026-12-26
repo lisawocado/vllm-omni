@@ -1,0 +1,85 @@
+{
+  "description": "Strict Delivery 1 architectural invariants for apps/vlive/web",
+  "failOnDeadExports": true,
+  "requireMjsExt": true,
+  "layers": [
+    { "name": "lib", "match": "^lib/" },
+    { "name": "models_request", "match": "^models/request\\.mjs$" },
+    { "name": "models_ir", "match": "^models/ir\\.mjs$" },
+    { "name": "models_index", "match": "^models/index\\.mjs$" },
+    { "name": "models_qwen", "match": "^models/qwen_omni/" },
+    { "name": "models_other", "match": "^models/(?!request\\.mjs$|ir\\.mjs$|index\\.mjs$|qwen_omni/)" },
+    { "name": "runtime", "match": "^runtime/" },
+    { "name": "tasks_registry", "match": "^tasks/registry\\.mjs$" },
+    { "name": "task_squares", "match": "^tasks/squares/" },
+    { "name": "task_form", "match": "^tasks/form/" },
+    { "name": "task_computer", "match": "^tasks/computer/" },
+    { "name": "task_practice", "match": "^tasks/practice/" },
+    { "name": "task_job", "match": "^tasks/job/" },
+    { "name": "worklet", "match": "^mic_worklet\\.mjs$" },
+    { "name": "root_entry", "match": "^[^/]+\\.mjs$" }
+  ],
+  "allow": {
+    "lib": ["lib"],
+    "models_request": ["lib"],
+    "models_ir": ["lib"],
+    "models_index": ["lib", "models_request", "models_ir", "models_qwen", "models_other"],
+    "models_qwen": ["lib", "models_request", "models_ir", "models_qwen"],
+    "models_other": ["lib", "models_request", "models_ir", "models_other", "models_qwen"],
+    "runtime": ["lib", "models_index", "models_request", "models_ir", "runtime"],
+    "tasks_registry": ["lib", "task_squares", "task_form", "task_computer", "task_practice", "task_job"],
+    "task_squares": ["lib", "models_index", "models_request", "models_ir", "runtime", "task_squares"],
+    "task_form": ["lib", "models_index", "models_request", "models_ir", "runtime", "task_form"],
+    "task_computer": ["lib", "models_index", "models_request", "models_ir", "runtime", "task_computer"],
+    "task_practice": ["lib", "models_index", "models_request", "models_ir", "runtime", "task_practice"],
+    "task_job": ["lib", "models_index", "models_request", "models_ir", "runtime", "task_job"],
+    "worklet": [],
+    "root_entry": ["lib", "models_index", "models_request", "models_ir", "runtime", "tasks_registry"]
+  },
+  "forbid": [
+    {
+      "from": "^(?!models/)",
+      "to": "^models/(?!index\\.mjs$|request\\.mjs$|ir\\.mjs$)",
+      "reason": "Single model entry point: files outside models/ must import models/index.mjs, models/request.mjs, or models/ir.mjs — never a specific model adapter directly"
+    },
+    {
+      "from": "^models/request\\.mjs$",
+      "to": "^models/(?!request\\.mjs$)",
+      "reason": "models/request.mjs must stay model-agnostic (no direct model adapter import)"
+    },
+    {
+      "from": "^models/ir\\.mjs$",
+      "to": "^models/(?!ir\\.mjs$)",
+      "reason": "models/ir.mjs must stay model-agnostic (Canonical IR depends only on lib/)"
+    },
+    {
+      "from": "^runtime/",
+      "to": "^tasks/",
+      "reason": "runtime/** must not depend on tasks/**"
+    }
+  ],
+  "promptBoundary": {
+    "allowedDirs": ["models/"],
+    "whitelistedFiles": ["page_reader.js", "page_user.js"],
+    "forbiddenPatterns": [
+      { "pattern": "<tool_call>|<\\/tool_call>|<tools>|<\\/tools>", "reason": "Qwen XML wire tag outside models/" },
+      { "pattern": "<point\\b[^>]*(?:\\bx=|\\by=|\\/?>)|<points\\b", "reason": "MolmoWeb2 <point>/<points> wire tag outside models/" },
+      { "pattern": "In English:", "reason": "Model-facing prompt glue (\"In English:\") leaked outside models/" },
+      { "pattern": "Transcribe the (?:English )?audio into text", "reason": "Transcription prompt leaked outside models/" },
+      { "pattern": "The original content of this audio is:", "reason": "Transcription prefill leaked outside models/" }
+    ]
+  },
+  "ceilings": {
+    "maxLines": 450,
+    "maxFanOut": 12,
+    "exemptBarrels": true,
+    "exemptDataFiles": [
+      "models/qwen_omni/stop_examples.mjs"
+    ]
+  },
+  "economy": {
+    "maxSloc": 12164,
+    "maxMicroModules": 0,
+    "failOnTrivialWrappers": true
+  }
+}

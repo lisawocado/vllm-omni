@@ -1,0 +1,2116 @@
+diff -ruN a/apps/vlive/web/index.html b/apps/vlive/web/index.html
+--- a/apps/vlive/web/index.html
++++ b/apps/vlive/web/index.html
+@@ -149,6 +149,10 @@
+         <button id="start">Start</button>
+         <button id="stop" type="button" disabled>Stop</button>
+         <button id="download" type="button" disabled>Save trace</button>
++        <div id="topology-box">
++          <label for="topology-spec">Model graph topology (optional JSON or role spec)</label>
++          <input id="topology-spec" autocomplete="off" placeholder="single (or JSON / grounder:http://...)" />
++        </div>
+         <fieldset id="settings">
+           <!-- 1. Task & task-specific controls -->
+           <label for="task">Task</label>
+diff -ruN a/apps/vlive/web/main.mjs b/apps/vlive/web/main.mjs
+--- a/apps/vlive/web/main.mjs
++++ b/apps/vlive/web/main.mjs
+@@ -6,6 +6,7 @@
+ import { attachTab, TASKS } from './tasks/registry.mjs';
+ 
+ const tabId = globalThis.chrome?.sidePanel && Number(new URLSearchParams(location.search).get('tab'));
++import { resolveTopology } from './runtime/model_graph.mjs';
+ const NOUNS = { click: 'click', type_text: 'text' };
+ const OUTCOMES = {
+   empty: ({ kind }) => `${kind === 'click' ? 'clicked' : 'typed'}, but nothing changed`,
+@@ -208,6 +209,27 @@
+   clicked(place, seen !== screen.squares);
+ });
+ for (const type of ['scroll', 'resize']) window.addEventListener(type, () => pointer?.shifted(mouse && placeOf(mouse)));
++
++function wireTopologyInput() {
++  const el = byId('topology-spec');
++  if (!el || wireTopologyInput.wired === el) return;
++  wireTopologyInput.wired = el;
++  try {
++    const saved = globalThis.localStorage?.getItem?.('vlive.topology') || '';
++    if (saved && !el.value) el.value = saved;
++  } catch {}
++  el.addEventListener?.('change', () => {
++    const val = el.value.trim();
++    try {
++      if (val) globalThis.localStorage?.setItem?.('vlive.topology', val);
++      else globalThis.localStorage?.removeItem?.('vlive.topology');
++      session?.setTopology?.(resolveTopology(val || null));
++    } catch (err) {
++      status(`Topology error: ${err.message}`);
++    }
++  });
++}
++wireTopologyInput();
+ 
+ function ended(reason) {
+   session = null;
+diff -ruN a/apps/vlive/web/models/index.mjs b/apps/vlive/web/models/index.mjs
+--- a/apps/vlive/web/models/index.mjs
++++ b/apps/vlive/web/models/index.mjs
+@@ -1,6 +1,208 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+ 
++export * from './ir.mjs';
++import { asIntent, asPlan, asSpeech, asVerify, normalizePointToView, PERSONAL_REFUSAL, resolvePointToControl } from './ir.mjs';
++import { molmoweb2 } from './molmoweb2.mjs';
++import * as qwenRoleCalls from './qwen_omni/calls.mjs';
++import * as qwenRoleWords from './qwen_omni/index.mjs';
++import { createRequestBuilder as createRoleBuilder } from './request.mjs';
++export { molmoweb2 };
++
++const CONFIRM_CHOICE_SCHEMA = Object.freeze({
++  type: 'object', additionalProperties: false, required: ['answer'],
++  properties: { answer: { type: 'string', enum: ['yes', 'not_yes'] } },
++});
++const TURN_ACT_MAP = { stop: 'stop', confirm_no: 'agree_no', confirm_yes: 'agree_yes', modify: 'change', aside: 'aside', task: 'new' };
++const qwenRoleReq = createRoleBuilder(qwenRoleCalls, { nativeTools: false, structuredRegex: false, continueFinalMessage: true, logprobs: true, duplexTools: true });
++const isAsciiAlpha = (c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
++const isAsciiAlnum = (c) => isAsciiAlpha(c) || (c >= '0' && c <= '9');
++const letterToNum = (s) => (typeof s === 'string' && s.length >= 1 && s.length <= 2 && [...s].every(isAsciiAlpha) ? [...s.toUpperCase()].reduce((n, c) => 26 * n + c.charCodeAt(0) - 64, 0) : Number(s));
++const numToLetter = (n) => (n > 26 ? numToLetter(Math.floor((n - 1) / 26)) + numToLetter(((n - 1) % 26) + 1) : String.fromCharCode(64 + n));
++
++function hasWord(hayUpper, wordUpper) {
++  for (let pos = 0; ; ) {
++    const i = hayUpper.indexOf(wordUpper, pos);
++    if (i === -1) return false;
++    if (!isAsciiAlnum(i > 0 ? hayUpper[i - 1] : '') && !isAsciiAlnum(hayUpper[i + wordUpper.length] ?? '')) return true;
++    pos = i + wordUpper.length;
++  }
++}
++
++function parseJsonLoose(raw) {
++  const txt = String(raw ?? '').trim(), i = txt.indexOf('{'), j = txt.lastIndexOf('}');
++  if (i < 0 || j <= i) return null;
++  try {
++    const obj = JSON.parse(txt.slice(i, j + 1));
++    return obj?.arguments && typeof obj.arguments === 'object' ? obj.arguments : typeof obj?.arguments === 'string' ? JSON.parse(obj.arguments) : obj;
++  } catch { return null; }
++}
++
++function resolveTarget(rawOn, controls = [], letters = true) {
++  if (rawOn == null || rawOn === '') return null;
++  if (typeof rawOn === 'number' && Number.isInteger(rawOn)) return rawOn;
++  const s = String(rawOn).trim(), n = letters ? letterToNum(s) : Number(s);
++  if (Number.isInteger(n) && n > 0 && (!controls.length || controls.some((c) => c.n === n))) return n;
++  const byName = controls.filter((c) => c.n && String(c.name ?? '').toLowerCase() === s.toLowerCase());
++  return byName.length === 1 ? byName[0].n : null;
++}
++
++const qwenRoleCodec = {
++  id: 'qwen_omni',
++  label: 'Qwen3-Omni (XML & Letter Marks)',
++  capabilities: { silentWorker: false, visionPointing: false, pixelGrounder: false, actionFirst: false },
++  encode(role, ir = {}, ctx = {}) {
++    const model = ctx.model || 'Qwen/Qwen3-Omni-30B-A3B-Instruct';
++    if (role === 'listener') {
++      if (ctx.parts) {
++        const { form, ...cleanParts } = ctx.parts, isConfirm = String(form ?? '').includes('yes');
++        const instructions = isConfirm ? `${cleanParts.instructions ?? ''}\nReply ONLY with JSON: {"answer":"yes"} or {"answer":"not_yes"}.`.trim() : cleanParts.instructions;
++        const req = qwenRoleReq.question(model, { ...cleanParts, ...(instructions && { instructions }), silent: !ir.sound?.length, maxTokens: isConfirm ? 24 : (cleanParts.maxTokens ?? ctx.maxTokens ?? 200) }, ir.sound ?? [], 16000);
++        return isConfirm ? { ...req, response_format: { type: 'json_schema', json_schema: { name: 'confirm_choice', strict: true, schema: CONFIRM_CHOICE_SCHEMA } } } : req;
++      }
++      const prompt = ctx.midJob ? qwenRoleWords.talk.question({ job: ir.jobText || qwenRoleWords.moments.UNWRITTEN, state: 'running' }) : { after: [{ type: 'text', text: qwenRoleWords.writeDown(ir.language === 'zh' ? '' : 'English') }] };
++      const { form: _dropped, ...cleanPrompt } = prompt;
++      return qwenRoleReq.question(model, { ...cleanPrompt, silent: !ir.sound?.length, maxTokens: ctx.maxTokens ?? 160 }, ir.sound ?? [], 16000);
++    }
++    if (role === 'verifier') {
++      const p = ir.proposals?.[0], tag = p?.targetId ? numToLetter(p.targetId) : (p?.targetLabel || 'unknown');
++      return qwenRoleReq.question(model, { silent: true, after: [...(ir.screenshotUrl ? [{ type: 'image_url', image_url: { url: ir.screenshotUrl } }] : []), { type: 'text', text: `The job: ${ir.jobText}\nProposed step: ${p?.op ?? 'wait'} on ${tag}.\nReply APPROVE or REVISE: <reason> with {"do": ...}.` }], maxTokens: ctx.maxTokens ?? 160 }, [], 16000);
++    }
++    if (role === 'grounder') {
++      return qwenRoleReq.question(model, { silent: true, after: [...(ir.screenshotUrl ? [{ type: 'image_url', image_url: { url: ir.screenshotUrl } }] : []), { type: 'text', text: `Locate "${ir.targetQuery || ir.jobText}" in the 640x480 image as JSON: {"at": [x, y]}.` }], maxTokens: ctx.maxTokens ?? 80 }, [], 16000);
++    }
++    if (role === 'speaker') return qwenRoleReq.question(model, { silent: true, after: [{ type: 'text', text: ir.text ?? '' }], maxTokens: 120 }, [], 16000);
++    const fixes = { letters: true, tell: true, ...(ir.fixes ?? {}) };
++    const list = (ir.controls ?? []).filter((c) => c.n && !c.out).map((c) => `${fixes.letters ? numToLetter(c.n) : c.n}. ${c.kind} "${c.name ?? ''}", at ${c.x},${c.y}`).join('\n');
++    const peers = (ir.proposals ?? []).length ? `\n\nPeer proposals:\n${ir.proposals.map((p) => `- {"do": "${p.op}"${p.targetId ? `, "on": "${numToLetter(p.targetId)}"` : ''}} (${p.rationale || 'peer'})`).join('\n')}` : '';
++    const feedback = (ir.critiques ?? []).length ? `\n\nVerifier feedback: ${ir.critiques.flatMap((c) => c.issues).join(' ')}` : '';
++    const promptText = (ctx.formattedMoment ?? `The job: ${ir.jobText}\n\nWhat can be seen now:\n${list || '(nothing)'}\n\nWhat is the next step?`) + peers + feedback;
++    return qwenRoleReq.question(model, {
++      silent: Boolean(ctx.silent) || !ir.sound?.length,
++      instructions: ctx.instructions || (qwenRoleWords.rules(fixes, false, '') + qwenRoleWords.examples(fixes, [])),
++      after: [...(ir.screenshotUrl ? [{ type: 'image_url', image_url: { url: ir.screenshotUrl } }] : []), ...(ir.extraImages ?? []).map((url) => ({ type: 'image_url', image_url: { url } })), { type: 'text', text: promptText }],
++      maxTokens: ctx.maxTokens ?? 220,
++    }, ir.sound ?? [], 16000);
++  },
++  decode(role, raw, ir = {}) {
++    const text = String(raw ?? '').trim(), lower = text.toLowerCase(), obj = parseJsonLoose(text);
++    if (role === 'listener') {
++      if (obj?.turn_act && TURN_ACT_MAP[obj.turn_act]) {
++        return asIntent({ action: TURN_ACT_MAP[obj.turn_act], transcript: text, language: ir.language || 'en', urgent: obj.turn_act === 'stop' || obj.turn_act === 'confirm_no', turnIntent: obj });
++      }
++      if (obj?.answer === 'yes' || obj?.answer === 'not_yes') return asIntent({ action: obj.answer === 'yes' ? 'agree_yes' : 'agree_no', transcript: obj.answer, language: ir.language || 'en', urgent: false });
++      if (obj?.action) return asIntent(obj);
++      if (lower === 'yes' || lower === 'not_yes') return asIntent({ action: lower === 'yes' ? 'agree_yes' : 'agree_no', transcript: text, language: ir.language || 'en', urgent: false });
++      if (lower.includes('<tool_call>')) {
++        const kind = qwenRoleWords.talk.read(text), map = { stop: 'stop', change: 'change', go_on: 'continue', new: 'new', else: 'aside' };
++        return asIntent({ action: map[kind] || 'new', transcript: text, language: ir.language || 'en' });
++      }
++      return asIntent({ action: lower === 'stop' || lower === 'stop!' ? 'stop' : 'new', transcript: text, language: ir.language || 'en' });
++    }
++    if (role === 'verifier') {
++      if (obj?.verdict) return asVerify({ verdict: obj.verdict, issues: obj.issues ?? [text], suggestedPlan: obj.suggestedPlan ? asPlan(obj.suggestedPlan) : null });
++      const up = text.toUpperCase();
++      if (hasWord(up, 'APPROVE') && !hasWord(up, 'REVISE') && !hasWord(up, 'REJECT')) return asVerify({ verdict: 'approve' });
++      const suggested = obj?.do ? qwenRoleCodec.decode('planner', text, ir) : null;
++      return asVerify({ verdict: hasWord(up, 'REJECT') && !hasWord(up, 'REVISE') ? 'reject' : 'revise', issues: [text], suggestedPlan: suggested });
++    }
++    if (role === 'grounder') {
++      const at = obj?.at ?? obj?.point;
++      if (Array.isArray(at) && at.length >= 2) {
++        const hit = resolvePointToControl([Number(at[0]), Number(at[1])], ir.controls ?? []);
++        return asPlan({ op: 'click', targetId: hit.control?.n ?? null, point: [Number(at[0]), Number(at[1])], coordSpace: 'view', blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
++      }
++      return asPlan({ op: 'wait', needsGrounding: true });
++    }
++    if (role === 'speaker') return asSpeech({ text, language: ir.language || 'en' });
++    const why = text.split('{')[0].trim().slice(0, 240);
++    if (!obj) return asPlan({ op: 'wait', rationale: why, needsGrounding: true });
++    const op = obj.do || obj.op || 'wait', targetId = resolveTarget(obj.on ?? obj.targetId, ir.controls ?? [], ir.fixes?.letters !== false);
++    const at = Array.isArray(obj.at ?? obj.point) ? (obj.at ?? obj.point) : null;
++    const from = Array.isArray(obj.from) && obj.from.length >= 2 ? [Number(obj.from[0]), Number(obj.from[1])] : null;
++    const to = Array.isArray(obj.to) && obj.to.length >= 2 ? [Number(obj.to[0]), Number(obj.to[1])] : obj.to !== undefined && obj.to !== null && obj.to !== '' ? (resolveTarget(obj.to, ir.controls ?? [], ir.fixes?.letters !== false) ?? obj.to) : null;
++    const value = obj.value !== undefined && obj.value !== null && obj.value !== '' && Number.isFinite(Number(obj.value)) ? Number(obj.value) : undefined;
++    const scale = obj.scale !== undefined && obj.scale !== null && obj.scale !== '' && Number.isFinite(Number(obj.scale)) ? Number(obj.scale) : undefined;
++    const direction = typeof obj.direction === 'string' ? obj.direction : '';
++    const placeEntries = ['row', 'column', 'table', 'what'].filter((k) => obj[k] !== undefined && obj[k] !== null && obj[k] !== '').map((k) => [k, obj[k]]);
++    const place = placeEntries.length ? Object.fromEntries(placeEntries) : null, targetCtrl = targetId != null ? (ir.controls ?? []).find((c) => c.n === targetId) : null;
++    const isDrawingStep = (op === 'click' || op === 'type') && !at && (Boolean(obj.what) || targetCtrl?.kind === 'drawing' || targetCtrl?.kind === 'corners');
++    const needsGrounding = Boolean(obj.needsGrounding) || isDrawingStep || ((op === 'click' || op === 'type') && targetId == null && !at && !(place && (place.row !== undefined || place.column !== undefined)));
++    return asPlan({
++      op, targetId,
++      targetLabel: obj.what || obj.target || obj.targetLabel || (isDrawingStep ? (targetCtrl?.name || ir.jobText) : '') || (typeof obj.on === 'string' && targetId == null ? obj.on : ''),
++      point: at ? [Number(at[0]), Number(at[1])] : null, coordSpace: obj.coordSpace || (at ? 'view' : null),
++      ...(from && { from }), ...(to != null && { to }), ...(value !== undefined && { value }), ...(scale !== undefined && { scale }), ...(direction && { direction }), ...(typeof obj.risk === 'string' && { risk: obj.risk }),
++      place, text: obj.text ?? '', dy: Number(obj.dy) || 0, key: obj.key ?? '', rationale: obj.rationale || why, needsGrounding,
++    });
++  },
++};
++
++const openAiJsonCodec = {
++  id: 'openai_json',
++  label: 'OpenAI Native JSON Schema',
++  capabilities: { silentWorker: true, visionPointing: false, pixelGrounder: false, actionFirst: true },
++  encode(role, ir = {}, ctx = {}) {
++    const model = ctx.model || 'gpt-4o-mini';
++    if (role === 'verifier') {
++      return {
++        model, temperature: 0, max_tokens: ctx.maxTokens ?? 160,
++        messages: [
++          { role: 'system', content: 'Verify the proposed browser action. Reply with JSON: {"verdict":"approve"|"revise"|"reject","issues":["..."],"suggestedPlan":null}.' },
++          { role: 'user', content: JSON.stringify({ goal: ir.jobText, proposal: ir.proposals?.[0], controls: (ir.controls ?? []).map(({ n, kind, name }) => ({ id: n, kind, name })) }) },
++        ],
++      };
++    }
++    if (role === 'listener') {
++      return {
++        model, temperature: 0, max_tokens: ctx.maxTokens ?? 120,
++        messages: [{ role: 'system', content: 'Classify user utterance as JSON: {"action":"new"|"change"|"stop"|"continue"|"aside","transcript":"...","language":"en"}.' }, { role: 'user', content: ir.transcript || ir.jobText || '' }],
++      };
++    }
++    const content = [
++      ...(ir.screenshotUrl ? [{ type: 'image_url', image_url: { url: ir.screenshotUrl } }] : []),
++      { type: 'text', text: JSON.stringify({ goal: ir.jobText, controls: (ir.controls ?? []).filter((c) => c.n && !c.out).map(({ n, kind, name, x, y }) => ({ id: n, kind, name, x, y })), proposals: (ir.proposals ?? []).map(({ op, targetId, targetLabel, text }) => ({ op, targetId, targetLabel, text })), critiques: (ir.critiques ?? []).map(({ verdict, issues }) => ({ verdict, issues })) }) },
++    ];
++    const actionFirst = ctx.actionFirst ?? openAiJsonCodec.capabilities.actionFirst;
++    const sys = actionFirst
++      ? 'Choose the next browser step as pure action-first JSON (emit "op" and target fields first; omit "rationale" unless needed): {"op":"click"|"type"|"scroll"|"key"|"wait"|"tell"|"done","targetId":1,"targetLabel":"","text":"","needsGrounding":false}.'
++      : 'Choose the next browser step as pure JSON: {"op":"click"|"type"|"scroll"|"key"|"wait"|"tell"|"done","targetId":1,"targetLabel":"","text":"","needsGrounding":false,"rationale":""}.';
++    return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 200, messages: [{ role: 'system', content: sys }, { role: 'user', content }] };
++  },
++  decode(role, raw, ir = {}) {
++    const obj = parseJsonLoose(raw) ?? {};
++    if (role === 'listener') return asIntent(obj);
++    if (role === 'verifier') return asVerify({ verdict: obj.verdict || 'approve', issues: obj.issues ?? [], suggestedPlan: obj.suggestedPlan ? asPlan(obj.suggestedPlan) : null });
++    if (role === 'speaker') return asSpeech({ text: obj.text ?? String(raw ?? '').trim(), language: ir.language || 'en' });
++    const vp = obj.point ? normalizePointToView(obj.point, obj.coordSpace || 'view') : null, hit = vp ? resolvePointToControl(vp, ir.controls ?? []) : { control: null, sensitive: false };
++    const targetId = obj.targetId ?? hit.control?.n ?? resolveTarget(obj.on, ir.controls ?? [], true), op = obj.op || obj.do || 'wait';
++    return asPlan({ op, targetId, targetLabel: obj.targetLabel ?? '', point: vp ? [Math.round(vp[0]), Math.round(vp[1])] : null, coordSpace: vp ? 'view' : null, text: obj.text ?? '', dy: Number(obj.dy) || 0, key: obj.key ?? '', rationale: obj.rationale ?? '', needsGrounding: Boolean(obj.needsGrounding) || ((op === 'click' || op === 'type') && targetId == null && !vp), blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
++  },
++};
++
++const ROLE_ADAPTERS = new Map([['qwen_omni', qwenRoleCodec], ['molmoweb2', molmoweb2], ['openai_json', openAiJsonCodec], ['minicpm_o', { ...openAiJsonCodec, id: 'minicpm_o', label: 'MiniCPM-o 5.5 (OpenAI JSON)', capabilities: { ...openAiJsonCodec.capabilities, visionPointing: true, pixelGrounder: true, actionFirst: true } }]]);
++export const registerRoleAdapter = (id, codec) => { ROLE_ADAPTERS.set(id, { id, ...codec }); };
++export const listRoleAdapters = () => [...ROLE_ADAPTERS.keys()];
++const resolveRoleCodec = (id) => ROLE_ADAPTERS.get(id || 'qwen_omni') ?? qwenRoleCodec;
++export const adapterCapabilities = (id) => resolveRoleCodec(id).capabilities ?? {};
++export const encodeRole = (id, role, ir, ctx) => resolveRoleCodec(id).encode(role, ir, ctx);
++export const decodeRole = (id, role, raw, ir, ctx) => resolveRoleCodec(id).decode(role, raw, ir, ctx);
++
++const TALK_WIRE_KIND = { stop: 'stop_request', agree_no: 'stop_request', change: 'change_request', continue: 'continuation_request', agree_yes: 'continuation_request', aside: 'words_to_someone_else', new: 'new_request' };
++
++export function intentToWireText(intent, parts = {}) {
++  if (String(parts.form ?? '').includes('yes')) {
++    const act = intent?.action || intent?.turnIntent?.turn_act;
++    return act === 'agree_yes' || act === 'confirm_yes' || act === 'continue' || String(intent?.transcript ?? '').trim().toLowerCase() === 'yes' ? 'yes' : 'not_yes';
++  }
++  if (String(parts.begins ?? '').startsWith('The speaker') || String(parts.form ?? '').includes('stop_request')) {
++    if (String(intent?.transcript ?? '').includes('"kind"')) return intent.transcript;
++    const who = intent?.action === 'aside' ? 'someone else.' : 'the person working on the web page.';
++    return `${who} Wants ${intent?.action || 'new'}.\n<tool_call>\n{"name": "request", "arguments": {"kind": "${TALK_WIRE_KIND[intent?.action] || 'new_request'}"}}\n</tool_call>`;
++  }
++  return intent?.transcript ?? '';
++}
++
+ // Single model-selection entry point for the entire application.
+ // No file outside `models/` may import a specific model subfolder directly.
+ import * as qwenCalls from './qwen_omni/calls.mjs';
+diff -ruN a/apps/vlive/web/models/ir.mjs b/apps/vlive/web/models/ir.mjs
+--- a/apps/vlive/web/models/ir.mjs
++++ b/apps/vlive/web/models/ir.mjs
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Model-agnostic Canonical IR, typed routing context (`{ turnPhase, pageCaps, stepState }`), and Coordinate-to-DOM safety (zero RegExp).
++import { bare } from '../lib/text.mjs';
++
++export const VIEW_BOX = Object.freeze({ width: 640, height: 480 });
++export const DEFAULT_SURFACE_ID = 'tab:active';
++export const SURFACE_OPS = Object.freeze(['navigate', 'back', 'forward', 'open_tab', 'switch_tab', 'switch_surface', 'hotkey']);
++export const PERSONAL_REFUSAL = 'nothing was done: only the person types a password, a code or the number of a card';
++
++const SENSITIVE_PHRASES = ['password', 'passcode', 'cvv', 'cvc', 'card number', 'security code', 'one time code', 'otp'];
++const NON_TARGET_KINDS = new Set(['scroll area', 'drawing', 'corners']);
++const NOOP_PREFIXES = ['nothing changed', 'nothing was done', 'refused', 'not clicked', 'not pressed', 'not typed', 'not chosen', 'not done yet', 'there is no such'];
++const FALSIFIED_CODES = new Set(['NO_CHANGE', 'REFUSED', 'SELECT_NEEDS_VALUE', 'SCROLL_AT_BOUND']);
++export const ROUTE_PRED_KEYS = new Set(['all', 'any', 'not', 'irKind', 'taskIn', 'languageIn', 'hasDrawing', 'hasCanvas', 'hasSelect', 'hasSlider', 'hasTable', 'hasPostForm', 'pageCaps', 'turnPhase', 'turnPhaseIn', 'stepState', 'minConsecutiveNoops', 'consecutiveNoopsMin', 'minSteps', 'totalStepsMin', 'lastOutcomeCode', 'lastOutcomeIn', 'needsGrounding', 'minControls', 'opIn']);
++const isNonTargetKind = (k = '') => NON_TARGET_KINDS.has(k) || String(k).startsWith('drawn');
++export const hasCjkCodepoint = (s = '') =>
++  [...String(s)].some((ch) => { const c = ch.codePointAt(0); return (c >= 0x3040 && c <= 0x30ff) || (c >= 0x3400 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af); });
++
++export const asIntent = (ir = {}) => ({
++  action: 'new', transcript: '', inEnglish: ir.transcript ?? '', language: 'en', confidence: 1, turnIntent: null,
++  ...ir, irKind: 'intent', urgent: ir.urgent ?? (ir.action === 'stop' || ir.action === 'agree_no'),
++});
++
++function cleanSpokenJobLine(raw) {
++  const s = String(raw ?? '').trim(), low = s.toLowerCase();
++  const writtenMarker = 'where a name may be spelled differently:', wi = low.indexOf(writtenMarker);
++  if (low.startsWith('what the person says in the recording') && wi !== -1) return s.slice(wi + writtenMarker.length).trim();
++  if (low.startsWith('what the person asks for in the recording:')) {
++    const enMarker = '(in english: "', ei = low.indexOf(enMarker);
++    if (ei !== -1) {
++      const start = ei + enMarker.length, end = s.indexOf('"', start);
++      if (end > start) return s.slice(start, end).trim();
++    }
++    const q1 = s.indexOf('"'), q2 = q1 !== -1 ? s.indexOf('"', q1 + 1) : -1;
++    if (q1 !== -1 && q2 > q1) return s.slice(q1 + 1, q2).trim();
++  }
++  return s;
++}
++
++export const asObservation = (ir = {}) => ({
++  taskKind: 'job', surfaceId: DEFAULT_SURFACE_ID, url: '', surfaces: [], asSaid: ir.jobText ?? '', spoken: false, language: '',
++  sound: [], screenshotUrl: '', extraImages: [], controls: [], cells: [], past: [], hints: [],
++  turnIntent: null, turnPhase: '', pageCaps: null, stepState: null,
++  targetQuery: '', proposals: [], critiques: [], fixes: {}, view: VIEW_BOX,
++  ...ir, jobText: cleanSpokenJobLine(ir.jobText ?? ''), irKind: 'observation',
++});
++
++export const asPlan = (ir = {}) => ({
++  op: 'wait', targetId: null, targetLabel: '', point: null, coordSpace: ir.point ? 'view' : null,
++  from: null, to: null, value: undefined, scale: undefined, direction: '',
++  text: '', dy: 0, key: Array.isArray(ir.keys) ? ir.keys.join('+') : '', place: null,
++  needsGrounding: false, confidence: 1, risk: '', blockedReason: '', surfaceId: '', url: '', rationale: '',
++  ...ir, irKind: 'plan',
++});
++export const asVerify = (ir = {}) => ({ verdict: 'approve', issues: [], suggestedPlan: null, confidence: 1, ...ir, irKind: 'verify' });
++export const asSpeech = (ir = {}) => ({ text: '', language: 'en', mode: 'read_aloud', verified: false, ...ir, irKind: 'speech' });
++export const [createIntentIR, createObservationIR, createPlanIR, createVerifyIR, createSpeechIR] = [asIntent, asObservation, asPlan, asVerify, asSpeech];
++
++function parseSaidAction(raw = '') {
++  let body = String(raw).trim();
++  const soIdx = body.lastIndexOf('. So: ');
++  if (soIdx !== -1) body = body.slice(soIdx + 6).trim();
++  const colon = body.indexOf(' times:');
++  let times = 1;
++  if (colon > 0 && [...body.slice(0, colon).trim()].every((c) => c >= '0' && c <= '9')) {
++    times = Math.max(1, Math.min(10, Number(body.slice(0, colon).trim()) || 1));
++    body = body.slice(colon + 7).trim();
++  }
++  return { said: body, times };
++}
++
++function parseMomentResults(txt = '') {
++  const [i, j] = [txt.indexOf('Steps so far'), txt.indexOf('\n\nWhat can be seen')];
++  if (i === -1 || j <= i) return [];
++  const block = txt.slice(txt.indexOf('\n', i) + 1, j).trim();
++  if (!block || block === 'none') return [];
++  return block.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('- ') && l.endsWith(')')).flatMap((l) => {
++    for (let p = l.length - 1, d = 0; p >= 0; p -= 1) {
++      if (l[p] === ')') d += 1;
++      else if (l[p] === '(' && --d === 0) {
++        const { said, times } = parseSaidAction(l.slice(2, p));
++        return Array.from({ length: times }, () => ({ said, result: l.slice(p + 1, -1).trim() }));
++      }
++    }
++    return [{ said: parseSaidAction(l.slice(2)).said, result: '' }];
++  });
++}
++
++function outcomeCodeOf(step) {
++  if (step?.outcome?.code) return step.outcome.code;
++  const r = String(step?.result ?? '').toLowerCase();
++  if (!r) return '';
++  if (r.includes("doesn't choose anything in a dropdown")) return 'SELECT_NEEDS_VALUE';
++  if (r.includes('the end is reached') || r.includes('the top is reached')) return 'SCROLL_AT_BOUND';
++  if (r.startsWith('nothing changed')) return 'NO_CHANGE';
++  return NOOP_PREFIXES.some((p) => r.startsWith(p)) ? 'REFUSED' : 'OK';
++}
++
++export function deriveRoutingContext(ir = {}, ctx = {}) {
++  const [controls, cells, jt] = [ir.controls ?? [], ir.cells ?? ctx.screen?.cells ?? [], String(ir.asSaid || ir.jobText || '')];
++  const [formStr, begStr] = [String(ctx.parts?.form ?? ''), String(ctx.parts?.begins ?? '')];
++  const isMid = Boolean(ctx.midJob) || begStr.startsWith('The speaker') || formStr.includes('stop_request') || (Boolean(ctx.parts?.before?.length) && !begStr.startsWith('The job is now')) || jt.startsWith('The job was "');
++  const turnPhase = ir.turnPhase || ctx.turnPhase || (formStr.includes('yes') ? 'confirm' : jt.startsWith('The page has just told the user:') ? 'page_prompt' : isMid ? 'mid_job' : 'initial');
++  const pageCaps = {
++    hasCanvas: controls.some((c) => !c.out && (c.kind === 'drawing' || c.kind === 'canvas' || c.kind === 'corners' || String(c.kind ?? '').startsWith('drawn'))),
++    hasSelect: controls.some((c) => !c.out && (c.kind === 'dropdown' || c.kind === 'list')),
++    hasSlider: controls.some((c) => !c.out && (c.kind === 'slider' || c.type === 'range')),
++    hasTable: cells.length > 0 || controls.some((c) => c.kind === 'cell' || Boolean(c.cell)),
++    hasPostForm: controls.some((c) => c.asks === true || c.formMethod === 'post'),
++    ...(ctx.pageCaps ?? {}), ...(ir.pageCaps ?? {}),
++  };
++  const past = Array.isArray(ir.past) && ir.past.length ? ir.past : parseMomentResults(ctx.formattedMoment);
++  let noops = 0;
++  for (let i = past.length - 1; i >= 0; i -= 1) {
++    const s = past[i], low = String(s?.result ?? '').toLowerCase();
++    if (s?.held || s?.outcome?.changed === false || NOOP_PREFIXES.some((p) => low.startsWith(p))) noops += 1; else break;
++  }
++  const stepState = { totalSteps: past.length, consecutiveNoops: noops, lastOutcomeCode: past.length ? outcomeCodeOf(past.at(-1)) : '', ...(ctx.stepState ?? {}), ...(ir.stepState ?? {}) };
++  return { turnPhase, pageCaps, stepState };
++}
++
++export function evalTypedPredicate(w, ir = {}, ctx = {}, langs = null, phases = null) {
++  const [text, rc] = [ir.jobText || ir.transcript || '', deriveRoutingContext(ir, ctx)];
++  const [lang, caps, st] = [(ir.language || (hasCjkCodepoint(text) ? 'zh' : 'en')).toLowerCase(), rc.pageCaps, rc.stepState];
++  const minNoops = w.minConsecutiveNoops ?? w.consecutiveNoopsMin ?? w.stepState?.consecutiveNoopsMin ?? w.stepState?.minConsecutiveNoops;
++  const minSt = w.minSteps ?? w.totalStepsMin ?? w.stepState?.totalStepsMin ?? w.stepState?.minSteps;
++  const rawOut = w.lastOutcomeIn ?? w.stepState?.lastOutcomeIn ?? w.lastOutcomeCode ?? w.stepState?.lastOutcomeCode;
++  const outIn = Array.isArray(rawOut) ? rawOut : rawOut ? [rawOut] : null;
++  return (!w.irKind || ir.irKind === w.irKind) && (!w.taskIn || w.taskIn.includes(ir.taskKind || ctx.taskKind)) &&
++    (!langs || langs.some((l) => lang.startsWith(l))) && (!phases || phases.includes(rc.turnPhase)) &&
++    (w.hasDrawing === undefined || caps.hasCanvas === Boolean(w.hasDrawing)) && (w.hasCanvas === undefined || caps.hasCanvas === Boolean(w.hasCanvas)) &&
++    (w.hasSelect === undefined || caps.hasSelect === Boolean(w.hasSelect)) && (w.hasSlider === undefined || caps.hasSlider === Boolean(w.hasSlider)) &&
++    (w.hasTable === undefined || caps.hasTable === Boolean(w.hasTable)) && (w.hasPostForm === undefined || caps.hasPostForm === Boolean(w.hasPostForm)) &&
++    (!w.pageCaps || Object.entries(w.pageCaps).every(([k, v]) => Boolean(caps[k]) === Boolean(v))) &&
++    (minNoops === undefined || st.consecutiveNoops >= minNoops) && (minSt === undefined || st.totalSteps >= minSt) && (!outIn || outIn.includes(st.lastOutcomeCode)) &&
++    (w.needsGrounding === undefined || Boolean(ir.needsGrounding) === Boolean(w.needsGrounding)) &&
++    (w.minControls === undefined || (ir.controls ?? []).length >= w.minControls) && (!w.opIn || w.opIn.includes(ir.op));
++}
++
++export const isSensitiveControl = (c) => {
++  if (!c) return false;
++  if (c.kind === 'password field' || c.isPersonal === true || c.type === 'password') return true;
++  const padded = ` ${bare(`${c.name ?? ''} ${c.of ?? ''} ${c.now ?? ''}`)} `;
++  return SENSITIVE_PHRASES.some((p) => padded.includes(` ${p} `));
++};
++
++export function normalizePointToView(point, coordSpace = 'view', view = VIEW_BOX) {
++  if (!Array.isArray(point) || point.length < 2) return null;
++  const [px, py] = [Number(point[0]), Number(point[1])];
++  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
++  const [sx, sy] = coordSpace === 'norm1' ? [view.width, view.height] : coordSpace === 'norm100' ? [view.width / 100, view.height / 100] : coordSpace === 'norm1000' ? [view.width / 1000, view.height / 1000] : [1, 1];
++  return [Math.max(0, Math.min(view.width, px * sx)), Math.max(0, Math.min(view.height, py * sy))];
++}
++
++export function resolvePointToControl(viewPoint, controls = [], pad = 2) {
++  if (!viewPoint) return { control: null, sensitive: false, viewPoint: null };
++  const [vx, vy] = viewPoint;
++  const hits = controls.filter((c) => !c.out && c.w > 0 && c.h > 0 && Math.abs(vx - c.x) <= c.w / 2 + pad && Math.abs(vy - c.y) <= c.h / 2 + pad);
++  const sensitive = hits.find(isSensitiveControl);
++  if (sensitive) return { control: sensitive, sensitive: true, viewPoint: [vx, vy] };
++  const dom = hits.filter((c) => c.n > 0 && !isNonTargetKind(c.kind)).sort((a, b) => a.w * a.h - b.w * b.h || (vx - a.x) ** 2 + (vy - a.y) ** 2 - ((vx - b.x) ** 2 + (vy - b.y) ** 2));
++  return { control: dom[0] ?? null, sensitive: false, viewPoint: [vx, vy] };
++}
++
++export function canonicalizePointStep(step, controls = [], inPlace = false) {
++  if (!step) return step;
++  const out = inPlace ? step : { ...step };
++  if (typeof out.on === 'number' && isSensitiveControl(controls.find((c) => c.n === out.on))) { out.blockedReason = PERSONAL_REFUSAL; return out; }
++  const pt = Array.isArray(out.point) ? normalizePointToView(out.point, out.coordSpace || 'view') : Number.isFinite(out.x) && Number.isFinite(out.y) ? [out.x, out.y] : null;
++  if ((out.do === 'zoom' || (out.on && controls.find((c) => c.n === out.on)?.kind === 'slider')) && pt && Array.isArray(out.point)) {
++    Object.assign(out, { x: Math.round(pt[0]), y: Math.round(pt[1]) }); delete out.point; delete out.coordSpace;
++  } else if (!out.on && !out.spot && pt) {
++    const hit = resolvePointToControl(pt, controls);
++    if (hit.sensitive) out.blockedReason = PERSONAL_REFUSAL;
++    else if (hit.control && (out.do === 'click' || out.do === 'type')) {
++      const [rx, ry] = [Math.round(pt[0]), Math.round(pt[1])];
++      Object.assign(out, { on: hit.control.n, resolvedPoint: [rx, ry] });
++      if (hit.control.kind === 'slider') Object.assign(out, { x: rx, y: ry }); else { delete out.x; delete out.y; }
++      delete out.point; delete out.coordSpace;
++    } else if (Array.isArray(out.point)) {
++      Object.assign(out, { x: Math.round(pt[0]), y: Math.round(pt[1]) }); delete out.point; delete out.coordSpace;
++    }
++  }
++  return out;
++}
++
++export function refinePlanWithPoint(plan, patch, controls = [], view = VIEW_BOX) {
++  if (!patch) return plan;
++  const vp = patch.point ? normalizePointToView(patch.point, patch.coordSpace || 'norm100', view) : null;
++  const hit = vp ? resolvePointToControl(vp, controls) : { control: null, sensitive: false };
++  return asPlan({
++    ...plan, targetId: vp ? (hit.control?.n ?? null) : (patch.targetId ?? plan.targetId), place: vp ? null : (patch.place ?? plan.place),
++    targetLabel: patch.targetLabel || plan.targetLabel, point: vp ? [Math.round(vp[0]), Math.round(vp[1])] : plan.point, coordSpace: vp ? 'view' : plan.coordSpace,
++    needsGrounding: false, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : plan.blockedReason,
++  });
++}
++export const mergeGroundingIntoPlan = refinePlanWithPoint;
++
++function parseAtPoint(said = '') {
++  const idx = said.lastIndexOf(' at ');
++  if (idx === -1) return null;
++  const parts = said.slice(idx + 4).split(',');
++  if (parts.length < 2) return null;
++  const [x, y] = [Number(parts[0].trim()), Number(parts[1].trim().split(' ')[0])];
++  return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
++}
++
++function firstQuotedText(s = '') {
++  const a = s.indexOf('"'), b = a !== -1 ? s.indexOf('"', a + 1) : -1;
++  return a !== -1 && b > a ? s.slice(a + 1, b) : '';
++}
++
++export function isPlanFalsified(p, failed = [], controls = [], view = VIEW_BOX) {
++  if (!p || !failed.length) return false;
++  const vp = p.point ? normalizePointToView(p.point, p.coordSpace || 'view', view) : null;
++  const tid = p.targetId ?? (vp ? resolvePointToControl(vp, controls).control?.n ?? null : null);
++  const ctrl = tid != null ? controls.find((c) => c.n === tid) : null;
++  return failed.some((f) => {
++    const [said, low] = [String(f?.said ?? ''), String(f?.said ?? '').toLowerCase()];
++    const fPt = parseAtPoint(said);
++    if (p.op === 'click' && vp && fPt && Math.hypot(vp[0] - fPt[0], vp[1] - fPt[1]) <= 16) return true;
++    if (p.op === 'scroll' && low.startsWith(p.dy < 0 ? 'scroll up' : 'scroll down')) return true;
++    if (p.value !== undefined || p.text) return false;
++    if (f?.on != null && tid != null && f.on === tid && (f.do ?? p.op) === p.op) return true;
++    const qName = firstQuotedText(said);
++    return Boolean(low.startsWith(`${p.op} `) && ctrl?.name && qName && bare(ctrl.name) === bare(qName) && !fPt);
++  });
++}
++
++export function rankCouncilPlans(plans = [], ir = {}, ctx = {}) {
++  if (!plans.length) return null;
++  const [ctrls, view, rc] = [ir.controls ?? [], ir.view ?? VIEW_BOX, deriveRoutingContext(ir, ctx)];
++  const [past, stuck] = [Array.isArray(ir.past) && ir.past.length ? ir.past : parseMomentResults(ctx.formattedMoment), ((ctx.stepState ?? rc.stepState)?.consecutiveNoops ?? 0) >= 2];
++  const failed = [];
++  for (let i = past.length - 1; i >= 0; i -= 1) {
++    const s = past[i];
++    if (s?.held || s?.outcome?.changed === false || FALSIFIED_CODES.has(outcomeCodeOf(s))) failed.push(s); else break;
++  }
++  const sigs = new Set(plans.map((p) => planSignature(p, ctrls)));
++  const unfalsified = failed.length ? plans.filter((p) => p && !isPlanFalsified(p, failed, ctrls, view)) : plans;
++  const base = unfalsified.length ? unfalsified : plans;
++  const pool = sigs.size > 1 && base.some((p) => p && p.op !== 'done') ? base.filter((p) => p?.op !== 'done') : base;
++  const counts = new Map();
++  let [best, top] = [pool[0] ?? null, -1];
++  for (const p of pool) {
++    const vp = p?.point ? normalizePointToView(p.point, p.coordSpace || 'view', view) : null;
++    const tid = p?.targetId ?? (vp ? resolvePointToControl(vp, ctrls).control?.n ?? null : null);
++    const onCv = Boolean(vp && ctrls.some((c) => !c.out && (c.kind === 'drawing' || c.kind === 'canvas') && (p.targetId === c.n || (Math.abs(vp[0] - c.x) <= c.w / 2 && Math.abs(vp[1] - c.y) <= c.h / 2))));
++    const isPix = Boolean(p?.pixelGrounder ?? p?.capabilities?.pixelGrounder);
++    const rank = p?.needsGrounding ? 0 : (p?.value !== undefined || (p?.op === 'type' && tid != null) || (!stuck && onCv && isPix)) ? 3 : (vp && tid == null && ctrls.length && !onCv) ? 1 : 2;
++    const sig = planSignature(p, ctrls), votes = (counts.get(sig) ?? 0) + 1, score = votes * 10 + rank;
++    counts.set(sig, votes);
++    if (score > top) [top, best] = [score, p];
++  }
++  return best ? { ...best, allProposals: plans, consensus: sigs.size <= 1 } : null;
++}
++
++export function planSignature(plan, controls = []) {
++  if (!plan) return 'none';
++  const vp = plan.targetId == null && plan.point ? normalizePointToView(plan.point, plan.coordSpace || 'view') : null;
++  const tid = plan.targetId ?? (vp ? (resolvePointToControl(vp, controls).control?.n ?? `${Math.round(vp[0] / 8) * 8},${Math.round(vp[1] / 8) * 8}`) : '');
++  const surf = plan.url || plan.surfaceId ? `|${plan.surfaceId ?? ''}:${plan.url ?? ''}` : '';
++  const extra = plan.value !== undefined || plan.direction || plan.scale !== undefined ? `|${plan.value ?? ''}:${plan.direction ?? ''}:${plan.scale ?? ''}` : '';
++  return `${plan.op}|${tid}|${bare(plan.text ?? '')}|${plan.key ?? ''}|${Math.sign(plan.dy || 0)}${surf}${extra}`;
++}
++
++export function planToJobStep(plan, controls = []) {
++  if (!plan || plan.op === 'wait') return { do: 'scroll', dy: 0.1, why: plan?.rationale ?? '' };
++  const keepPoint = plan.targetId == null || plan.op === 'zoom' || controls.find((c) => c.n === plan.targetId)?.kind === 'slider';
++  return canonicalizePointStep({
++    do: plan.op, ...(plan.targetId != null && { on: plan.targetId }),
++    ...(plan.surfaceId && { surfaceId: String(plan.surfaceId) }), ...(plan.url && { url: String(plan.url) }),
++    ...(keepPoint && plan.point && { point: plan.point, coordSpace: plan.coordSpace || 'view' }),
++    ...(plan.from != null && { from: plan.from }), ...(plan.to != null && { to: plan.to }),
++    ...(plan.value !== undefined && Number.isFinite(Number(plan.value)) && { value: Number(plan.value) }),
++    ...(plan.scale !== undefined && Number.isFinite(Number(plan.scale)) && { scale: Number(plan.scale) }),
++    ...(plan.direction && { direction: String(plan.direction) }),
++    ...(plan.op === 'type' && { text: String(plan.text ?? '') }), ...(plan.op === 'scroll' && { dy: Number(plan.dy) || 200 }),
++    ...((plan.op === 'key' || plan.op === 'hotkey') && { key: String(plan.key || 'Enter') }), ...(plan.op === 'tell' && { text: String(plan.text ?? '') }),
++    ...(plan.place && plan.place), ...(plan.rationale && { why: plan.rationale }), ...(plan.blockedReason && { blockedReason: plan.blockedReason }),
++  }, controls, true);
++}
++
++export function planToWireText(plan, controls = [], opts = {}) {
++  const s = planToJobStep(plan, controls);
++  const on = s.on != null ? (controls.find((c) => c.n === s.on)?.tag ?? s.on) : undefined;
++  const toWire = s.to != null && !Array.isArray(s.to) && typeof s.to === 'number' ? (controls.find((c) => c.n === s.to)?.tag ?? s.to) : s.to;
++  const wire = {
++    do: s.do, ...(on != null && { on }), ...(s.surfaceId && { surfaceId: s.surfaceId }), ...(s.url && { url: s.url }),
++    ...(s.x != null && { at: [s.x, s.y] }), ...(s.from != null && { from: s.from }), ...(toWire != null && { to: toWire }),
++    ...(s.value !== undefined && { value: s.value }), ...(s.scale !== undefined && { scale: s.scale }), ...(s.direction && { direction: s.direction }),
++    ...(s.row !== undefined && { row: s.row }), ...(s.column !== undefined && { column: s.column }),
++    ...(s.table !== undefined && { table: s.table }), ...(s.what !== undefined && { what: s.what }),
++    ...(s.text != null && { text: s.text }), ...(s.dy != null && { dy: s.dy }), ...(s.key != null && { key: s.key }),
++  };
++  if (opts?.actionFirst) return JSON.stringify(s.why && opts.includeWhy ? { ...wire, why: s.why } : wire);
++  return `${s.why ? `${s.why}\n` : ''}${JSON.stringify(wire)}`;
++}
+diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb2.mjs
+--- a/apps/vlive/web/models/molmoweb2.mjs
++++ b/apps/vlive/web/models/molmoweb2.mjs
+@@ -0,0 +1,444 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Authentic allenai/molmoweb2_9B (allenai/molmoweb 9c1b1c0) & Molmo <point/> mimicry adapter (zero RegExp).
++// Supports typed `<select>` dropdown option selection (`control.options` / `OutcomeIR.options`), `MODIFIER_SELECT_ALL`, and range slider hints.
++import { asIntent, asPlan, asSpeech, asVerify, isSensitiveControl, normalizePointToView, PERSONAL_REFUSAL, resolvePointToControl, VIEW_BOX } from './ir.mjs';
++
++const NEXT_TURN = 'Here is the next screenshot. Think about what to do next.';
++const CLICK_ACTS = new Set(['click', 'left_click', 'right_click', 'double_click', 'triple_click']);
++const TYPABLE_KINDS = new Set(['text field', 'number field', 'date field', 'time field', 'search field', 'field', 'dropdown', 'list', 'slider']);
++const SELECT_ALL_CHORDS = new Set(['control+a', 'ctrl+a', 'controlormeta+a', 'meta+a', 'cmd+a', 'command+a']);
++const PLACEHOLDER_OPTS = new Set(['', 'nothing', 'select', 'select...', 'select…', 'choose', 'choose...', 'choose…', '请选择']);
++const SEARCH_TERMS = ['search', 'query', 'find', 'filter', '搜索', '查找', '筛选'];
++const LEAD_VERBS = ['click ', 'press ', 'tap ', 'select ', 'open ', 'type ', 'scroll ', 'find '];
++const KEYS = {
++  enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete',
++  up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight',
++  home: 'Home', end: 'End', pageup: 'PageUp', page_up: 'PageUp', pgup: 'PageUp', pagedown: 'PageDown', page_down: 'PageDown', pgdn: 'PageDown', space: 'Space', ' ': 'Space',
++};
++const [SELECT_NOTES, HIST_MEM, TURN_MEM, LAST_PT] = [new Map(), new Map(), new Map(), new Map()];
++
++function collapseSpaces(raw) {
++  let [out, sp] = ['', true];
++  for (const ch of String(raw ?? '')) if (ch <= ' ') { if (!sp) { out += ' '; sp = true; } } else { out += ch; sp = false; }
++  return out.trim();
++}
++function stripTagCi(raw, tag) {
++  let s = String(raw ?? '');
++  for (let i = s.toLowerCase().indexOf(tag); i !== -1; i = s.toLowerCase().indexOf(tag)) s = `${s.slice(0, i)} ${s.slice(i + tag.length)}`;
++  return s;
++}
++const clean = (s, max = 200) => collapseSpaces(stripTagCi(stripTagCi(s, '<thought>'), '</thought>')).slice(0, max);
++const norm = (s) => collapseSpaces(String(s ?? '').normalize('NFKC')).toLowerCase();
++const detectScale = (x, y) => (x > 100 || y > 100 ? 'norm1000' : 'norm100');
++const isAsciiAlnum = (c) => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
++const isTypableKind = (k = '') => TYPABLE_KINDS.has(k) || String(k).includes('field');
++const unquote = (s) => { const t = String(s ?? '').trim(); return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1) : t; };
++const firstQuoted = (s) => { const a = s.indexOf('"'), b = a !== -1 ? s.indexOf('"', a + 1) : -1; return a !== -1 && b > a ? s.slice(a + 1, b) : ''; };
++
++function hasWord(hayUpper, wordUpper) {
++  for (let pos = 0; ; ) {
++    const i = hayUpper.indexOf(wordUpper, pos);
++    if (i === -1) return false;
++    const [b, a] = [i > 0 ? hayUpper[i - 1].toLowerCase() : '', hayUpper[i + wordUpper.length]?.toLowerCase() ?? ''];
++    if (!isAsciiAlnum(b) && !isAsciiAlnum(a)) return true;
++    pos = i + wordUpper.length;
++  }
++}
++
++function containsBounded(hayNorm, optNorm) {
++  if (!hayNorm || !optNorm) return false;
++  for (let pos = 0; ; ) {
++    const i = hayNorm.indexOf(optNorm, pos);
++    if (i === -1) return false;
++    const end = i + optNorm.length;
++    const okL = !isAsciiAlnum(optNorm[0]) || i === 0 || !isAsciiAlnum(hayNorm[i - 1]);
++    const okR = !isAsciiAlnum(optNorm[optNorm.length - 1]) || end === hayNorm.length || !isAsciiAlnum(hayNorm[end]);
++    if (okL && okR) return true;
++    pos = i + 1;
++  }
++}
++
++function getDropdownInfo(control) {
++  const now = String(control?.now ?? control?.value ?? ''), ci = now.indexOf('chosen: ');
++  let chosen = '';
++  if (ci !== -1) {
++    const semi = now.indexOf(';', ci + 8);
++    chosen = (semi === -1 ? now.slice(ci + 8) : now.slice(ci + 8, semi)).trim();
++    if (chosen === 'nothing') chosen = '';
++  }
++  if (Array.isArray(control?.options) && control.options.length) return { options: control.options.map((o) => String(o).trim()).filter(Boolean), chosen };
++  const oi = now.indexOf('options: ');
++  if (oi === -1) return { options: [], chosen };
++  let tail = now.slice(oi + 9).trim();
++  const moreIdx = tail.lastIndexOf(' and ');
++  if (moreIdx !== -1 && tail.endsWith(' more')) tail = tail.slice(0, moreIdx);
++  return { options: tail.split(',').map((o) => o.trim()).filter(Boolean), chosen };
++}
++
++function pickUniqueOption(options, chosen, text) {
++  const hay = norm(text);
++  if (!hay || !options.length) return null;
++  const hits = options.filter((o) => !PLACEHOLDER_OPTS.has(norm(o)) && containsBounded(hay, norm(o)));
++  if (!hits.length) return null;
++  const fresh = chosen ? hits.filter((o) => norm(o) !== norm(chosen)) : hits;
++  if (chosen && !fresh.length) return null;
++  const pool = [...new Map(fresh.map((o) => [norm(o), o])).values()].sort((a, b) => norm(b).length - norm(a).length);
++  return pool.length === 1 || pool.slice(1).every((sub) => norm(pool[0]).includes(norm(sub))) ? pool[0] : null;
++}
++
++function snapDropdownOption(rawText, control) {
++  const want = String(rawText ?? '');
++  if (control?.kind !== 'dropdown') return want;
++  const { options } = getDropdownInfo(control), wNorm = norm(want);
++  if (!wNorm || !options.length) return want;
++  const exact = options.find((o) => norm(o) === wNorm);
++  if (exact) return exact;
++  const sub = options.filter((o) => containsBounded(norm(o), wNorm));
++  return sub.length === 1 ? sub[0] : want;
++}
++
++function parseToolCall(raw) {
++  const s = String(raw ?? ''), low = s.toLowerCase(), i = low.indexOf('<tool_call>');
++  if (i === -1) return null;
++  const j = low.indexOf('</tool_call>', i + 11), body = (j === -1 ? s.slice(i + 11) : s.slice(i + 11, j)).trim();
++  if (!body) return null;
++  try {
++    const parsed = JSON.parse(body), inner = parsed?.arguments ?? parsed, args = typeof inner === 'string' ? JSON.parse(inner) : inner;
++    return args && typeof args === 'object' ? args : null;
++  } catch { return null; }
++}
++
++function readTagAttr(tagBody, name) {
++  const low = tagBody.toLowerCase();
++  for (let pos = 0; pos < low.length; ) {
++    const idx = low.indexOf(name, pos);
++    if (idx === -1) return null;
++    let cur = idx + name.length;
++    if (!isAsciiAlnum(idx > 0 ? low[idx - 1] : ' ')) {
++      while (cur < tagBody.length && tagBody[cur] <= ' ') cur += 1;
++      if (tagBody[cur] === '=') {
++        cur += 1;
++        while (cur < tagBody.length && tagBody[cur] <= ' ') cur += 1;
++        const q = tagBody[cur] === '"' || tagBody[cur] === "'" ? tagBody[cur++] : '', start = cur;
++        while (cur < tagBody.length && (q ? tagBody[cur] !== q : tagBody[cur] > ' ' && tagBody[cur] !== '/' && tagBody[cur] !== '>')) cur += 1;
++        return tagBody.slice(start, cur);
++      }
++    }
++    pos = idx + name.length;
++  }
++  return null;
++}
++
++function parsePoint(raw) {
++  const s = String(raw ?? ''), pIdx = s.toLowerCase().indexOf('<point');
++  if (pIdx !== -1) {
++    const end = s.indexOf('>', pIdx), tag = end === -1 ? s.slice(pIdx) : s.slice(pIdx, end);
++    const [xs, ys] = [readTagAttr(tag, 'x') ?? readTagAttr(tag, 'x1'), readTagAttr(tag, 'y') ?? readTagAttr(tag, 'y1')];
++    if (xs !== null && ys !== null && Number.isFinite(Number(xs)) && Number.isFinite(Number(ys))) {
++      const [x, y] = [Number(xs), Number(ys)];
++      return { point: [x, y], coordSpace: detectScale(x, y), label: readTagAttr(tag, 'alt') ?? '' };
++    }
++  }
++  for (let i = s.indexOf('('); i !== -1; i = s.indexOf('(', i + 1)) {
++    const close = s.indexOf(')', i + 1), comma = s.indexOf(',', i + 1);
++    if (comma > i && (close === -1 || comma < close)) {
++      const [xs, ys] = [s.slice(i + 1, comma).trim(), s.slice(comma + 1, close === -1 ? undefined : close).trim().split(' ')[0]];
++      if (xs && ys && Number.isFinite(Number(xs)) && Number.isFinite(Number(ys))) return { point: [Number(xs), Number(ys)], coordSpace: detectScale(Number(xs), Number(ys)), label: '' };
++    }
++  }
++  return null;
++}
++
++function extractCallArg(raw, fnName) {
++  const s = String(raw ?? ''), low = s.toLowerCase(), target = `${fnName.toLowerCase()}(`;
++  for (let pos = 0; ; pos += 1) {
++    const i = low.indexOf(target, pos);
++    if (i === -1) return null;
++    if (i === 0 || !isAsciiAlnum(low[i - 1])) {
++      for (let j = i + target.length, depth = 1, q = ''; j < s.length; j += 1) {
++        const ch = s[j];
++        if (q) { if (ch === q && s[j - 1] !== '\\') q = ''; }
++        else if (ch === '"' || ch === "'") q = ch;
++        else if (ch === '(') depth += 1;
++        else if (ch === ')' && --depth === 0) return s.slice(i + target.length, j).trim();
++      }
++    }
++    pos = i;
++  }
++}
++
++function stitchHistory(key, out, isCut) {
++  if (!key) return out;
++  const prev = isCut ? HIST_MEM.get(key) : null;
++  let merged = out;
++  if (prev?.length && out.length) {
++    for (let s = Math.max(0, prev.length - out.length - 2); s < prev.length; s += 1) {
++      const check = Math.min(3, out.length, prev.length - s);
++      let ok = check > 0;
++      for (let t = 0; ok && t < check; t += 1) ok = prev[s + t].said === out[t].said && prev[s + t].result === out[t].result;
++      if (ok) { merged = [...prev.slice(0, s), ...out]; break; }
++    }
++  }
++  if (HIST_MEM.size >= 16 && !HIST_MEM.has(key)) HIST_MEM.delete(HIST_MEM.keys().next().value);
++  HIST_MEM.set(key, merged);
++  return merged;
++}
++
++function extractHistory(ir, ctx) {
++  if (Array.isArray(ir.past) && ir.past.length) return ir.past.filter((s) => !s.held);
++  const fm = String(ctx?.formattedMoment ?? ''), i = fm.indexOf('Steps so far'), j = fm.indexOf('\n\nWhat can be seen');
++  if (i === -1 || j <= i) return [];
++  const nl = fm.indexOf('\n', i), head = fm.slice(i, nl), block = fm.slice(nl + 1, j).trim();
++  if (!block || block === 'none') { if (ir.jobText) { HIST_MEM.delete(ir.jobText); TURN_MEM.delete(ir.jobText); } return []; }
++  const out = [];
++  for (const rawLine of block.split('\n')) {
++    const t = rawLine.trim();
++    if (!t) continue;
++    if (t.startsWith('- ')) {
++      let body = t.slice(2).trim();
++      const soIdx = body.lastIndexOf('. So: ');
++      if (soIdx !== -1) body = body.slice(soIdx + 6).trim();
++      const colon = body.indexOf(' times:');
++      if (colon > 0 && [...body.slice(0, colon).trim()].every((c) => c >= '0' && c <= '9')) body = body.slice(colon + 7).trim();
++      let [said, result] = [body, ''];
++      if (body.endsWith(')')) {
++        for (let k = body.length - 1, d = 0; k >= 0; k -= 1) if (body[k] === ')') d += 1; else if (body[k] === '(' && --d === 0) { [said, result] = [body.slice(0, k).trim(), body.slice(k + 1, -1).trim()]; break; }
++      }
++      out.push({ said, result });
++    } else if (out.length && t.startsWith('->')) out.at(-1).result = t.slice(2).trim();
++    else {
++      const dot = t.indexOf('. ');
++      if (dot > 0 && [...t.slice(0, dot)].every((c) => c >= '0' && c <= '9')) out.push({ said: t.slice(dot + 2).trim(), result: '' });
++    }
++  }
++  return stitchHistory(ir.jobText, out, head.includes('last'));
++}
++
++function parseAtCoords(said) {
++  const idx = said.lastIndexOf(' at ');
++  if (idx === -1) return null;
++  const parts = said.slice(idx + 4).split(',');
++  if (parts.length < 2) return null;
++  const [x, y] = [Number(parts[0].trim()), Number(parts[1].trim().split(' ')[0])];
++  return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
++}
++
++function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallbackPt = null) {
++  const { said = '', result = '', outcome = null } = step ?? {}, lowSaid = said.toLowerCase();
++  const saved = noteKey ? SELECT_NOTES.get(noteKey) : null;
++  if (saved?.type === 'select_all') {
++    return {
++      did: `I pressed the following keys: ${saved.chord}. All text in the focused field is selected; call action="type" with the full replacement text directly.`,
++      answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'key', keys: [saved.chord] } })}</tool_call>`,
++    };
++  }
++  let [did, args] = ['I waited for the page to change.', { action: 'wait' }];
++  if (lowSaid.startsWith('type "')) {
++    const typed = firstQuoted(said);
++    [did, args] = [`I typed '${typed}'.`, { action: 'type', text: typed }];
++  } else if (lowSaid.startsWith('press ')) {
++    const k = said.slice(6).trim();
++    const extra = SELECT_ALL_CHORDS.has(k.toLowerCase()) || outcome?.code === 'MODIFIER_SELECT_ALL' ? ' All text in the focused field is selected; call action="type" with the full replacement text directly.' : '';
++    [did, args] = [`I pressed the following keys: ${k}.${extra}`, { action: 'key', keys: [k] }];
++  } else if (lowSaid.startsWith('scroll ')) {
++    const up = lowSaid.startsWith('scroll up');
++    [did, args] = [`I scrolled ${up ? 'up' : 'down'}.`, { action: 'scroll', pixels: up ? 400 : -400 }];
++  } else if (lowSaid.startsWith('click ')) {
++    const named = firstQuoted(said).toLowerCase(), hit = named ? controls.find((c) => String(c.name ?? '').toLowerCase() === named) : null;
++    const [vx, vy] = parseAtCoords(said) ?? (hit ? [Math.round(hit.x), Math.round(hit.y)] : (fallbackPt ?? [320, 240]));
++    const [gx, gy] = [Math.round((vx / view.width) * 1000), Math.round((vy / view.height) * 1000)];
++    [did, args] = [`I clicked at coordinates (${vx}.0, ${vy}.0).`, { action: 'left_click', coordinate: [gx, gy] }];
++    if (hit?.kind === 'dropdown' || outcome?.code === 'SELECT_NEEDS_VALUE' || lowSaid.startsWith('click dropdown ')) {
++      const info = getDropdownInfo(hit), opts = outcome?.options?.length ? outcome.options : info.options;
++      if (opts.length) did += ` The dropdown "${hit?.name || named}"${info.chosen ? ` already has "${info.chosen}" chosen and` : ''} has options: [${opts.join(', ')}]. Use action="type" with coordinate=[${gx}, ${gy}] and text="<exact option>" to select a different option.`;
++    } else if (hit?.kind === 'slider' && hit.range) {
++      did += ` Slider "${hit.name}" has numeric range ${hit.range.min}..${hit.range.max} (now ${hit.value || hit.now}); use action="type" with the exact number.`;
++    }
++  }
++  if (said || result) did += ` (${said}${result ? ` -> ${result}` : ''})`;
++  return { did, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: args })}</tool_call>` };
++}
++
++function freezeTurns(key, hist, controls, view) {
++  let slot = key ? TURN_MEM.get(key) : null;
++  if (key && !slot) { if (TURN_MEM.size >= 16) TURN_MEM.delete(TURN_MEM.keys().next().value); slot = []; TURN_MEM.set(key, slot); }
++  const lastPt = key ? LAST_PT.get(key) : null;
++  return hist.map((s, idx) => {
++    const sig = `${s.said ?? ''}\0${s.result ?? ''}`;
++    if (slot?.[idx]?.sig === sig) return slot[idx].turn;
++    const turn = Object.freeze(stepToTurn(s, controls, view, `${key}|${idx}`, idx === hist.length - 1 ? lastPt : null));
++    if (slot) { if (slot.length > idx) slot.length = idx; slot[idx] = { sig, turn }; }
++    return turn;
++  });
++}
++
++const formatPeerPlan = (p) => (p.point ? `${p.op}([${p.point[0]}, ${p.point[1]}]${p.text ? `, "${p.text}"` : ''})` : `${p.op}(${p.targetLabel || p.targetId || ''})`);
++
++function encode(role, ir = {}, ctx = {}) {
++  const model = ctx.model || 'allenai/molmoweb2_9B', mainImg = ir.rawScreenshotUrl || ir.screenshotUrl || '';
++  const imgParts = mainImg ? [{ type: 'image_url', image_url: { url: mainImg } }] : [];
++  if (role === 'verifier' || role === 'speaker' || role === 'listener') {
++    const extraParts = (ir.extraImages ?? []).map((url) => ({ type: 'image_url', image_url: { url } }));
++    const text = role === 'verifier'
++      ? `Goal: ${ir.jobText}\nProposed action: ${ir.proposals?.[0] ? formatPeerPlan(ir.proposals[0]) : 'none'}\nReply APPROVE, REVISE, or REJECT.`
++      : role === 'speaker' ? `Say in one short natural sentence (${ir.language || 'en'}): ${ir.text ?? ''}` : `Classify user intent (new, change, stop, continue, aside): ${ir.transcript ?? ir.jobText ?? ''}`;
++    return { model, messages: [{ role: 'user', content: [...imgParts, ...extraParts, { type: 'text', text }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 160 };
++  }
++  const rawTarget = (ir.targetQuery || ir.jobText || '').trim(), lowTarget = rawTarget.toLowerCase();
++  const order = role === 'grounder' && !LEAD_VERBS.some((v) => lowTarget.startsWith(v)) ? `Click ${rawTarget}` : rawTarget;
++  const peers = (ir.proposals ?? []).length ? `\nHint: Peer ideas: ${ir.proposals.map(formatPeerPlan).join(' | ')}` : '';
++  const notes = (ir.critiques ?? []).length ? `\nHint: ${ir.critiques.flatMap((c) => c.issues).join('; ')}` : '';
++  const [hint, hist] = [`${peers}${notes}`, role === 'planner' ? extractHistory(ir, ctx) : []];
++  if (!hist.length) {
++    if (ir.jobText) TURN_MEM.delete(ir.jobText);
++    return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 600 };
++  }
++  const steps = freezeTurns(ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
++  const turns = steps.map((st, idx) => ({ user: idx === 0 ? order : `${steps[idx - 1].did}\n${NEXT_TURN}`, answer: st.answer }));
++  const trimmed = turns.length > 61 ? [turns[0], ...turns.slice(-60)] : turns;
++  return {
++    model, temperature: 0, max_tokens: ctx.maxTokens ?? 600,
++    messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${hint}\n${NEXT_TURN}` }] }],
++  };
++}
++
++function lastClickedDropdown(hist, controls) {
++  const last = hist.at(-1), low = String(last?.said ?? '').toLowerCase();
++  if (!last || (!low.startsWith('click dropdown ') && last.outcome?.code !== 'SELECT_NEEDS_VALUE')) return null;
++  const named = firstQuoted(last.said ?? '').toLowerCase();
++  return named ? controls.find((c) => c.kind === 'dropdown' && String(c.name ?? '').toLowerCase() === named) ?? null : null;
++}
++
++function resolveTypeTarget(viewPt, hit, ir, ctx, thought = '') {
++  if (hit?.sensitive) return { control: hit.control, sensitive: true };
++  if (hit?.control && isTypableKind(hit.control.kind)) return { control: hit.control, sensitive: false };
++  const controls = ir.controls ?? [], typable = controls.filter((c) => c.n > 0 && !c.out && isTypableKind(c.kind));
++  if (viewPt) {
++    const near = typable.map((c) => ({ c, d: Math.hypot(c.x - viewPt[0], c.y - viewPt[1]) })).filter((r) => r.d <= 40).sort((a, b) => a.d - b.d)[0]?.c;
++    if (near) return { control: near, sensitive: isSensitiveControl(near) };
++    if (hit?.control) return { control: hit.control, sensitive: false };
++  }
++  const hist = extractHistory(ir, ctx), openDrop = lastClickedDropdown(hist, typable);
++  if (openDrop) return { control: openDrop, sensitive: isSensitiveControl(openDrop) };
++  const focused = controls.find((c) => c.n > 0 && (c.isFocused || String(c.now ?? '').includes('has the cursor')));
++  if (focused) return { control: focused, sensitive: isSensitiveControl(focused) };
++  const lastName = firstQuoted(hist.at(-1)?.said ?? '').toLowerCase();
++  const lastHit = lastName ? typable.find((c) => String(c.name ?? '').toLowerCase() === lastName) : null;
++  if (lastHit) return { control: lastHit, sensitive: isSensitiveControl(lastHit) };
++  const cue = norm(`${thought} ${ir.jobText ?? ''}`);
++  const byCue = typable.map((c) => ({ c, score: norm(`${c.name ?? ''} ${c.of ?? ''}`).split(' ').filter((w) => w.length >= 2 && cue.includes(w)).length + (String(c.kind ?? '').includes('field') ? 0.25 : 0) })).filter((r) => r.score >= 1).sort((a, b) => b.score - a.score);
++  if (byCue.length) return { control: byCue[0].c, sensitive: isSensitiveControl(byCue[0].c) };
++  const fields = typable.filter((c) => String(c.kind ?? '').includes('field'));
++  const sole = fields.length === 1 ? fields[0] : fields.find((c) => SEARCH_TERMS.some((t) => norm(`${c.name ?? ''} ${c.kind ?? ''}`).includes(t))) ?? fields[0] ?? (typable.length === 1 ? typable[0] : null);
++  return { control: sole, sensitive: isSensitiveControl(sole) };
++}
++
++function resolveClickOrDropdown(viewPt, hit, ir, thought) {
++  if (!viewPt) return asPlan({ op: 'wait', rationale: thought, needsGrounding: true });
++  if (!hit.sensitive && hit.control?.kind === 'dropdown' && !String(hit.control.now ?? '').startsWith('switched off')) {
++    const { options, chosen } = getDropdownInfo(hit.control);
++    const matched = pickUniqueOption(options, chosen, thought) ?? pickUniqueOption(options, chosen, ir.jobText);
++    if (matched) return asPlan({ op: 'type', targetId: hit.control.n, point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view', text: matched, rationale: thought });
++  }
++  return asPlan({ op: 'click', targetId: hit.control?.n ?? null, point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view', rationale: thought, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
++}
++
++function decodeVerifier(vtxt, viewPt, hit) {
++  const up = vtxt.toUpperCase();
++  if (hasWord(up, 'APPROVE') && !hasWord(up, 'REVISE') && !hasWord(up, 'REJECT')) return asVerify({ verdict: 'approve' });
++  const suggestedPlan = viewPt ? asPlan({ op: 'click', targetId: hit.control?.n ?? null, point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view' }) : null;
++  return asVerify({ verdict: hasWord(up, 'REJECT') && !hasWord(up, 'REVISE') ? 'reject' : 'revise', issues: [vtxt], suggestedPlan });
++}
++
++function decode(role, rawText, ir = {}, ctx = {}) {
++  const text = String(rawText ?? '').trim(), view = ir.view ?? VIEW_BOX, controls = ir.controls ?? [], callArgs = parseToolCall(text);
++  if (callArgs) {
++    const tcIdx = text.toLowerCase().indexOf('<tool_call>'), thought = clean(tcIdx === -1 ? '' : text.slice(0, tcIdx));
++    const act = String(callArgs.action ?? callArgs.do ?? '').toLowerCase();
++    const coord = Array.isArray(callArgs.coordinate) && callArgs.coordinate.length >= 2 ? [Number(callArgs.coordinate[0]), Number(callArgs.coordinate[1])] : null;
++    const viewPt = coord && coord.every(Number.isFinite) ? normalizePointToView(coord, 'norm1000', view) : null;
++    if (ir.jobText && viewPt) { if (LAST_PT.size >= 16 && !LAST_PT.has(ir.jobText)) LAST_PT.delete(LAST_PT.keys().next().value); LAST_PT.set(ir.jobText, [Math.round(viewPt[0]), Math.round(viewPt[1])]); }
++    const hit = viewPt ? resolvePointToControl(viewPt, controls) : { control: null, sensitive: false };
++    if (role === 'grounder') return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: ir.targetQuery || '', point: viewPt ? [Math.round(viewPt[0]), Math.round(viewPt[1])] : null, coordSpace: 'view', rationale: thought, needsGrounding: !viewPt, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
++    if (role === 'verifier') return act === 'terminate' ? asVerify({ verdict: 'approve' }) : decodeVerifier(`${thought} ${text}`.trim(), viewPt, hit);
++    if (CLICK_ACTS.has(act)) return resolveClickOrDropdown(viewPt, hit, ir, thought);
++    if (act === 'type') {
++      const resolved = resolveTypeTarget(viewPt, hit, ir, ctx, thought);
++      return asPlan({ op: 'type', targetId: resolved.control?.n ?? null, ...(viewPt && { point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view' }), text: snapDropdownOption(String(callArgs.text ?? ''), resolved.control), rationale: thought, needsGrounding: !resolved.control && !viewPt, blockedReason: resolved.sensitive ? PERSONAL_REFUSAL : '' });
++    }
++    if (act === 'key') {
++      const chord = [callArgs.keys ?? callArgs.key ?? []].flat().map(String).join('+').trim(), lower = chord.toLowerCase();
++      const hist = extractHistory(ir, ctx), prevNote = SELECT_NOTES.get(`${ir.jobText}|${hist.length - 1}`), prevSaid = String(hist.at(-1)?.said ?? '').toLowerCase();
++      const lastAll = prevNote?.type === 'select_all' || hist.at(-1)?.outcome?.code === 'MODIFIER_SELECT_ALL' || (prevSaid.startsWith('press ') && SELECT_ALL_CHORDS.has(prevSaid.slice(6).trim()));
++      if (SELECT_ALL_CHORDS.has(lower)) {
++        if (!lastAll && ir.fixes?.structuredIO) return asPlan({ op: 'key', key: 'ControlOrMeta+a', rationale: thought });
++        if (SELECT_NOTES.size > 128) SELECT_NOTES.clear();
++        SELECT_NOTES.set(`${ir.jobText}|${hist.length}`, { type: 'select_all', chord: chord || 'ControlOrMeta+a' });
++        return asPlan({ op: 'wait', rationale: thought });
++      }
++      const mapped = KEYS[lower];
++      if ((mapped === 'Backspace' || mapped === 'Delete') && lastAll) {
++        const resolved = resolveTypeTarget(viewPt, hit, ir, ctx, thought);
++        if (resolved.control) return asPlan({ op: 'type', targetId: resolved.control.n, text: '', rationale: thought, blockedReason: resolved.sensitive ? PERSONAL_REFUSAL : '' });
++      }
++      if (mapped) return asPlan({ op: 'key', key: mapped, rationale: thought });
++      if ([...chord].length === 1) {
++        const resolved = resolveTypeTarget(viewPt, hit, ir, ctx, thought);
++        return asPlan({ op: 'type', targetId: resolved.control?.n ?? null, text: chord, rationale: thought, blockedReason: resolved.sensitive ? PERSONAL_REFUSAL : '' });
++      }
++      return asPlan({ op: 'wait', rationale: thought });
++    }
++    if (act === 'scroll') {
++      const n = Number(callArgs.pixels) || 0, up = callArgs.direction ? String(callArgs.direction).toLowerCase().includes('up') : n > 0;
++      const mag = Math.round((Math.abs(n) / 1000) * view.height) || 240;
++      return asPlan({ op: 'scroll', dy: up ? -mag : mag, rationale: thought });
++    }
++    if (act === 'wait') return asPlan({ op: 'wait', rationale: thought });
++    if (act === 'terminate' || act === 'done' || act === 'answer') {
++      const ans = String(callArgs.answer ?? callArgs.text ?? '').trim();
++      const allowTell = act === 'answer' || ir.turnIntent?.expects_answer === true || ir.turnIntent?.goal_kind === 'answer_question' ||
++        (ctx?.instructions ? String(ctx.instructions).includes('"tell"') : String(ir.jobText ?? '').includes('?') || String(ir.jobText ?? '').includes('？'));
++      if (allowTell && ans && callArgs.status !== 'failure') return asPlan({ op: 'tell', text: ans, rationale: thought });
++      return asPlan({ op: 'done', rationale: ans || thought });
++    }
++    return asPlan({ op: 'wait', rationale: thought });
++  }
++
++  const pt = parsePoint(text), viewPt = pt ? normalizePointToView(pt.point, pt.coordSpace, view) : null;
++  const hit = viewPt ? resolvePointToControl(viewPt, controls) : { control: null, sensitive: false };
++  if (role === 'grounder') return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: pt?.label || ir.targetQuery || '', point: viewPt ? [Math.round(viewPt[0]), Math.round(viewPt[1])] : null, coordSpace: 'view', needsGrounding: !viewPt, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
++  if (role === 'verifier') return decodeVerifier(text, viewPt, hit);
++  if (role === 'speaker') return asSpeech({ text, language: ir.language || 'en' });
++  if (role === 'listener') {
++    const up = text.toUpperCase();
++    return asIntent({ action: hasWord(up, 'STOP') ? 'stop' : hasWord(up, 'CHANGE') ? 'change' : 'new', transcript: text });
++  }
++  if (extractCallArg(text, 'done') !== null) return asPlan({ op: 'done', rationale: text });
++  const tellArg = extractCallArg(text, 'tell');
++  if (tellArg !== null) return asPlan({ op: 'tell', text: unquote(tellArg), rationale: text });
++  const keyArg = extractCallArg(text, 'key');
++  if (keyArg !== null) return asPlan({ op: 'key', key: unquote(keyArg), rationale: text });
++  const scrollArg = extractCallArg(text, 'scroll');
++  if (scrollArg !== null) {
++    const [dir = '', amt = ''] = scrollArg.split(',').map((s) => s.trim()), mag = Number(amt) || 240;
++    return asPlan({ op: 'scroll', dy: dir.toLowerCase() === 'up' ? -mag : mag, rationale: text });
++  }
++  const typeArg = extractCallArg(text, 'type');
++  if (typeArg !== null && typeArg.includes(',')) {
++    const resolved = resolveTypeTarget(viewPt, hit, ir, ctx);
++    const val = snapDropdownOption(unquote(typeArg.slice(typeArg.lastIndexOf(',') + 1)), resolved.control);
++    return asPlan({ op: 'type', targetId: resolved.control?.n ?? null, targetLabel: pt?.label ?? '', ...(viewPt && { point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view' }), text: val, rationale: text, needsGrounding: !resolved.control && !viewPt, blockedReason: resolved.sensitive ? PERSONAL_REFUSAL : '' });
++  }
++  if (viewPt) { const plan = resolveClickOrDropdown(viewPt, hit, ir, text); return pt?.label ? { ...plan, targetLabel: pt.label } : plan; }
++  return asPlan({ op: 'wait', rationale: text, needsGrounding: true });
++}
++
++export const molmoweb2 = {
++  id: 'molmoweb2',
++  label: 'MolmoWeb2-9B (Vision Pointing & 0..1000 Tool Calls)',
++  capabilities: { nativeTools: false, structuredRegex: false, continueFinalMessage: false, logprobs: false, duplexTools: false, visionPointing: true, pixelGrounder: true, actionFirst: false, silentWorker: true, coordSpace: 'norm1000' },
++  encode,
++  decode,
++};
+diff -ruN a/apps/vlive/web/runtime/model_graph.mjs b/apps/vlive/web/runtime/model_graph.mjs
+--- a/apps/vlive/web/runtime/model_graph.mjs
++++ b/apps/vlive/web/runtime/model_graph.mjs
+@@ -0,0 +1,184 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Recursive N×K model graph: `(ir, ctx) => Promise<ir>` combinators (`leaf`, `route`, `parallel`, `pipe`, `iterate`)
++// with O(1) compiled `route` role dispatch (`defineRole`), zero-regex typed routing, and cached `Questions` transport (0 raw `fetch`).
++import { adapterCapabilities, asObservation, decodeRole, deriveRoutingContext, encodeRole, evalTypedPredicate, intentToWireText, planToJobStep, planToWireText, rankCouncilPlans, refinePlanWithPoint, ROUTE_PRED_KEYS } from '../models/index.mjs';
++import { Questions } from './transport.mjs';
++export { deriveRoutingContext };
++
++const [PARENTS, NODE_KINDS, FALLBACK_CLIENTS] = [{ listener: 'default', planner: 'default', grounder: 'planner', verifier: 'planner', speaker: 'listener', default: null }, new Set(['leaf', 'route', 'parallel', 'pipe', 'iterate']), new Map()];
++const toHttp = (u) => (u.startsWith('wss://') ? `https://${u.slice(6)}` : u.startsWith('ws://') ? `http://${u.slice(5)}` : u);
++const originOf = (u) => { if (!u) return ''; try { return new URL(String(u).includes('://') ? toHttp(String(u)) : `http://${u}`).origin; } catch { return String(u); } };
++const checkAbort = (s) => { if (s?.aborted) throw s.reason instanceof Error ? s.reason : new DOMException('Aborted', 'AbortError'); };
++const askEndpoint = (pool, env, spec, body, signal, timeoutMs) => {
++  const [srv, mdl] = [spec.server || env.defaultServer || '', body.model || spec.model || env.defaultModel || ''], key = `${srv}|${mdl}`;
++  if (!pool.has(key)) { const q = new Questions(mdl); if (srv) q.connect(new URL(String(srv).includes('://') ? toHttp(String(srv)) : `http://${srv}`)); pool.set(key, q); }
++  return pool.get(key).ask(body, signal, timeoutMs);
++};
++
++export function parseEndpointSpec(spec) {
++  if (!spec || typeof spec === 'object') return spec ?? {};
++  const [lhs, adapter = ''] = String(spec).trim().split('@');
++  const [p, s] = [lhs.indexOf('://'), lhs.indexOf('/', lhs.indexOf('://') + 3)];
++  return p === -1 ? { model: lhs, adapter } : s === -1 ? { server: lhs, adapter } : { server: lhs.slice(0, s), model: lhs.slice(s + 1), adapter };
++}
++
++export function compilePred(w) {
++  if (w == null || typeof w === 'boolean') return () => w !== false;
++  if (typeof w === 'function') return (ir, ctx) => Boolean(w(ir, ctx));
++  for (const k of Object.keys(w)) if (!ROUTE_PRED_KEYS.has(k)) throw new Error(`Unsupported route predicate "${k}"`);
++  const [all, any, not, langs] = [w.all?.map(compilePred), w.any?.map(compilePred), w.not && compilePred(w.not), w.languageIn?.map((l) => l.toLowerCase())];
++  const phases = Array.isArray(w.turnPhase) ? w.turnPhase : w.turnPhaseIn ?? (w.turnPhase ? [w.turnPhase] : null);
++  return (ir = {}, ctx = {}) => (!all || all.every((f) => f(ir, ctx))) && (!any || any.some((f) => f(ir, ctx))) && (!not || !not(ir, ctx)) && evalTypedPredicate(w, ir, ctx, langs, phases);
++}
++export const matchFilter = (w, ir, ctx) => compilePred(w)(ir, ctx);
++
++export function leaf(targetIn = {}) {
++  const spec = parseEndpointSpec(targetIn);
++  return async (ir, ctx = {}) => {
++    if ((checkAbort(ctx.signal), ctx.budget && ++ctx.budget.calls > ctx.budget.maxCalls)) throw new Error(`Model graph call budget (${ctx.budget.maxCalls}) exceeded`);
++    const [role, caps] = [spec.role || ctx.role || 'planner', adapterCapabilities(spec.adapter)];
++    const silent = !caps.audioTranscription && (Boolean(caps.silentWorker || spec.silent) || (role !== 'listener' && Boolean(spec.server && ctx.defaultServer && originOf(spec.server) !== originOf(ctx.defaultServer))));
++    const callSpec = (sp, b, sig = ctx.signal) => (spec.ask ? spec.ask(b, sig, sp) : (ctx.askTransport ? ctx.askTransport(sp, b, sig, spec.timeoutMs) : askEndpoint(FALLBACK_CLIENTS, ctx, sp, b, sig, spec.timeoutMs)));
++    const body = encodeRole(spec.adapter, role, silent && ir?.sound?.length ? { ...ir, sound: [] } : ir, { ...ctx, role, silent, model: spec.model || ctx.defaultModel, maxTokens: spec.maxTokens });
++    const [t0, raw] = [performance.now(), await callSpec(spec, body)];
++    checkAbort(ctx.signal);
++    ctx.trace?.({ role, node: spec.name || 'leaf', adapter: spec.adapter || 'default', model: body.model || '', ms: Math.round(performance.now() - t0) });
++    const clsSpec = { server: spec.classifierServer || ctx.classifierServer || ctx.defaultServer || spec.server, model: spec.classifierModel || ctx.classifierModel || ctx.defaultModel || spec.model };
++    const out = await decodeRole(spec.adapter, role, raw, ir, { ...ctx, role, askClassifier: (b, sig) => callSpec(clsSpec, b, sig), classifierModel: clsSpec.model });
++    return out?.irKind === 'plan' && out.pixelGrounder === undefined ? { ...out, pixelGrounder: Boolean(caps.pixelGrounder) } : out;
++  };
++}
++
++export function route(branches = [], fallback) {
++  const list = branches.map((b) => ({ ...b, pred: compilePred(b.when) }));
++  return async (ir, ctx = {}) => {
++    for (const br of list) if (br.enabled !== false && br.pred(ir, ctx)) try { return await br.node(ir, ctx); } catch (e) { if (!br.fallbackOnError || ctx.signal?.aborted) throw e; }
++    if (!fallback) throw new Error(`No matching route for role "${ctx.role ?? 'unknown'}"`);
++    return fallback(ir, ctx);
++  };
++}
++
++export const reduceListeners = (res) => res.find((r) => r?.urgent !== false && Boolean(r?.urgent || r?.action === 'stop' || r?.action === 'agree_yes')) ?? [...res].sort((a, b) => (b?.confidence ?? 0) - (a?.confidence ?? 0))[0];
++export const votePlans = (plans, _errs = [], ir = {}, ctx = {}) => rankCouncilPlans(plans, ir, ctx);
++
++export function parallel(nodes, reducer, opts = {}) {
++  const [minQ, early] = [opts.minQuorum ?? 1, opts.earlyExitWhen !== undefined ? opts.earlyExitWhen : (r) => r?.irKind === 'intent' && r.urgent !== false && Boolean(r.urgent || r.action === 'stop' || r.action === 'agree_yes')];
++  return (ir, ctx = {}) => (checkAbort(ctx.signal), new Promise((resolve, reject) => {
++    const [ctrls, ok, errs] = [nodes.map(() => new AbortController()), Array(nodes.length), []];
++    let [left, got, done] = [nodes.length, 0, false];
++    const [abortAll, onAbort, vals] = [(why) => ctrls.forEach((c) => !c.signal.aborted && c.abort(why)), () => ctrls.forEach((c) => !c.signal.aborted && c.abort(ctx.signal.reason)), () => ok.filter(Boolean).map((x) => x.v)];
++    const end = (fn, v) => { if (!done) { done = true; ctx.signal?.removeEventListener('abort', onAbort); fn(v); } };
++    const step = () => left === 0 && (got >= minQ ? end(resolve, reducer ? reducer(vals(), errs, ir, ctx) : vals()[0]) : end(reject, new AggregateError(errs, `Quorum failed (${got}/${minQ})`)));
++    if (!left) return end(resolve, reducer ? reducer([], [], ir, ctx) : null);
++    ctx.signal?.addEventListener('abort', onAbort, { once: true });
++    nodes.forEach((n, i) => Promise.resolve().then(() => n(ir, { ...ctx, signal: ctrls[i].signal })).then(
++      (r) => !done && (early?.(r, ir, ctx) ? (abortAll('preempted'), (r?.action === 'stop' || r?.action === 'agree_no') && ctx.onUrgentStop?.(r), end(resolve, reducer ? reducer([r], errs, ir, ctx) : r)) : ((ok[i] = { v: r }), (got += 1), (left -= 1), step())),
++      (e) => !done && (errs.push(e), ctx.signal?.aborted ? end(reject, e) : ((left -= 1), step())),
++    ));
++  }));
++}
++
++export function pipe(...stages) {
++  const list = stages.map((s) => (typeof s === 'function' ? s : { ...s, pred: compilePred(s.when) }));
++  return async (ir, ctx = {}) => {
++    let cur = ir;
++    for (const st of list) {
++      if ((checkAbort(ctx.signal), typeof st === 'function')) { cur = await st(cur, ctx); continue; }
++      if (!st.pred(cur, ctx)) continue;
++      const obs = ctx.observation ?? (ir?.irKind === 'observation' ? ir : null);
++      const out = await st.node(st.input ? st.input(cur, ctx) : st.role === 'grounder' && obs ? { ...obs, targetQuery: cur?.targetLabel || obs.jobText } : cur, st.role ? { ...ctx, role: st.role } : ctx);
++      cur = st.merge ? st.merge(cur, out, ctx) : cur?.irKind === 'plan' && out?.irKind === 'plan' ? refinePlanWithPoint(cur, out, obs?.controls ?? [], obs?.view) : out;
++    }
++    return cur;
++  };
++}
++
++export function iterate(spec, opts = {}) {
++  const isDebate = Array.isArray(spec) || spec?.mode === 'debate';
++  const [maxR, planners] = [Math.max(1, Math.min((isDebate ? opts.maxRounds ?? spec?.maxRounds : spec?.maxRounds ?? opts.maxRounds) ?? 2, 5)), isDebate ? (Array.isArray(spec) ? spec : spec.planners) : null];
++  const round = isDebate ? parallel(planners, votePlans, { minQuorum: opts.minQuorum ?? 1, earlyExitWhen: null }) : null;
++  const [proposer, critic, reviser, judge, until, cost, limit] = isDebate
++    ? [round, null, round, opts.judge ?? spec?.judge, (_v, p) => Boolean(p?.consensus), planners.length, maxR - 1]
++    : [spec.proposer, spec.critic, spec.reviser === undefined ? spec.proposer : spec.reviser, null, spec.until ?? ((v) => v?.verdict === 'approve'), 1, maxR];
++  return async (obs, ctx = {}) => {
++    let plan = await proposer(obs, { ...ctx, role: 'planner' });
++    for (let r = 0; r < limit && (!ctx.budget || ctx.budget.calls < ctx.budget.maxCalls); r += 1) {
++      const ver = critic ? await critic({ ...obs, proposals: [plan] }, { ...ctx, role: 'verifier' }) : null;
++      if (until(ver, plan, r)) break;
++      if (!reviser || (ctx.budget && ctx.budget.calls + cost > ctx.budget.maxCalls)) { plan = ver?.suggestedPlan ?? plan; break; }
++      plan = await reviser({ ...obs, proposals: plan?.allProposals ?? [plan], ...(ver && { critiques: [ver] }) }, { ...ctx, role: 'planner' });
++    }
++    return judge ? judge({ ...obs, proposals: plan?.allProposals ?? [plan] }, { ...ctx, role: 'verifier' }) : plan;
++  };
++}
++
++export function defineRole(name, spec, reg) {
++  const parent = spec?.parent || 'planner';
++  if (!name || typeof name !== 'string' || (!(parent in PARENTS) && !reg?.custom.has(parent))) throw new Error(`Invalid role "${name}" -> "${parent}"`);
++  for (let cur = parent, d = 0; cur; cur = reg?.custom.get(cur)?.parent ?? PARENTS[cur], d += 1) if (cur === name || d > 16) throw new Error(`Role cycle detected involving "${name}"`);
++  const entry = { name, parent, priority: spec.priority ?? 0, when: spec.when ?? true, node: spec.node, enabled: spec.enabled !== false };
++  if (reg) { reg.custom.set(name, entry); reg.compile(); }
++  return entry;
++}
++
++function compileDesc(d) {
++  if (typeof d === 'function') return d;
++  if (!d || typeof d === 'string') return leaf(d || {});
++  if (d.kind && !NODE_KINDS.has(d.kind)) throw new Error(`Unknown topology node kind "${d.kind}"`);
++  if (d.kind === 'route') return route((d.branches ?? []).map((b) => ({ ...b, node: compileDesc(b.node) })), d.fallback && compileDesc(d.fallback));
++  if (d.kind === 'parallel') return parallel((d.nodes ?? []).map(compileDesc), d.reducer === 'listeners' ? reduceListeners : votePlans, d);
++  if (d.kind === 'pipe') return pipe(...(d.stages ?? []).map((s) => (s.node ? { ...s, node: compileDesc(s.node) } : compileDesc(s))));
++  return d.kind === 'iterate' ? (d.mode === 'debate' || Array.isArray(d.planners) ? iterate((d.planners ?? []).map(compileDesc), { ...d, judge: d.judge && compileDesc(d.judge) }) : iterate({ ...d, proposer: compileDesc(d.proposer), critic: compileDesc(d.critic), reviser: d.reviser && compileDesc(d.reviser) })) : leaf(d);
++}
++
++export function parseTopologySpec(raw) {
++  if (!raw || typeof raw === 'object') return raw || null;
++  const s = String(raw).trim();
++  if (!s || s === 'single' || s === 'default') return null;
++  if (s.startsWith('{')) return JSON.parse(s, (k, v) => (k === '__proto__' || k === 'constructor' || k === 'prototype' ? undefined : v));
++  const sep = s.indexOf(':'), head = sep > 0 ? s.slice(0, sep) : '', rest = sep > 0 ? s.slice(sep + 1) : '';
++  if ((head !== 'grounder' && head !== 'split') || !rest) throw new Error(`Invalid topology spec: ${s.slice(0, 60)}`);
++  return { roles: { [head === 'grounder' ? 'grounder' : 'planner']: parseEndpointSpec(rest) }, ...(head === 'grounder' && { escalateGrounder: true }) };
++}
++
++export function resolveTopology(explicit) {
++  if (explicit !== undefined) return parseTopologySpec(explicit);
++  const v = new URLSearchParams(globalThis.location?.search ?? '').get('topology') || globalThis.TOPOLOGY_OVERRIDE || globalThis.document?.getElementById?.('topology-spec')?.value?.trim() || '';
++  try { return parseTopologySpec(v || globalThis.localStorage?.getItem?.('vlive.topology') || ''); } catch { return v ? parseTopologySpec(v) : null; }
++}
++
++export function createModelGraph(topologyIn = null, env = {}) {
++  const [topo, clients, baseNodes, reg] = [parseTopologySpec(topologyIn) ?? {}, new Map(), new Map([['default', env.defaultNode ?? leaf({})]]), { custom: new Map(), compiled: new Map(), compile }];
++  const askTransport = (spec, body, signal, timeoutMs) => askEndpoint(clients, env, spec, body, signal, timeoutMs);
++  for (const [role, desc] of Object.entries(topo.roles ?? {})) baseNodes.set(role, compileDesc(desc));
++  if (topo.escalateGrounder || (topo.roles?.grounder && !topo.roles?.planner?.stages)) baseNodes.set('planner', pipe(baseNodes.get('planner') ?? baseNodes.get('default'), { role: 'grounder', when: { needsGrounding: true }, node: (ir, ctx) => run('grounder', ir, ctx) }));
++  const under = (r, root) => r === root || (Boolean(r && r !== 'default' && r !== 'speaker') && under(reg.custom.get(r)?.parent ?? PARENTS[r], root));
++  const hasRole = (root) => Object.keys(topo.roles ?? {}).some((k) => under(k, root)) || [...reg.custom.values()].some((r) => r.enabled && under(r.parent, root));
++  const compileRole = (role) => {
++    const [kids, parent] = [[...reg.custom.values()].filter((r) => r.enabled && r.parent === role).sort((a, b) => b.priority - a.priority), reg.custom.get(role)?.parent ?? PARENTS[role]];
++    const own = reg.custom.get(role)?.node ?? baseNodes.get(role) ?? (parent ? compileRole(parent) : baseNodes.get('default'));
++    return kids.length ? route(kids.map((c) => ({ name: c.name, when: c.when, node: compileRole(c.name) })), own) : own;
++  };
++  function compile() { reg.compiled.clear(); for (const r of [...Object.keys(PARENTS), ...reg.custom.keys()]) reg.compiled.set(r, compileRole(r)); }
++  for (const cr of topo.customRoles ?? []) defineRole(cr.name, { ...cr, node: compileDesc(cr.node) }, reg);
++  compile();
++  const run = (role, ir, ctx = {}) => (reg.compiled.get(role) ?? reg.compiled.get('default'))(ir, { defaultServer: env.defaultServer, defaultModel: env.defaultModel, askTransport, trace: env.trace, onUrgentStop: env.onUrgentStop, ...ctx, role, budget: ctx.budget ?? { calls: 0, maxCalls: topo.maxCalls ?? 12 }, observation: ir?.irKind === 'observation' ? ir : ctx.observation });
++  async function askParts(parts, signal, screen, fallback) {
++    const [all, beg, frm] = [[...(parts.before ?? []), ...(parts.after ?? [])], String(parts.begins ?? ''), String(parts.form ?? '')];
++    if (parts?.silent && parts?.response_format && env.defaultServer) return askTransport({}, { model: env.defaultModel, messages: [...(parts.instructions ? [{ role: 'system', content: parts.instructions }] : []), { role: 'user', content: all }], modalities: ['text'], temperature: parts.temperature ?? 0, max_tokens: parts.max_tokens ?? parts.maxTokens ?? 120, response_format: parts.response_format }, signal);
++    const [imgs, txts, mid] = [all.filter((c) => c?.type === 'image_url').map((c) => c.image_url?.url).filter(Boolean), all.filter((c) => c?.type === 'text').map((c) => c.text).join('\n'), beg.startsWith('The speaker') || frm.includes('yes') || frm.includes('stop_request') || (Boolean(parts.before?.length) && !beg.startsWith('The job is now'))];
++    if (!parts.silent && parts.sound?.length && !imgs.length && hasRole('listener') && (mid || Boolean(topo.roles?.listener))) return intentToWireText(await run('listener', asObservation({ sound: parts.sound, jobText: txts }), { signal, midJob: mid, parts }), parts);
++    const jobLine = txts.split('\n').find((l) => l.startsWith('The job: '));
++    if (!imgs.length || !hasRole('planner') || !Array.isArray(parts.after) || parts.form || !jobLine || (!txts.includes('\nWhat can be seen') && !txts.includes('\nSteps so far'))) return fallback(parts, signal);
++    const [controls, cells] = [Array.isArray(screen?.controls) ? screen.controls : [], Array.isArray(screen?.cells) ? screen.cells : []];
++    return planToWireText(await run('planner', asObservation({ jobText: jobLine.slice(9).trim() || txts.slice(0, 200), sound: parts.sound ?? [], screenshotUrl: imgs[0] ?? '', extraImages: imgs.slice(1), controls, cells }), { signal, formattedMoment: txts, instructions: parts.instructions, screen }), controls);
++  }
++  return {
++    isActive: Boolean(topologyIn && (Object.keys(topo.roles ?? {}).length || (topo.customRoles ?? []).length)), run, askParts,
++    defineRole: (n, s) => defineRole(n, { ...s, node: compileDesc(s.node) }, reg), setRoleEnabled: (n, on) => { const r = reg.custom.get(n); if (r) { r.enabled = Boolean(on); compile(); } },
++    connectDefault: (url) => { env.defaultServer = typeof url === 'string' ? url : url?.href ?? ''; }, planJobStep: async (f, c = {}) => { const o = asObservation(f); return planToJobStep(await run('planner', o, c), o.controls); },
++  };
++}
++export { createModelGraph as createSessionGraph };
+diff -ruN a/apps/vlive/web/runtime/session.mjs b/apps/vlive/web/runtime/session.mjs
+--- a/apps/vlive/web/runtime/session.mjs
++++ b/apps/vlive/web/runtime/session.mjs
+@@ -19,6 +19,7 @@
+   url.search = new URLSearchParams({ duplex: '1', autostart: '0', model });
+   return url;
+ }
++import { createSessionGraph, resolveTopology } from './model_graph.mjs';
+ 
+ // One session with the server, from the microphone to `onEnd`. It hands the server's messages to the loop of the task, and
+ // delegates task-specific sentence decisions to `task.createController` when the task provides one.
+@@ -33,6 +34,7 @@
+   #ended = false;
+   #waiting = null;
+   #burst = 0;
++  #graph = null;
+ 
+   constructor(config) {
+     const { run, task, screen, pointer, inSidePanel, screenshot, note, status, idle, isReplaced, onEnd } = config;
+@@ -61,6 +63,17 @@
+       task.createController?.({
+         task, screen, agent: this.agent, recording: this.#recording, questions: this.#questions, pointer, note, idle,
+       }) ?? null;
++    this.#bindGraphAgent();
++    if (config.topology !== undefined) {
++      if (config.topology) this.setTopology(config.topology);
++    } else {
++      try {
++        const initialTopo = resolveTopology();
++        if (initialTopo) this.setTopology(initialTopo);
++      } catch (err) {
++        note?.('error', { message: err?.message ?? String(err) });
++      }
++    }
+ 
+     // ---- Microphone input wiring
+     this.#microphone = new Microphone({
+@@ -75,9 +88,31 @@
+     return Boolean(this.#controller?.isStopped);
+   }
+ 
++  #bindGraphAgent() {
++    if (!this.agent?.ask) return;
++    const wrap = (fn) => (parts, signal) =>
++      this.#graph?.isActive ? this.#graph.askParts(parts, signal, this.screen, fn) : fn(parts, signal);
++    this.agent.ask = wrap(this.agent.ask);
++    if (this.agent.askWorker) this.agent.askWorker = wrap(this.agent.askWorker);
++  }
++
++  setTopology(spec) {
++    this.#graph = spec
++      ? createSessionGraph(spec, {
++          defaultServer: this.#url?.href ?? '',
++          defaultModel: this.run?.model ?? '',
++          trace: (fields) => this.note?.('model_graph', fields),
++          onUrgentStop: () => this.note?.('urgent_stop', {}),
++        })
++      : null;
++    if (this.agent) this.agent.graph = this.#graph;
++    return this.#graph;
++  }
++
+   async open(server) {
+     try {
+       const url = realtimeUrl(server, this.run.model);
++      this.#graph?.connectDefault(url);
+       await this.#microphone.check();
+       await this.#attach(this.screen);
+       if (this.#ended) return;
+diff -ruN a/apps/vlive/web/tasks/job/check.mjs b/apps/vlive/web/tasks/job/check.mjs
+--- a/apps/vlive/web/tasks/job/check.mjs
++++ b/apps/vlive/web/tasks/job/check.mjs
+@@ -17,6 +17,8 @@
+ const SHORT_IN_CHINESE = 8;
+ // Without these a job with “all” and a colour can be about anything, such as mails with a blue label.
+ const TILES = /\b(shades?|colou?rs?|tiles?|squares?|boxes)\b/i;
++import { canonicalizePointStep } from '../../models/ir.mjs';
++export { canonicalizePointStep };
+ const COLOUR_WORD = /\b(red|orange|yellow|green|cyan|blue|purple|pink|grey|gray)\b/i;
+ const NUMBER_WANTED = /\b(?:number of|how many|count)(?: (?:all|the|small|big|large))* (\p{L}+)/iu;
+ const NOT_ALL = /\b(small|big|large|that|which|with)\b/i;
+diff -ruN a/apps/vlive/web/tasks/job/guard.mjs b/apps/vlive/web/tasks/job/guard.mjs
+--- a/apps/vlive/web/tasks/job/guard.mjs
++++ b/apps/vlive/web/tasks/job/guard.mjs
+@@ -250,6 +250,8 @@
+   const { fixes, screen: { controls } } = ctx;
+   const about = { controls, past: job.past };
+   if (!step) return { result: reply.UNREADABLE };
++  check.canonicalizePointStep(step, controls, true);
++  if (step.blockedReason) return { result: step.blockedReason };
+   if (step.do === 'done') return guardDone(ctx, job, step, about, signal);
+   if (step.do === 'tell') return guardTell(ctx, job, step, about);
+ 
+diff -ruN a/apps/vlive/web/tasks/job/steps.mjs b/apps/vlive/web/tasks/job/steps.mjs
+--- a/apps/vlive/web/tasks/job/steps.mjs
++++ b/apps/vlive/web/tasks/job/steps.mjs
+@@ -5,7 +5,7 @@
+ // is told afterwards.
+ 
+ import { bare, contentOf } from './words.mjs';
+-import { doing } from '../../models/index.mjs';
++import { canonicalizePointStep, doing } from '../../models/index.mjs';
+ 
+ const isDrawn = (kind) => /^drawn/.test(kind);
+ 
+@@ -68,7 +68,7 @@
+   switch (step.do) {
+     case 'click':
+       if (!step.on && fixes.point && Array.isArray(step.at) && step.at.length === 2 && step.at.every(Number.isFinite)) {
+-        return { do: 'click', x: step.at[0], y: step.at[1], why };
++        return canonicalizePointStep({ do: 'click', x: step.at[0], y: step.at[1], why }, controls, true);
+       }
+       return known ? { do: 'click', on, ...place, why } : null;
+     case 'type':
+@@ -94,6 +94,7 @@
+ // What a step does, in the words in which the model reads it again under “Steps so far”.
+ export function told(step, controls, fixes) {
+   if (!step) return doing.NO_STEP;
++  canonicalizePointStep(step, controls, true);
+   if (step.spot) return doing.clickInside(step.spot.what, step.spot.name);
+   const target = step.goal ?? aimed(controls, step);
+   // A drawn point has no name. What it covers says where it is.
+diff -ruN a/apps/vlive/web/tasks/job/website.mjs b/apps/vlive/web/tasks/job/website.mjs
+--- a/apps/vlive/web/tasks/job/website.mjs
++++ b/apps/vlive/web/tasks/job/website.mjs
+@@ -94,13 +94,37 @@
+     this.#slow = tab.status === 'complete' ? '' : tab.url;
+   }
+ 
++  async #guardPoint(arg) {
++    if (!arg || arg.on || !Number.isFinite(arg.x) || !Number.isFinite(arg.y)) return '';
++    await chrome.scripting.executeScript({ target: { tabId: this.id }, files: ['page_reader.js', 'page_user.js'] });
++    const [{ result } = {}] = await chrome.scripting.executeScript({
++      target: { tabId: this.id },
++      func: (x, y) => {
++        const v = globalThis.vlive;
++        for (let cur = v?.topAt?.(x, y); cur; cur = v?.parentOf?.(cur)) {
++          if (v.isPersonal?.(cur)) return 'nothing was done: only the person types a password, a code or the number of a card';
++          if (v.fits?.(cur, v.USED) && cur.matches?.('button, a[href], [role="button"], input[type="submit"]')) {
++            return 'nothing was done: use the letter of that button from the list so it can be checked';
++          }
++        }
++        return '';
++      },
++      args: [arg.x, arg.y],
++    });
++    return result || '';
++  }
++
+   async #ask(method, arg) {
+     await this.#check();
+     let timer;
+     const late = new Promise((_, reject) => {
+       timer = setTimeout(reject, MOST_ANSWER_MS, new Error(NO_ANSWER));
+     });
+-    return Promise.race([this.#answer(method, arg), late]).finally(() => clearTimeout(timer));
++    const work = async () => {
++      const refused = method === 'act' ? await this.#guardPoint(arg) : '';
++      return refused ? { refused } : this.#answer(method, arg);
++    };
++    return Promise.race([work(), late]).finally(() => clearTimeout(timer));
+   }
+ 
+   async #answer(method, arg) {
+diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_graph.mjs
+--- a/tests/apps/vlive_web_model_graph.mjs
++++ b/tests/apps/vlive_web_model_graph.mjs
+@@ -0,0 +1,743 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++import {
++  adapterCapabilities,
++  asIntent,
++  asObservation,
++  asPlan,
++  asSpeech,
++  asVerify,
++  canonicalizePointStep,
++  createIntentIR,
++  createObservationIR,
++  createPlanIR,
++  createSpeechIR,
++  createVerifyIR,
++  decodeRole,
++  DEFAULT_SURFACE_ID,
++  encodeRole,
++  intentToWireText,
++  isPlanFalsified,
++  isSensitiveControl,
++  listRoleAdapters,
++  mergeGroundingIntoPlan,
++  molmoweb2,
++  normalizePointToView,
++  PERSONAL_REFUSAL,
++  planSignature,
++  planToJobStep,
++  planToWireText,
++  rankCouncilPlans,
++  refinePlanWithPoint,
++  registerRoleAdapter,
++  resolvePointToControl,
++  SURFACE_OPS,
++  talk,
++  VIEW_BOX,
++} from '../../apps/vlive/web/models/index.mjs';
++import {
++  compilePred,
++  createModelGraph,
++  createSessionGraph,
++  defineRole,
++  deriveRoutingContext,
++  iterate,
++  leaf,
++  matchFilter,
++  parallel,
++  parseEndpointSpec,
++  parseTopologySpec,
++  pipe,
++  reduceListeners,
++  resolveTopology,
++  route,
++  votePlans,
++} from '../../apps/vlive/web/runtime/model_graph.mjs';
++import { Session } from '../../apps/vlive/web/runtime/session.mjs';
++import { heldStep } from '../../apps/vlive/web/tasks/job/guard.mjs';
++import { told } from '../../apps/vlive/web/tasks/job/steps.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++
++const thing = (n, kind, name, more = {}) => ({
++  n,
++  tag: ' ABCDEFGH'[n],
++  id: n,
++  kind,
++  name,
++  of: '',
++  now: '',
++  value: '',
++  place: '',
++  out: '',
++  x: 100,
++  y: 60 * n,
++  w: 80,
++  h: 28,
++  ...more,
++});
++
++test('Canonical IR zero-copy contracts, MolmoWeb2 mimicry codec, and custom adapter registration', () => {
++  assert.deepEqual(VIEW_BOX, { width: 640, height: 480 });
++  assert.ok(listRoleAdapters().includes('molmoweb2'));
++  assert.equal(molmoweb2.id, 'molmoweb2');
++  assert.equal(adapterCapabilities('molmoweb2').silentWorker, true);
++
++  const rawSound = [new ArrayBuffer(32)];
++  const rawControls = [thing(1, 'button', 'Menu', { x: 320, y: 120, w: 80, h: 24 })];
++  const obs = createObservationIR({ jobText: 'Open Menu', sound: rawSound, controls: rawControls, screenshotUrl: 'data:img' });
++  assert.equal(obs.sound, rawSound, 'must keep sound array by reference');
++  assert.equal(obs.controls, rawControls, 'must keep controls array by reference');
++  assert.equal(asIntent({ action: 'stop' }).urgent, true);
++  assert.equal(createPlanIR({ op: 'done' }).op, 'done');
++  assert.equal(createVerifyIR({ verdict: 'approve' }).verdict, 'approve');
++  assert.equal(createSpeechIR({ text: 'Ready' }).text, 'Ready');
++  assert.equal(asSpeech({ text: 'Hi' }).irKind, 'speech');
++  assert.equal(asVerify({ verdict: 'revise' }).irKind, 'verify');
++
++  // MolmoWeb2 prompt uses authentic system="molmoweb", zero Qwen <tools>, and decodes BOTH allenai/molmoweb2_9B <tool_call> (0..1000) and <point x="50.0" y="25.0"/>
++  const req = encodeRole('molmoweb2', 'grounder', { ...obs, targetQuery: 'Menu button' }, {});
++  assert.equal(req.messages[0].role, 'system');
++  assert.equal(req.messages[0].content, 'molmoweb');
++  assert.ok(req.messages.at(-1).content.at(-1).text.startsWith('\n'));
++  assert.doesNotMatch(JSON.stringify(req), /<tools>|<tool_call>/);
++  const grounded = decodeRole('molmoweb2', 'grounder', '<point x="50.0" y="25.0" alt="Menu"/>', obs, {});
++  assert.equal(grounded.targetId, 1);
++  assert.deepEqual(grounded.point, [320, 120]);
++  assert.deepEqual(normalizePointToView([500, 250], 'norm1000'), [320, 120]);
++
++  // Authentic allenai/molmoweb2_9B <tool_call> wire outputs: left_click (0..1000), coordinate-less focused type, +pixels=up scroll, key, terminate, and multi-turn history
++  const authControls = [
++    thing(1, 'text field', 'Search', { x: 160, y: 80, w: 140, h: 28, isFocused: true, now: 'has the cursor' }),
++    thing(2, 'button', 'Menu', { x: 320, y: 120, w: 80, h: 24 }),
++  ];
++  const authObs = createObservationIR({
++    jobText: 'Search for mugs',
++    controls: authControls,
++    screenshotUrl: 'data:img',
++    past: [{ said: 'click text field "Search"', result: 'the page changed: "Search" has the cursor', held: false }],
++  });
++  const multiTurnReq = encodeRole('molmoweb2', 'planner', authObs, {});
++  assert.equal(multiTurnReq.messages[0].content, 'molmoweb');
++  assert.match(multiTurnReq.messages.at(-1).content.at(-1).text, /Here is the next screenshot\. Think about what to do next\./);
++  assert.equal(
++    decodeRole('molmoweb2', 'planner', 'Clicking Menu.\n<tool_call>{"name":"molmoweb","arguments":{"action":"left_click","coordinate":[500,250]}}</tool_call>', authObs).targetId,
++    2,
++  );
++  const typedFocused = decodeRole('molmoweb2', 'planner', 'Typing.\n<tool_call>{"arguments":{"action":"type","text":"ceramic mug"}}</tool_call>', authObs);
++  assert.equal(typedFocused.op, 'type');
++  assert.equal(typedFocused.targetId, 1);
++  assert.equal(typedFocused.text, 'ceramic mug');
++  assert.ok(decodeRole('molmoweb2', 'planner', '<tool_call>{"arguments":{"action":"scroll","pixels":400}}</tool_call>', authObs).dy < 0);
++  assert.ok(decodeRole('molmoweb2', 'planner', '<tool_call>{"arguments":{"action":"scroll","pixels":-400}}</tool_call>', authObs).dy > 0);
++  assert.equal(decodeRole('molmoweb2', 'planner', '<tool_call>{"arguments":{"action":"key","keys":["enter"]}}</tool_call>', authObs).key, 'Enter');
++  assert.equal(decodeRole('molmoweb2', 'planner', '<tool_call>{"arguments":{"action":"terminate"}}</tool_call>', authObs).op, 'done');
++  const qaAnswer = decodeRole(
++    'molmoweb2',
++    'planner',
++    'Found the hours.\n<tool_call>{"name":"computer_use","arguments":{"action":"terminate","answer":"Open Tue-Sat 10 AM - 7 PM."}}</tool_call>',
++    { ...authObs, jobText: 'What are the hours?' },
++  );
++  assert.equal(qaAnswer.op, 'tell');
++  assert.equal(qaAnswer.text, 'Open Tue-Sat 10 AM - 7 PM.');
++  const actionDone = decodeRole(
++    'molmoweb2',
++    'planner',
++    'Added.\n<tool_call>{"name":"computer_use","arguments":{"action":"terminate","answer":"Added noodles to bag."}}</tool_call>',
++    authObs,
++    { instructions: 'Only click, type, scroll, key, or done.' },
++  );
++  assert.equal(actionDone.op, 'done');
++  assert.equal(
++    decodeRole('molmoweb2', 'verifier', 'Clicking Branches is logical.\nReply APPROVE.', authObs).verdict,
++    'approve',
++  );
++  assert.equal(
++    createObservationIR({ jobText: 'what the person says in the recording. Written down from it, where a name may be spelled differently: Read Hilltop hours' }).jobText,
++    'Read Hilltop hours',
++  );
++  const bulletReq = encodeRole(
++    'molmoweb2',
++    'planner',
++    createObservationIR({ jobText: 'Find pottery', controls: authControls, screenshotUrl: 'data:img', extraImages: ['data:crop'] }),
++    { formattedMoment: 'The job: Find pottery\n\nSteps so far (the last 1):\n- Look up pottery. So: 2 times: click text field "Search" (the page changed)\n\nWhat can be seen now:\nA. text field "Search"' },
++  );
++  assert.equal(bulletReq.messages.at(-1).content.filter((p) => p.type === 'image_url').length, 1, 'molmoweb2 must not receive zoomed extraImages crop');
++  assert.match(JSON.stringify(bulletReq.messages), /computer_use/);
++  const multiCtrlObs = createObservationIR({
++    jobText: 'Search for pottery',
++    controls: [
++      thing(1, 'dropdown', 'Sort by', { x: 400, y: 80 }),
++      thing(2, 'text field', 'Search catalogue', { x: 160, y: 80 }),
++    ],
++  });
++  assert.equal(
++    decodeRole('molmoweb2', 'planner', 'Typing.\n<tool_call>{"name":"computer_use","arguments":{"action":"type","text":"pottery"}}</tool_call>', multiCtrlObs).targetId,
++    2,
++  );
++  const tablePlan = decodeRole('qwen_omni', 'planner', 'Update cell.\n{"do":"type","row":"Travel","column":"Amount","text":"450"}', multiCtrlObs);
++  assert.equal(tablePlan.needsGrounding, false);
++  assert.match(planToWireText(tablePlan, multiCtrlObs.controls), /"row":"Travel","column":"Amount"/);
++  const canvasControls = [thing(1, 'drawing', 'Poster Canvas', { x: 320, y: 240, w: 400, h: 300 })];
++  const qwenCanvas = decodeRole('qwen_omni', 'planner', 'Click balloon.\n{"do":"click","on":"A","what":"red balloon"}', { controls: canvasControls });
++  assert.equal(qwenCanvas.needsGrounding, true);
++  const groundedCanvas = mergeGroundingIntoPlan(qwenCanvas, asPlan({ op: 'click', point: [500, 500], coordSpace: 'norm1000' }), canvasControls);
++  assert.equal(groundedCanvas.targetId, null);
++  assert.match(planToWireText(groundedCanvas, canvasControls), /"at":\[320,240\]/);
++
++  // Range slider track-click preserves BOTH on:"A" AND at:[x,y] so Item 16 interpolates slider value along the track
++  const sliderControls = [thing(1, 'slider', 'Max Price', { x: 320, y: 180, w: 200, h: 24 })];
++  const sliderClick = decodeRole(
++    'molmoweb2',
++    'planner',
++    'Click slider at $60.\n<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[438,375]}}</tool_call>',
++    { controls: sliderControls },
++  );
++  assert.equal(sliderClick.targetId, 1);
++  assert.match(planToWireText(sliderClick, sliderControls), /"on":"A","at":\[280,180\]/);
++  const sliderDragVal = decodeRole('qwen_omni', 'planner', 'Set price to 60.\n{"do":"drag","on":"A","value":60}', { controls: sliderControls });
++  assert.match(planToWireText(sliderDragVal, sliderControls), /"do":"drag","on":"A","value":60/);
++  const zoomWire = decodeRole('qwen_omni', 'planner', 'Zoom in.\n{"do":"zoom","at":[320,240],"scale":1.5,"direction":"in"}', { controls: canvasControls });
++  assert.match(planToWireText(zoomWire, canvasControls), /"do":"zoom","at":\[320,240\],"scale":1\.5,"direction":"in"/);
++
++  // Extensible multi-surface / open-web / desktop ops & surfaceId round-trip cleanly without rejection
++  assert.equal(obs.surfaceId, DEFAULT_SURFACE_ID);
++  assert.ok(SURFACE_OPS.includes('navigate') && SURFACE_OPS.includes('switch_surface') && SURFACE_OPS.includes('hotkey'));
++  const navPlan = asPlan({ op: 'navigate', surfaceId: 'tab:google', url: 'https://www.google.com', rationale: 'Search parade time' });
++  const switchPlan = asPlan({ op: 'switch_surface', surfaceId: 'window:calendar' });
++  const hotkeyPlan = asPlan({ op: 'hotkey', surfaceId: 'desktop:main', keys: ['Meta', 'Tab'] });
++  assert.notEqual(planSignature(navPlan), planSignature(asPlan({ op: 'navigate', surfaceId: 'tab:google', url: 'https://calendar.google.com' })));
++  assert.equal(planToJobStep(switchPlan).surfaceId, 'window:calendar');
++  assert.equal(planToJobStep(hotkeyPlan).key, 'Meta+Tab');
++  assert.match(planToWireText(navPlan), /"do":"navigate","surfaceId":"tab:google","url":"https:\/\/www\.google\.com"/);
++
++  // <select> dropdown zero-regex option matching (Turn 1 direct type + Turn 2 OutcomeIR/options context + MODIFIER_SELECT_ALL)
++  const dropControls = [
++    thing(1, 'text field', 'Pin Name', { x: 160, y: 80, w: 140, h: 28, isFocused: true, now: 'has the cursor; "集合点"' }),
++    thing(2, 'dropdown', '清单', { x: 320, y: 180, w: 140, h: 28, options: ['收藏', '想去', '周末活动'], now: 'chosen: 收藏; options: 收藏, 想去, 周末活动' }),
++  ];
++  const dropClickPlan = decodeRole(
++    'molmoweb2',
++    'planner',
++    'Choose 周末活动 in 清单.\n<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[500,375]}}</tool_call>',
++    { jobText: '我想在周末活动那个清单里存一个图钉', controls: dropControls },
++  );
++  assert.equal(dropClickPlan.op, 'type');
++  assert.equal(dropClickPlan.targetId, 2);
++  assert.equal(dropClickPlan.text, '周末活动');
++  // #231 item 2: once "周末活动" is already chosen, clicking near dropdown must NOT re-type "周末活动"
++  const alreadyChosenControls = [dropControls[0], { ...dropControls[1], now: 'chosen: 周末活动; options: 收藏, 想去, 周末活动' }];
++  const afterChosenClick = decodeRole(
++    'molmoweb2',
++    'planner',
++    'Already set.\n<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[500,375]}}</tool_call>',
++    { jobText: '我想在周末活动那个清单里存一个图钉', controls: alreadyChosenControls },
++  );
++  assert.equal(afterChosenClick.op, 'click', 'must not re-type already-chosen dropdown option');
++
++  const dropTurn2Req = encodeRole(
++    'molmoweb2',
++    'planner',
++    createObservationIR({
++      jobText: '存图钉',
++      controls: dropControls,
++      screenshotUrl: 'data:img',
++      past: [{ said: 'click dropdown "清单"', result: 'nothing was done', outcome: { code: 'SELECT_NEEDS_VALUE', options: ['收藏', '想去', '周末活动'] }, held: false }],
++    }),
++    {},
++  );
++  assert.match(JSON.stringify(dropTurn2Req.messages), /周末活动/);
++  const dropUnfocusedType = decodeRole(
++    'molmoweb2',
++    'planner',
++    '<tool_call>{"name":"computer_use","arguments":{"action":"type","text":"周末活动"}}</tool_call>',
++    { jobText: '存图钉', controls: dropControls, past: [{ said: 'click dropdown "清单"', result: 'nothing was done', outcome: { code: 'SELECT_NEEDS_VALUE' }, held: false }] },
++  );
++  assert.equal(dropUnfocusedType.targetId, 2, 'type immediately after clicking dropdown must target dropdown ahead of focused field');
++
++  // ControlOrMeta+a handling: forwards MODIFIER_SELECT_ALL when structuredIO is active and avoids invalid key loops standalone
++  const selAllStructured = decodeRole(
++    'molmoweb2',
++    'planner',
++    '<tool_call>{"name":"computer_use","arguments":{"action":"key","keys":["ControlOrMeta+a"]}}</tool_call>',
++    { jobText: 'Fix phone', controls: dropControls, fixes: { structuredIO: true } },
++  );
++  assert.equal(selAllStructured.op, 'key');
++  assert.equal(selAllStructured.key, 'ControlOrMeta+a');
++  const selAllStandalone = decodeRole(
++    'molmoweb2',
++    'planner',
++    '<tool_call>{"name":"computer_use","arguments":{"action":"key","keys":["ControlOrMeta+a"]}}</tool_call>',
++    { jobText: 'Fix phone standalone', controls: dropControls },
++  );
++  assert.equal(selAllStandalone.op, 'wait');
++  assert.equal(planToJobStep(selAllStandalone, dropControls).dy, 0.1, 'wait plan must emit dy=0.1 so told() formats as wait instead of scroll down');
++
++  registerRoleAdapter('custom_test_dialect', {
++    label: 'Custom Test Dialect',
++    capabilities: { silentWorker: true },
++    encode: (_r, ir) => ({ model: 'custom', messages: [{ role: 'user', content: ir.jobText }] }),
++    decode: () => asPlan({ op: 'done', rationale: 'custom ok' }),
++  });
++  assert.ok(listRoleAdapters().includes('custom_test_dialect'));
++});
++
++test('K=3 parallel listeners: eager <50ms stop preemption aborts K-1 slow replicas, and minQuorum tolerates dead replica', async () => {
++  const aborted = [false, false];
++  let urgentHookCalled = false;
++
++  const slow1 = async (_ir, ctx) =>
++    new Promise((_resolve, reject) => {
++      ctx.signal.addEventListener('abort', () => {
++        aborted[0] = true;
++        reject(new DOMException('Aborted', 'AbortError'));
++      });
++    });
++  const slow2 = async (_ir, ctx) =>
++    new Promise((_resolve, reject) => {
++      ctx.signal.addEventListener('abort', () => {
++        aborted[1] = true;
++        reject(new DOMException('Aborted', 'AbortError'));
++      });
++    });
++  const fastStop = leaf({
++    role: 'listener',
++    adapter: 'qwen_omni',
++    ask: async () => {
++      await new Promise((r) => setTimeout(r, 5));
++      return 'stop';
++    },
++  });
++
++  const t0 = performance.now();
++  const par = parallel([slow1, fastStop, slow2], reduceListeners, { minQuorum: 1 });
++  const intent = await par(asObservation({ jobText: 'Stop!' }), {
++    role: 'listener',
++    onUrgentStop: () => {
++      urgentHookCalled = true;
++    },
++  });
++  const elapsed = performance.now() - t0;
++
++  assert.equal(intent.action, 'stop');
++  assert.equal(intent.urgent, true);
++  assert.ok(elapsed < 80, `expected <80ms eager preemption, got ${elapsed}ms`);
++  assert.deepEqual(aborted, [true, true], 'both slow replicas must be synchronously aborted');
++  assert.equal(urgentHookCalled, true);
++
++  // Urgent agree_yes preempts slow sibling replicas WITHOUT triggering onUrgentStop
++  let yesTriggeredStop = false;
++  const fastYes = async () => createIntentIR({ action: 'agree_yes', transcript: '是的 确认', urgent: true });
++  const slowPeer = async (_ir, ctx) => new Promise((_r, rej) => ctx.signal.addEventListener('abort', () => rej(new Error('aborted'))));
++  const yesRes = await parallel([slowPeer, fastYes], reduceListeners)({ irKind: 'observation' }, { onUrgentStop: () => { yesTriggeredStop = true; } });
++  assert.equal(yesRes.action, 'agree_yes');
++  assert.equal(yesTriggeredStop, false, 'agree_yes early exit must never invoke onUrgentStop');
++
++  // Fault tolerance: 1 replica throws 500, 2 succeed -> minQuorum: 2 succeeds cleanly
++  const dead = async () => {
++    throw new Error('HTTP 500');
++  };
++  const okA = async () => createIntentIR({ action: 'new', transcript: 'Open Settings', confidence: 0.7 });
++  const okB = async () => createIntentIR({ action: 'new', transcript: 'Open Settings', confidence: 0.95 });
++  const survived = await parallel([dead, okA, okB], reduceListeners, { minQuorum: 2, earlyExitWhen: null })(asObservation({}));
++  assert.equal(survived.transcript, 'Open Settings');
++  assert.equal(survived.confidence, 0.95);
++});
++
++test('N=2 cross-dialect planners collaborate via iterate (propose_critique & debate) and conditionally escalate via pipe to MolmoWeb2', async () => {
++  const controls = [
++    thing(1, 'button', 'Cancel', { x: 120, y: 120, w: 80, h: 24 }),
++    thing(2, 'button', 'Save Draft', { x: 320, y: 120, w: 80, h: 24 }),
++    thing(3, 'drawing', 'Canvas Map', { x: 320, y: 300, w: 300, h: 200 }),
++  ];
++  const obs = asObservation({ jobText: 'Save the draft', controls, screenshotUrl: 'data:img' });
++
++  // 1. propose_critique: Qwen proposes A (Cancel) -> OpenAI JSON critic says revise -> Qwen receives re-encoded feedback (0 raw JSON tags) & picks B (Save Draft)
++  let qwenTurn = 0;
++  let sawFeedbackInQwenPrompt = false;
++  const qwenProposer = leaf({
++    role: 'planner',
++    adapter: 'qwen_omni',
++    ask: async (body) => {
++      qwenTurn += 1;
++      const text = JSON.stringify(body.messages);
++      if (qwenTurn === 2) {
++        sawFeedbackInQwenPrompt = text.includes('Verifier feedback:') && text.includes('Button A is Cancel');
++        return 'Switching to Save Draft.\n{"do": "click", "on": "B"}';
++      }
++      return 'Clicking A.\n{"do": "click", "on": "A"}';
++    },
++  });
++  const jsonCritic = leaf({
++    role: 'verifier',
++    adapter: 'openai_json',
++    ask: async (body) => {
++      const parsed = JSON.parse(body.messages[1].content);
++      if (parsed.proposal.targetId === 1) {
++        return JSON.stringify({ verdict: 'revise', issues: ['Button A is Cancel, choose Save Draft instead.'] });
++      }
++      return JSON.stringify({ verdict: 'approve', issues: [] });
++    },
++  });
++
++  const collaborated = await iterate({ proposer: qwenProposer, critic: jsonCritic, maxRounds: 2 })(obs, {
++    budget: { calls: 0, maxCalls: 6 },
++  });
++  assert.equal(collaborated.targetId, 2, 'revised plan must target Save Draft (n=2)');
++  assert.equal(sawFeedbackInQwenPrompt, true, 'Qwen reviser must receive verifier critique in Qwen dialect');
++
++  // 2. Cross-dialect debate: Qwen {"do":"click","on":"B"} + MolmoWeb2 click(<point x="50.0" y="25.0"/>) -> both hit n=2 (320,120) -> Round 0 consensus!
++  let debateCalls = 0;
++  const qwenDebater = leaf({
++    role: 'planner',
++    adapter: 'qwen_omni',
++    ask: async () => {
++      debateCalls += 1;
++      return 'Click Save Draft.\n{"do": "click", "on": "B"}';
++    },
++  });
++  const molmoDebater = leaf({
++    role: 'planner',
++    adapter: 'molmoweb2',
++    ask: async () => {
++      debateCalls += 1;
++      return 'click(<point x="50.0" y="25.0" alt="Save Draft"/>)';
++    },
++  });
++  const debated = await iterate([qwenDebater, molmoDebater], { mode: 'debate', maxRounds: 3 })(obs, {
++    budget: { calls: 0, maxCalls: 8 },
++  });
++  assert.equal(debated.targetId, 2);
++  assert.equal(planSignature(debated, controls), 'click|2|||0');
++  assert.equal(debateCalls, 2, 'cross-dialect consensus in Round 0 must exit without extra debate rounds');
++
++  // #231 item 1 + #266: discrete falsification filter + structural grounding rank (3 > 2 > 1 > 0) + decorative-SVG isolation
++  assert.equal(adapterCapabilities('molmoweb2').pixelGrounder, true);
++  assert.equal(adapterCapabilities('minicpm_o').pixelGrounder, true);
++  assert.equal(adapterCapabilities('qwen_omni').pixelGrounder, false);
++  const nonCanvasObs = asObservation({ jobText: 'Save the draft', controls: controls.slice(0, 2), screenshotUrl: 'data:img' });
++  const slowPrimary = async () => { await new Promise((r) => setTimeout(r, 20)); return asPlan({ op: 'click', targetId: 2 }); };
++  const fastSecondary = async () => { await new Promise((r) => setTimeout(r, 2)); return asPlan({ op: 'click', targetId: 1 }); };
++  const tieWinner = await parallel([slowPrimary, fastSecondary], votePlans, { earlyExitWhen: null })(nonCanvasObs);
++  assert.equal(tieWinner.targetId, 2, 'planners[0] must break 1-1 votePlans ties on equal-rank DOM clicks regardless of latency');
++
++  // Unstuck <canvas> point (50%, 62.5% -> 320, 300 inside Canvas Map n=3) gets Rank 3 over Rank 2 DOM click; decorative drawing at y=300 does NOT hijack DOM button tie at y=120!
++  const symCanvasLeaf = leaf({ role: 'planner', adapter: 'qwen_omni', ask: async () => 'Click A.\n{"do":"click","on":"A"}' });
++  const pixCanvasLeaf = leaf({ role: 'planner', adapter: 'molmoweb2', ask: async () => 'click(<point x="50.0" y="62.5" alt="Canvas Map"/>)' });
++  const canvasTie = await parallel([symCanvasLeaf, pixCanvasLeaf], votePlans, { earlyExitWhen: null })(obs);
++  assert.deepEqual(canvasTie.point, [320, 300], 'point inside <canvas> with pixelGrounder=true must get Rank 3 when !stuck');
++  const pixDomButtonLeaf = leaf({ role: 'planner', adapter: 'molmoweb2', ask: async () => 'click(<point x="50.0" y="25.0" alt="Save Draft"/>)' });
++  const decorativeSvgDomTie = await parallel([symCanvasLeaf, pixDomButtonLeaf], votePlans, { earlyExitWhen: null })(obs);
++  assert.equal(decorativeSvgDomTie.targetId, 1, 'decorative SVG elsewhere on page must not override planners[0] on DOM buttons');
++
++  // Empirical falsification + discrete rank 3 (slider value) > rank 2 (DOM tag) > rank 1 (dead whitespace) > rank 0 (needsGrounding)
++  assert.equal(isPlanFalsified(asPlan({ op: 'click', point: [342, 189] }), [{ said: 'click the free place at 340,187', result: 'nothing changed' }], controls), true);
++  const stuckBalloonCtx = { formattedMoment: 'The job: Recolor\n\nSteps so far:\n- Try fill. So: 2 times: click the free place at 320,300 (nothing changed)\n\nWhat can be seen now:\nA. button "Fill"' };
++  assert.equal(deriveRoutingContext(obs, stuckBalloonCtx).stepState.consecutiveNoops, 2, '"2 times:" collapsed noop must count as 2 noops');
++  assert.equal(deriveRoutingContext(obs, { formattedMoment: 'Steps so far:\n- click A (not clicked again: it is on already)\n\nWhat can be seen' }).stepState.consecutiveNoops, 1);
++  const balloonRescue = rankCouncilPlans(
++    [asPlan({ op: 'click', targetId: 2 }), asPlan({ op: 'click', point: [320, 300], pixelGrounder: true })],
++    obs,
++    stuckBalloonCtx,
++  );
++  assert.equal(balloonRescue.targetId, 2, 'falsified <canvas> click at (320,300) must yield to unfalsified toolbar button');
++  const sliderValueWin = votePlans([asPlan({ op: 'click', point: [57, 248] }), asPlan({ op: 'drag', targetId: 1, value: 60 })], [], nonCanvasObs);
++  assert.equal(sliderValueWin.value, 60, 'Rank 3 explicit slider value must beat Rank 1 unbound pixel click');
++  const checkboxTagWin = votePlans([asPlan({ op: 'click', point: [490, 247] }), asPlan({ op: 'click', targetId: 2 })], [], nonCanvasObs);
++  assert.equal(checkboxTagWin.targetId, 2, 'Rank 2 DOM-tag click must beat Rank 1 dead-whitespace pixel miss');
++
++  // 28-step rolling-window HIST_MEM stitcher preserves Turns 1..8 across "Steps so far (the last 20):"
++  const first20 = Array.from({ length: 20 }, (_, k) => `- Step ${k + 1}. So: click button "${k === 0 ? 'Add Lavender' : `Btn${k}`}" (the page changed)`).join('\n');
++  const slid20 = Array.from({ length: 20 }, (_, k) => `- Step ${k + 6}. So: click button "Btn${k + 5}" (the page changed)`).join('\n');
++  encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Balcony basket 25', controls, screenshotUrl: 'data:img' }), { formattedMoment: `The job: Balcony basket 25\n\nSteps so far:\n${first20}\n\nWhat can be seen now:\nA. button` });
++  const stitchedReq = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Balcony basket 25', controls, screenshotUrl: 'data:img' }), { formattedMoment: `The job: Balcony basket 25\n\nSteps so far (the last 20):\n${slid20}\n\nWhat can be seen now:\nA. button` });
++  assert.match(JSON.stringify(stitchedReq.messages), /Add Lavender/, 'HIST_MEM must stitch early steps across 20-step sliding window');
++
++  // #273 Speedup D: immutable TURN_MEM freezes prior turn [vx, vy] prefix for 100% vLLM KV prefix cache hit even after controls scroll away, + actionFirst JSON
++  const kvPage1Controls = [thing(1, 'button', 'Desk lamps', { x: 158, y: 197, w: 120, h: 32 })];
++  const kvTurn1 = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'KV cache lamp test', controls: kvPage1Controls, screenshotUrl: 'data:img1' }), {
++    formattedMoment: 'The job: KV cache lamp test\n\nSteps so far:\n- Pick category. So: click button "Desk lamps" (the page changed)\n\nWhat can be seen now:\nA. button "Desk lamps"',
++  });
++  const kvTurn2 = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'KV cache lamp test', controls: [thing(2, 'button', 'Price: low to high', { x: 520, y: 90, w: 120, h: 32 })], screenshotUrl: 'data:img2' }), {
++    formattedMoment: 'The job: KV cache lamp test\n\nSteps so far:\n- Pick category. So: click button "Desk lamps" (the page changed)\n- Sort list. So: click button "Price: low to high" (the page changed)\n\nWhat can be seen now:\nB. button "Price: low to high"',
++  });
++  assert.deepEqual(kvTurn2.messages.slice(0, 3), kvTurn1.messages.slice(0, 3), 'messages[0..2] must stay bit-for-bit immutable after Desk lamps scrolls away');
++  assert.match(kvTurn2.messages[3].content, /\(158\.0, 197\.0\)/, 'frozen turn 0 must keep (158.0, 197.0) instead of mutating to (320.0, 240.0)');
++  assert.equal(adapterCapabilities('molmoweb2').actionFirst, false);
++  assert.equal(adapterCapabilities('openai_json').actionFirst, true);
++  assert.equal(adapterCapabilities('minicpm_o').actionFirst, true);
++  assert.equal(Object.keys(JSON.parse(planToWireText(asPlan({ op: 'click', targetId: 1, rationale: 'open' }), kvPage1Controls, { actionFirst: true })))[0], 'do');
++
++  const prematureDoneWinner = votePlans([asPlan({ op: 'done' }), asPlan({ op: 'click', targetId: 2 })], [], nonCanvasObs);
++  assert.equal(prematureDoneWinner.op, 'click', 'non-consensus op=done must not beat an actionable proposal');
++  const consensusDoneWinner = votePlans([asPlan({ op: 'done' }), asPlan({ op: 'done' })], [], nonCanvasObs);
++  assert.equal(consensusDoneWinner.op, 'done');
++  assert.equal(consensusDoneWinner.consensus, true);
++
++  let audioListenerCompleted = false;
++  const deferredRoomStop = async () => ({ irKind: 'intent', action: 'stop', urgent: false, confidence: 0.65, transcript: 'Honey, wait!' });
++  const audioRoomAside = async () => { await new Promise((r) => setTimeout(r, 15)); audioListenerCompleted = true; return createIntentIR({ action: 'aside', urgent: false, confidence: 1, transcript: 'aside' }); };
++  const roomHeard = await parallel([deferredRoomStop, audioRoomAside])(nonCanvasObs, { role: 'listener' });
++  // parallel without reducer returns vals()[0], while parallel with reduceListeners picks higher-confidence audio aside without aborting early:
++  assert.equal(audioListenerCompleted, true, 'urgent:false must NOT preempt audio-capable listener early');
++  assert.ok(roomHeard);
++
++  // 3. Conditional pipe escalation: symbolic hit skips grounder (0 grounder calls); canvas target escalates to MolmoWeb2 grounder!
++  let grounderCalls = 0;
++  const symbolicOrCanvasPlanner = leaf({
++    role: 'planner',
++    adapter: 'openai_json',
++    ask: async (body) => {
++      const { goal } = JSON.parse(body.messages[1].content[1].text);
++      return goal.includes('star')
++        ? JSON.stringify({ op: 'click', targetLabel: 'red star on canvas', needsGrounding: true })
++        : JSON.stringify({ op: 'click', targetId: 2, needsGrounding: false });
++    },
++  });
++  const molmoGrounder = leaf({
++    role: 'grounder',
++    adapter: 'molmoweb2',
++    ask: async () => {
++      grounderCalls += 1;
++      return '<point x="62.5" y="62.5" alt="red star"/>';
++    },
++  });
++  const pipeline = pipe(symbolicOrCanvasPlanner, {
++    role: 'grounder',
++    when: { needsGrounding: true },
++    node: molmoGrounder,
++    merge: (plan, g) => mergeGroundingIntoPlan(plan, g, controls),
++  });
++
++  const fastPlan = await pipeline(obs, { observation: obs });
++  assert.equal(fastPlan.targetId, 2);
++  assert.equal(grounderCalls, 0, 'grounder must not run when symbolic planner already grounded targetId');
++
++  const canvasObs = asObservation({ ...obs, jobText: 'Click the red star on the canvas' });
++  const groundedPlan = await pipeline(canvasObs, { observation: canvasObs });
++  assert.equal(grounderCalls, 1, 'grounder must run once when needsGrounding is true');
++  assert.deepEqual(groundedPlan.point, [400, 300]);
++  assert.deepEqual(refinePlanWithPoint(fastPlan, null, controls).targetId, 2);
++});
++
++test('Gmail-style hierarchical custom roles compile into O(1) route closures, toggle dynamically, and reject cycles', async () => {
++  assert.throws(() => defineRole('bad_cycle', { parent: 'bad_cycle', node: async (x) => x }), /Invalid role|cycle/i);
++  assert.deepEqual(parseEndpointSpec('http://127.0.0.1:8092/allenai/MolmoWeb2-9B@molmoweb2'), {
++    server: 'http://127.0.0.1:8092',
++    model: 'allenai/MolmoWeb2-9B',
++    adapter: 'molmoweb2',
++  });
++  assert.equal(compilePred({ all: [{ hasDrawing: true }, { not: { languageIn: ['zh'] } }] })({ controls: [thing(1, 'drawing', 'Map')], jobText: 'Click pin' }), true);
++  assert.equal(matchFilter({ any: [{ opIn: ['done'] }, { minControls: 2 }] }, { op: 'wait', controls: [1, 2] }), true);
++  const rcCheck = deriveRoutingContext({ controls: [thing(1, 'slider', 'Vol'), thing(2, 'dropdown', 'Mode')], past: [{ said: 'click B', result: 'nothing changed', held: false }] });
++  assert.equal(rcCheck.turnPhase, 'initial');
++  assert.equal(rcCheck.pageCaps.hasSlider, true);
++  assert.equal(rcCheck.pageCaps.hasSelect, true);
++  assert.equal(rcCheck.stepState.consecutiveNoops, 1);
++  // #227: initial dictating() (instructions + begins:'"', no before) stays turnPhase:'initial' and skips mid-job listener customRole
++  assert.equal(deriveRoutingContext({}, { parts: { instructions: 'Transcribe the audio into text.', begins: '"' } }).turnPhase, 'initial');
++  assert.equal(deriveRoutingContext({}, { parts: { before: [{ type: 'text', text: 'The job was "Open"' }], begins: 'The speaker is talking to' } }).turnPhase, 'mid_job');
++  const confirmReq = encodeRole('qwen_omni', 'listener', { sound: [new ArrayBuffer(16)] }, { parts: { instructions: 'Agree?', form: '(yes|not_yes)' } });
++  assert.ok(JSON.stringify(confirmReq.messages).includes('input_audio') && String(confirmReq.messages[0]?.content ?? '').includes('{"answer":"yes"}'));
++  assert.equal(decodeRole('qwen_omni', 'listener', '{"answer":"not_yes"}', {}).urgent, false);
++
++  const hits = [];
++  const graph = createModelGraph({
++    maxCalls: 4,
++    roles: {
++      default: leaf({ ask: async () => { hits.push('default'); return '{"do":"done"}'; } }),
++      grounder: leaf({ adapter: 'molmoweb2', ask: async () => { hits.push('grounder'); return '<point x="25" y="25"/>'; } }),
++    },
++  });
++
++  // Cycle A -> B -> A check on live registry
++  graph.defineRole('role_a', { parent: 'planner', when: false, node: leaf({ ask: async () => '{"do":"done"}' }) });
++  assert.throws(() => {
++    graph.defineRole('role_b', { parent: 'role_a', node: leaf({}) });
++    graph.defineRole('role_a', { parent: 'role_b', node: leaf({}) });
++  }, /cycle/i);
++
++  graph.defineRole('map_grounder', {
++    parent: 'grounder',
++    priority: 10,
++    when: { hasDrawing: true },
++    node: leaf({ adapter: 'molmoweb2', ask: async () => { hits.push('map_grounder'); return '<point x="75" y="50"/>'; } }),
++  });
++  graph.defineRole('council_planner', {
++    parent: 'planner',
++    priority: 5,
++    when: { any: [{ pageCaps: { hasSlider: true } }, { stepState: { consecutiveNoopsMin: 1 } }, { stepState: { lastOutcomeCode: 'SELECT_NEEDS_VALUE' } }] },
++    node: leaf({ adapter: 'openai_json', ask: async () => { hits.push('council_planner'); return '{"op":"done"}'; } }),
++  });
++  graph.defineRole('cjk_listener', {
++    parent: 'listener',
++    priority: 5,
++    when: { turnPhase: ['initial', 'mid_job'], languageIn: ['zh'] },
++    node: leaf({ adapter: 'openai_json', ask: async () => { hits.push('cjk_listener'); return '{"action":"new","transcript":"打开菜单","language":"zh"}'; } }),
++  });
++
++  await graph.run('grounder', asObservation({ jobText: 'Pin', controls: [thing(1, 'drawing', 'Map')] }));
++  assert.equal(hits.at(-1), 'map_grounder');
++
++  // Toggle map_grounder OFF -> falls back cleanly to parent `grounder`!
++  graph.setRoleEnabled('map_grounder', false);
++  await graph.run('grounder', asObservation({ jobText: 'Pin', controls: [thing(1, 'drawing', 'Map')] }));
++  assert.equal(hits.at(-1), 'grounder');
++
++  await graph.run('planner', asObservation({ jobText: 'Review order items', controls: [thing(1, 'slider', 'Price')] }));
++  assert.equal(hits.at(-1), 'council_planner');
++  await graph.run('planner', asObservation({ jobText: 'Retry click', controls: [], past: [{ said: 'click A', result: 'nothing changed', held: false }] }));
++  assert.equal(hits.at(-1), 'council_planner');
++
++  const zhIntent = await graph.run('listener', asObservation({ transcript: '打开设置页面' }));
++  assert.equal(hits.at(-1), 'cjk_listener');
++  assert.equal(zhIntent.language, 'zh');
++});
++
++test('Coordinate-to-DOM safety grounding blocks raw [x, y] and MolmoWeb2 <point> bypasses on Place Order and password fields, and multi-server HTTP Session works end-to-end', async () => {
++  const controls = [
++    thing(1, 'item', 'Order Summary Card', { x: 160, y: 120, w: 260, h: 120 }),
++    thing(2, 'button', 'Place Order', { x: 160, y: 120, w: 90, h: 26 }),
++    thing(3, 'password field', 'Account Password', { x: 160, y: 240, w: 140, h: 28 }),
++    thing(4, 'button', 'Open Details', { x: 400, y: 120, w: 90, h: 26 }),
++  ];
++
++  assert.equal(isSensitiveControl(controls[2]), true);
++  // Smallest-area hit box resolves (160, 120) to inner "Place Order" (n=2), NOT outer card (n=1)
++  assert.equal(resolvePointToControl([160, 120], controls).control?.n, 2);
++  assert.match(told({ do: 'click', x: 160, y: 120 }, controls, job.fixes), /button "Place Order"/);
++  assert.equal(talk.read(intentToWireText(createIntentIR({ action: 'stop' }), { begins: 'The speaker is talking to' })), 'stop');
++  assert.equal(intentToWireText(createIntentIR({ action: 'agree_yes' }), { form: '(yes|not_yes)' }), 'yes');
++
++  // MolmoWeb2 <point x="25.0" y="25.0"/> -> (160, 120) -> canonicalized to on=2 -> heldStep requires user confirmation!
++  const molmoPlan = decodeRole('molmoweb2', 'planner', 'click(<point x="25.0" y="25.0" alt="Place Order"/>)', { controls });
++  const step = planToJobStep(molmoPlan, controls);
++  assert.equal(step.on, 2);
++  assert.equal(step.x, undefined);
++  assert.match(planToWireText(molmoPlan, controls), /"on":"B"/);
++
++  const ctx = {
++    screen: { controls, cutOut: () => 'data:c', wholePage: () => 'data:w' },
++    fixes: { ...job.fixes },
++    note() {},
++    put: async () => '',
++    asSeen: (x) => x,
++    namesOn: () => [],
++  };
++  const jobState = {
++    typed: 'Buy the headphones now',
++    written: 'Buy the headphones now',
++    inEnglish: 'Buy the headphones now',
++    past: [{ said: 'click D', result: 'the page changed', held: false }],
++    since: 0,
++    seen: {},
++    met: new Set(),
++    entries: new Set(),
++    pressed: [],
++    acted: true,
++    told: [],
++  };
++  const heldOrder = await heldStep(ctx, jobState, { do: 'click', x: 160, y: 120 }, 'click at 160,120', new AbortController().signal);
++  assert.ok(heldOrder?.asks?.words?.includes('Place Order'), 'raw pixel click on Place Order must trigger asks confirmation');
++
++  // Password field hit at (160, 240) is blocked immediately with PERSONAL_REFUSAL
++  const pwdStep = canonicalizePointStep({ do: 'click', x: 160, y: 240 }, controls);
++  assert.equal(pwdStep.blockedReason, PERSONAL_REFUSAL);
++  const heldPwd = await heldStep(ctx, jobState, { do: 'click', x: 160, y: 240 }, 'click at 160,240', new AbortController().signal);
++  assert.equal(heldPwd.result, PERSONAL_REFUSAL);
++
++  // Multi-endpoint HTTP routing test via Session + cached Questions transport (0 raw fetch in model_graph)
++  const serverHits = [];
++  const originalFetch = globalThis.fetch;
++  globalThis.fetch = async (url, init) => {
++    const parsed = JSON.parse(init.body);
++    serverHits.push({ url: String(url), model: parsed.model, schema: parsed.response_format?.json_schema?.name ?? '' });
++    if (parsed.response_format?.json_schema?.name === 'control_risk') {
++      return { ok: true, async json() { return { choices: [{ message: { role: 'assistant', content: '{"risk":"safe_ui"}' } }] }; } };
++    }
++    const reply =
++      parsed.model === 'molmo-grounder'
++        ? '<point x="62.5" y="25.0" alt="Open Details"/>'
++        : serverHits.length === 1
++          ? JSON.stringify({ op: 'click', targetLabel: 'Open Details', needsGrounding: true, rationale: 'Find Open Details visually' })
++          : JSON.stringify({ op: 'done', rationale: 'Finished' });
++    return {
++      ok: true,
++      async json() {
++        return { choices: [{ message: { role: 'assistant', content: reply } }] };
++      },
++    };
++  };
++  try {
++    const topoJson = JSON.stringify({
++      roles: {
++        planner: { kind: 'leaf', server: 'http://127.0.0.1:8092', model: 'json-planner', adapter: 'openai_json' },
++        grounder: { kind: 'leaf', server: 'http://127.0.0.1:8093', model: 'molmo-grounder', adapter: 'molmoweb2' },
++      },
++      escalateGrounder: true,
++    });
++    assert.ok(parseTopologySpec(topoJson));
++    assert.equal(resolveTopology(null), null);
++    assert.ok(route([{ when: false, node: leaf({}) }], leaf({ ask: async () => '{"do":"done"}' })));
++    assert.ok(votePlans([asPlan({ op: 'done' })], [], { controls }));
++
++    const took = [];
++    const screen = {
++      controls,
++      cells: [],
++      heard() {},
++      async look() {},
++      async take(s) {
++        took.push(s);
++        return { over: false, result: 'the page changed: opened details' };
++      },
++      shown: () => 'data:image/png;base64,AAAA',
++      cutOut: () => 'data:image/png;base64,AAAA',
++      wholePage: () => 'data:image/png;base64,AAAA',
++    };
++    const sess = new Session({
++      run: { model: 'Qwen/Qwen3-Omni-30B-A3B-Instruct', task: 'job' },
++      topology: topoJson,
++      task: { ...job, fixes: { ...job.fixes, check: false, finds: false, more: false, pairs: false, sure: false } },
++      screen,
++      inSidePanel: false,
++      screenshot: () => '',
++      note() {},
++      status() {},
++      idle() {},
++      isReplaced: () => false,
++      onEnd() {},
++    });
++    assert.ok(createSessionGraph(null));
++    const schemaGraph = createSessionGraph(topoJson, { defaultServer: 'http://127.0.0.1:8092', defaultModel: 'json-planner' });
++    const riskRaw = await schemaGraph.askParts(
++      {
++        silent: true,
++        instructions: 'Return JSON.',
++        after: [{ type: 'text', text: 'Control: button' }],
++        max_tokens: 48,
++        response_format: { type: 'json_schema', json_schema: { name: 'control_risk', strict: true, schema: { type: 'object' } } },
++      },
++      new AbortController().signal,
++      screen,
++      async () => '{}',
++    );
++    assert.equal(riskRaw, '{"risk":"safe_ui"}');
++    assert.equal(serverHits.pop().schema, 'control_risk', 'askParts must preserve response_format.json_schema on wire');
++    await sess.agent.typed('Open Details');
++    assert.deepEqual(
++      serverHits.map((h) => `${h.url}:${h.model}`),
++      [
++        'http://127.0.0.1:8092/v1/chat/completions:json-planner',
++        'http://127.0.0.1:8093/v1/chat/completions:molmo-grounder',
++        'http://127.0.0.1:8092/v1/chat/completions:json-planner',
++      ],
++    );
++    assert.equal(took.length, 1);
++    assert.equal(took[0].on, 4, 'MolmoWeb2 point (62.5%, 25% = 400, 120) must click Open Details (n=4)');
++  } finally {
++    globalThis.fetch = originalFetch;
++  }
++});

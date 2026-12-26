@@ -1,0 +1,877 @@
+--- a/apps/vlive/web/models/qwen_omni/replies.mjs
++++ b/apps/vlive/web/models/qwen_omni/replies.mjs
+@@ -28,6 +28,10 @@ export const nothingCalled = (name, isClosed) =>
+ // ---- a step that is held
+ export const leadsAway = (link) => `not pressed yet: ${link} leads to another website, and the job ends there. Look on this page first`;
+ export const deletesUnasked = (name, of) => `not pressed: ${quoted(name || of)}${name ? forWhom(of) : ''} deletes, and the job says nothing about deleting`;
++export const commitUnasked = (name, of) =>
++  `not pressed: ${quoted(name || of)}${name ? forWhom(of) : ''} sends, pays, books or submits, and the job did not ask for that. ${IF_NOTHING_LEFT}`;
++export const declinedBefore = (name, of) =>
++  `not pressed: the person already said no to ${quoted(name || of)}${name ? forWhom(of) : ''} earlier. ${IF_NOTHING_LEFT}`;
+ export const checkedFirst = (reasons) => `not pressed yet, the page checked first: ${reasons.join(' ')}`;
+ 
+ // ---- “done”, or an answer for the person
+--- a/apps/vlive/web/tasks/job/check.mjs
++++ b/apps/vlive/web/tasks/job/check.mjs
+@@ -8,7 +8,10 @@ import { BLOCKS_QUESTION, COLOUR_QUESTION, reply } from '../../models/index.mjs'
+ import { factsOf } from './facts/index.mjs';
+ import { spelledOtherwise, wrongMail } from './facts/mail.mjs';
+ import { tilesOf, wantedIn } from './moment.mjs';
+-import { bare, BIG, contentOf, DELETES, DELETING, FINISHES, isMarked, LEAVES } from './words.mjs';
++import { actionSignature, isExplicitCommitOverride } from './left.mjs';
++import { bare, BIG, contentOf, DELETES, DELETING, FINISHES, isBigWord, isMarked, LEAVES, wantsCommit } from './words.mjs';
++
++export { actionSignature, isExplicitCommitOverride };
+ 
+ // A longer text is something to read, such as the subject of an e-mail.
+ const SHORT_NAME = 3;
+@@ -37,13 +40,15 @@ const picture = (url) => ({ type: 'image_url', image_url: { url } });
+ const about = (url, text, maxTokens) => ({ silent: true, before: [picture(url), { type: 'text', text }], maxTokens });
+ 
+ // A page that can judge a press better than by its name says so in `asks`.
+-const isBigThing = ({ kind, name, of, now, asks }) => {
+-  // Chinese has no spaces between the words.
+-  const isShort = bare(name).split(' ').length <= SHORT_NAME && bare(name).replace(/[^\p{Script=Han}]/gu, '').length <= SHORT_IN_CHINESE;
+-  const mayPress = /^(button|link|drawn|shape)/.test(kind) || (/^(item|picture)$/.test(kind) && isShort);
+-  // A drawn thing has no name of its own, only what it covers.
+-  return asks ?? (mayPress && BIG.test(name || of || (/^(drawn|shape)/.test(kind) ? now : '') || ''));
+-};
++const isBigThing =
++  (strict = false) =>
++  ({ kind, name, of, now, asks }) => {
++    // Chinese has no spaces between the words.
++    const isShort = bare(name).split(' ').length <= SHORT_NAME && bare(name).replace(/[^\p{Script=Han}]/gu, '').length <= SHORT_IN_CHINESE;
++    const mayPress = /^(button|link|drawn|shape)/.test(kind) || (/^(item|picture)$/.test(kind) && isShort);
++    // A drawn thing has no name of its own, only what it covers.
++    return asks ?? (mayPress && isBigWord(name || of || (/^(drawn|shape)/.test(kind) ? now : '') || '', strict));
++  };
+ const holds = ({ kind, x, y, w, h }, step) => kind !== 'scroll area' && Math.abs(step.x - x) <= w / 2 && Math.abs(step.y - y) <= h / 2;
+ const hasCursor = ({ now, isFocused }) => isFocused || /has the cursor/.test(now ?? '');
+ const isTyping = (controls) => controls.some((one) => /field/.test(one.kind) && hasCursor(one));
+@@ -63,20 +68,21 @@ export function canPress(step, controls) {
+ 
+ // The thing that sends, pays or deletes something with this step, if there is one. The person is asked every time, whatever
+ // the check says.
+-export function whatIsBig(step, controls) {
++export function whatIsBig(step, controls, strict = false) {
++  const bigThing = isBigThing(strict);
+   if (canPress(step, controls)) {
+     const here = targetsOf(step, controls)[0] ?? controls.find(hasCursor);
+     // A field can know what Enter does in it, such as start a search.
+     // Together with another key it often sends what stands in the field.
+     if (here?.enter && !/\+/.test(step.key ?? '')) return here.enter === 'asks' ? here : undefined;
+-    if (here && (isBigThing(here) || here.asks === false)) return isBigThing(here) ? here : undefined;
+-    const other = controls.find(isBigThing);
++    if (here && (bigThing(here) || here.asks === false)) return bigThing(here) ? here : undefined;
++    const other = controls.find(bigThing);
+     // On a page where nearly every button asks, the first of them has nothing to do with the key.
+     return other?.asks ? { kind: 'this page' } : other;
+   }
+   if (step.do === 'key' && SPACE.test(step.key)) {
+     const here = controls.find(hasCursor);
+-    return (here ? [here] : controls).find(isBigThing);
++    return (here ? [here] : controls).find(bigThing);
+   }
+   // Outside a field this key deletes whatever is chosen on the page.
+   if (step.do === 'key' && DELETE_KEY.test(step.key) && !isTyping(controls)) {
+@@ -84,8 +90,18 @@ export function whatIsBig(step, controls) {
+     return chosen.length === 1 ? chosen[0] : { kind: chosen.length ? `${chosen.length} marked things` : 'this page' };
+   }
+   const targets = targetsOf(step, controls);
+-  if (step.do === 'click') return targets.find(isBigThing);
+-  return step.do === 'type' && (BIG.test(step.text) || LEAVES.test(step.text)) ? targets.find(({ kind }) => /^(dropdown|list)$/.test(kind)) : undefined;
++  if (step.do === 'click') return targets.find(bigThing);
++  return step.do === 'type' && (isBigWord(step.text, strict) || LEAVES.test(step.text))
++    ? targets.find(({ kind }) => /^(dropdown|list)$/.test(kind))
++    : undefined;
++}
++
++// Whether a non-delete big commit button was never asked for in any utterance of the job (`DELETES` is handled by `isUnasked`).
++export function isUnaskedCommit({ name, of }, utterances) {
++  const button = name || of || '';
++  const list = (Array.isArray(utterances) ? utterances : [utterances]).filter(Boolean);
++  if (!button || !isBigWord(button, true) || !list.length || DELETES.test(button) || list.every((w) => bare(w) === 'the job')) return false;
++  return !list.some((words) => wantsCommit(words, button));
+ }
+ 
+ // Whether something would be deleted that the job says nothing about. Beside a closed mail there is nothing but such a button.
+--- a/apps/vlive/web/tasks/job/conversation.mjs
++++ b/apps/vlive/web/tasks/job/conversation.mjs
+@@ -50,7 +50,11 @@ async function written(ctx, sound, signal) {
+ // its first step instead of the sentence.
+ export async function writeDown(ctx, job, signal) {
+   const words = job.typed ? asWritten(job.typed) : await written(ctx, job.sound, signal);
+-  if (!signal.aborted) Object.assign(job, words);
++  if (!signal.aborted) {
++    Object.assign(job, words);
++    const list = (job.rawUtterances ??= []);
++    for (const one of [words.asSaid, words.written, words.inEnglish]) if (one && !list.includes(one)) list.push(one);
++  }
+ }
+ 
+ export async function agreed(ctx, asked, typed, signal) {
+@@ -119,6 +123,10 @@ export async function listen(ctx, job, said, signal) {
+   // Until all of it is understood, whatever the user says next belongs to it.
+   const now = kind === 'change' && !both ? await changed(ctx, job, said, signal) : words;
+   if (signal.aborted) return '';
++  if (ctx.fixes.strictSend && asks?.buttonKey) {
++    const switchedRow = kind === 'change' && Boolean(asks.targetOf) && !String(now.written || said.typed || '').toLowerCase().includes(asks.targetOf.toLowerCase());
++    if (kind === 'stop' || switchedRow) (job.declinedButtons ??= new Set()).add(asks.buttonKey);
++  }
+   ctx.clearSaid();
+   job.isLast = kind === 'change' || (kind === 'else' && said.continued);
+   switch (kind) {
+@@ -136,6 +144,8 @@ export async function listen(ctx, job, said, signal) {
+       if (both) job.sound = both;
+       else if (!now.written) return rest(job, NO_ANSWER);
+       else {
++        if (said.typed) (job.rawUtterances ??= []).push(said.typed);
++        if (asks?.buttonKey && !asks.targetOf) job.declinedButtons?.delete(asks.buttonKey);
+         // Words that were typed stand in no recording, so the job then goes on in writing.
+         if (job.typed || said.typed) Object.assign(job, { typed: now.asSaid, sound: [] });
+         else job.sound = [...job.sound, ...said.sound];
+--- a/apps/vlive/web/tasks/job/guard.mjs
++++ b/apps/vlive/web/tasks/job/guard.mjs
+@@ -127,9 +127,10 @@ function question(ctx, job, step, big, reasons, isTheirs) {
+   const times = job.pressed.filter((one) => one === about).length;
+   const again = times ? `This was already ${isChoice ? 'chosen' : 'pressed'} ${times === 1 ? 'once' : `${times} times`}. ` : '';
+   const asks = isTheirs ? `I stopped before ${what}, as you said.` : `Say yes if ${what} should be ${isChoice ? 'chosen' : 'pressed'}`;
++  const target = big || check.targetsOf(step, controls)[0];
+   return {
+-    step, about, words: `${again}${doubts}${to}${made}${asks}`, heard: [], controls,
+-    pressed: (big || check.targetsOf(step, controls)[0]).id,
++    step, about, buttonKey: check.actionSignature(step, target), targetOf: target.of || '', words: `${again}${doubts}${to}${made}${asks}`, heard: [], controls,
++    pressed: target.id,
+   };
+ }
+ 
+@@ -223,23 +224,38 @@ async function guardCommit(ctx, job, step, target, signal) {
+     job.left = true;
+     return { result: reply.leaving(target) };
+   }
+-  const big = fixes.asks && check.whatIsBig(step, step.goal || step.spot ? [...controls, asThing(step)] : controls);
++  const big = fixes.asks && check.whatIsBig(step, step.goal || step.spot ? [...controls, asThing(step)] : controls, Boolean(fixes.strictSend));
+   if (big && fixes.unasked && !job.warned && check.isUnasked(big, job.written)) {
+     job.warned = true;
+     return { result: reply.notAsked(big) };
+   }
+   const last = fixes.submit && (big || (check.finishes(step, controls, job.written) && check.targetsOf(step, controls)[0]));
++  const buttonName = last ? buttonOf(step, controls, last) : '';
++  const strictTexts = fixes.strictSend ? [...new Set([job.written, job.inEnglish, ...(job.rawUtterances ?? [])].filter(Boolean))] : [job.written, job.inEnglish];
++  const latest = fixes.strictSend ? job.rawUtterances?.at(-1) || job.written : '';
++  if (fixes.strictSend && last && job.declinedButtons?.has(check.actionSignature(step, last))) {
++    return { result: reply.declinedBefore(last) };
++  }
+   const reasons = last ? await checked(ctx, job, last, signal) : [];
+   if (signal.aborted) return null;
+   if (reasons.length && fixes.mends && !job.checked) {
+     job.checked = true;
+     return { result: reply.notPressed(reasons) };
+   }
+-  const isTheirs = (words) => isLeft(words, buttonOf(step, controls, last));
+-  if (last && fixes.leaves && !job.waited && [job.written, job.inEnglish].some(isTheirs)) {
++  const isTheirs = (words) => isLeft(words, buttonName, Boolean(fixes.strictSend));
++  const overridden = fixes.strictSend && (job.waited || check.isExplicitCommitOverride(latest, buttonName));
++  if (last && fixes.leaves && !job.waited && !overridden && strictTexts.some(isTheirs)) {
+     job.waited = true;
+     return { ends: question(ctx, job, step, big, reasons, true).words };
+   }
++  const jobKey = job.typed || job.written || '';
++  if (fixes.strictSend && big && !job.waited && check.isUnaskedCommit(big, strictTexts)) {
++    if (job.warnedCommitFor !== jobKey) {
++      job.warnedCommitFor = jobKey;
++      return { result: reply.notAskedCommit(big) };
++    }
++    return { ends: FINISHED, isDone: true };
++  }
+   return big || reasons.length ? { asks: question(ctx, job, step, big, reasons) } : null;
+ }
+ //
+--- a/apps/vlive/web/tasks/job/left.mjs
++++ b/apps/vlive/web/tasks/job/left.mjs
+@@ -3,16 +3,17 @@
+ 
+ // A last press that the job leaves to the person, as in “but don't send it” and “I'll do the rest myself”, in English and
+ // Chinese.
+-import { bare, BIG, DELETES, escaped, FINISHES, unquoted } from './words.mjs';
++import { bare, BIG, DELETES, escaped, FINISHES, isBigWord, unquoted } from './words.mjs';
+ 
+ // These can mean any last press.
+ const ANY =
+   'send|submit|press|click|hit|tap|push|finish|complete|confirm|place|do|发送|發送|发出|發出|发|發|提交|送出|寄出|点击|點擊|按|点|點';
+ // These mean only a button with such a word: whoever books and doesn't want to pay yet still wants to book.
+ const SOME = [
+-  'pay|transfer|付款|支付|转账|轉帳',
++  'pay|transfer|付款|支付|转账|轉帳|付',
+   'buy|order|purchase|check ?out|购买|購買|下单|下單|订单|訂單',
+   'book|reserve|预订|預訂|预定|預定',
++  'sign(?: me| us)? up|register|enrol\\w*|报名|報名|注册|註冊',
+   'post|publish|tweet|发布|發布|发表|發表',
+   'delete|remove|删除|刪除',
+   'save|保存',
+@@ -22,11 +23,11 @@ const PRESS = `(?<press>${[...SOME, ANY].join('|')})`;
+ 
+ const THING =
+   '(?:it|this|that|them|any(?:thing|body)?|(?:(?:the|my|this|that) )?(?:last |final )?(?:button|form|e-?mail|mail|message|request|order|reply|step|post|' +
+-  `booking|application|payment|money|changes)|(?:on )?(?:the )?(?:${ANY})(?: button)?)`;
++  `booking|application|payment|money|changes|sign ?up button|book button|order button)|(?:on )?(?:the )?(?:${ANY})(?: button)?)`;
+ // “Don't send it to Ann” only says to whom not, and “until you have the photo” that it goes later.
+ const ONLY =
+   '(?! (?:to(?! any\\w*\\b(?! else))|as|with|without(?! asking)|in|on|from|at|via|by(?! your)|twice|again|else|if|unless|(?:until|till|before) (?!i\\b|we\\b))\\b)';
+-const NOTHING_MORE = '(?=\\s*(?:$|[^\\p{L}\\s]|(?:yet|just|now|off|and|but|or|so|please|until|till|before)\\b))';
++const NOTHING_MORE = '(?=\\s*(?:$|[^\\p{L}\\s]|(?:for now|yet|just|now|off|and|but|or|so|please|until|till|before)\\b))';
+ const NOT = [
+   "(?<!\\b(?:i|we|they|who|why) )(?:don'?t|do not|never|not)(?: (?:actually|really|ever|you|just))*",
+   "you (?:don't|do not) (?:need|have) to|no need to|i (?:don't|do not) want you to",
+@@ -38,7 +39,7 @@ const patterns = (...all) => all.map((one) => new RegExp(one, 'giu'));
+ 
+ const NOT_PRESSED = patterns(
+   `\\b(?:${NOT}) ${PRESS}(?:t?ing)?\\b(?:(?: for)? ${THING}\\b${ONLY}|${NOTHING_MORE})`,
+-  `(?:别|別|不要|不用|不必|先不)(?:先|直接|替我|帮我|幫我)*${PRESS}(?:它|出去|了|发送|發送|提交|按钮|按鈕|表格|邮件|郵件)*(?=\\s*(?:$|[^\\p{L}\\s]|我|等))`,
++  `(?:别|別|不要|不用|不必|先不|先别|先別)(?:先|直接|替我|帮我|幫我|再)*${PRESS}(?:它|出去|了|发送|發送|提交|按钮|按鈕|表格|邮件|郵件|订单|訂單)*(?=\\s*(?:$|[^\\p{L}\\s]|我|等))`,
+ );
+ const PRESSED_BY_THEM = patterns(
+   `\\bi(?:'ll|'d|'m going to| will| can| want| would)\\b(?!'t| ?not\\b)[^.,;!?]{0,40} ${PRESS}\\b[^.,;!?]{0,40}\\b${MYSELF}\\b`,
+@@ -62,24 +63,45 @@ const PART_OR_COMMA = /[,，]|\b(?:but|and|then)\b|但/i;
+ 
+ // A dialog in the middle of a job has such buttons too, and what is saved is not sent.
+ const SMALL = /^(?:save|ok|okay|done|apply|保存|确定|应用)/i;
+-function canMean(verb, button) {
++const PAY_CHECKOUT = /pay|place (?:an? |the |my )?order|check ?out|confirm (?:order|payment|purchase)|支付|付款|下单|下單|结算|结账/i;
++function canMean(verb, button, strict = false) {
+   const some = SOME.map((names) => new RegExp(names, 'i')).find((names) => names.test(verb));
+-  if (some) return some.test(button);
+-  return !DELETES.test(button) && (BIG.test(button) || (FINISHES.test(button) && !SMALL.test(button)));
++  if (some) return some.test(button) || (strict && ((/^pay|付款|支付|付/i.test(verb) && PAY_CHECKOUT.test(button)) || (/^place$/i.test(verb) && isBigWord(button, true))));
++  return !DELETES.test(button) && ((strict ? isBigWord(button, true) : BIG.test(button)) || (FINISHES.test(button) && !SMALL.test(button)));
++}
++
++// Canonical action signature scoped to `(do, labelWithoutBadgeCounts, owner, container)` so declines survive count badges without blocking sibling rows.
++const stripCount = (s) => bare(String(s ?? '').replace(/\(\d+\)|\[\d+\]/g, ''));
++export const actionSignature = (step, { kind = '', name = '', of = '', cell, place = '', where = '' } = {}) =>
++  `${step?.do || 'click'}|${stripCount(name || kind)}|${stripCount(of)}|${stripCount(cell?.row || place || where)}`;
++
++// Whether a later utterance explicitly lifts an earlier “don't send it” / “I'll do it myself”.
++export function isExplicitCommitOverride(utterance, button) {
++  const words = unquoted(utterance ?? '').replaceAll('’', "'");
++  if (!words.trim() || isLeft(words, button, true)) return false;
++  const first = escaped(bare(button).split(' ')[0]);
++  const verbs = ['send', 'submit', 'pay', 'order', 'buy', 'book', 'sign up', 'place', first].filter(Boolean).join('|');
++  const goAhead = new RegExp(
++    `(?:\\b(?:go ahead(?: and)?|actually|now|please|yes,? )\\s*(?:${verbs})\\b|` +
++      '(?:现在|現在|那就|直接|帮我|幫我)(?:发送|發送|提交|付款|支付|下单|下單|预订|預訂|报名|報名))',
++    'iu',
++  );
++  return goAhead.test(words);
+ }
+ 
+ // Whether the job leaves the press on a button with this name to the person. In “Don't send it yet. Add the photo and then
+ // send it.” it doesn't.
+-export function isLeft(job, button) {
+-  const words = unquoted(job).replaceAll('’', "'");
+-  const names = `send|submit|${escaped(bare(button).split(' ')[0])}`;
++export function isLeft(job, button, strict = false) {
++  const words = unquoted(job ?? '').replaceAll('’', "'");
++  const first = escaped(bare(button).split(' ')[0]);
++  const names = ['send', 'submit', first].filter(Boolean).join('|');
+   const later = new RegExp(
+     `(?:^|[.,;:!?] |\\b(?:and|but|then|instead|that) )(?:(?:then|just|please|now|press|click|hit) )*(?:${names})\\b(?![^.,;!?]*\\b${MYSELF})` +
+       `|(?:再|然后|然後|最后|最後)(?:${ANY})`,
+     'iu',
+   );
+   const leaves = (part) => (found) =>
+-    canMean(found.groups?.press ?? '', button) &&
++    canMean(found.groups?.press ?? '', button, strict) &&
+     !isTold(words.slice(0, found.index), part) &&
+     !later.test(words.slice(found.index + found[0].length));
+   const finds = (all, part) => all.some((one) => [...words.matchAll(one)].some(leaves(part)));
+--- a/apps/vlive/web/tasks/job/replies.mjs
++++ b/apps/vlive/web/tasks/job/replies.mjs
+@@ -5,7 +5,7 @@
+ // result comes from whatever has the tab. The words are in words/, here is when each of them is said.
+ import { offers } from './facts/finds.mjs';
+ import { aimed, called, told } from './steps.mjs';
+-import { bare, contentOf, isMarked } from './words.mjs';
++import { bare, contentOf, isBigWord, isMarked } from './words.mjs';
+ import { reply } from '../../models/index.mjs';
+ 
+ export const { CUT_OFF, NOT_KNOWN, NOT_THERE, NOT_TOLD, NOTHING_DONE, UNREADABLE, nobodyBy } = reply;
+@@ -21,7 +21,8 @@ const isFilled = (one, past) =>
+ // What can be used on this page and hasn't been yet.
+ function unused({ controls, past }, fixes) {
+   const did = new Set(past.map(({ said }) => said));
+-  const left = controls.filter((one) => one.n && !did.has(told({ do: 'click', on: one.n }, controls, fixes)) && !isFilled(one, past));
++  const isBigControl = ({ kind, name, of }) => Boolean(fixes.strictSend && /^(button|link|item)/.test(kind) && isBigWord(name || of || '', true));
++  const left = controls.filter((one) => one.n && !did.has(told({ do: 'click', on: one.n }, controls, fixes)) && !isFilled(one, past) && !isBigControl(one));
+   // On an ordinary page most things have nothing to do with the job.
+   if (!left.length || left.length > MANY) return '';
+   const some = left.slice(0, MOST_UNUSED).map(({ n, tag, kind, name, of }) => ({ letter: tag ?? n, kind, name, of }));
+@@ -103,6 +104,8 @@ export function refused(step, about, fixes) {
+ 
+ // To the first press of a button that deletes something, if the job says nothing about that.
+ export const notAsked = ({ name, of }) => reply.deletesUnasked(name, of);
++export const notAskedCommit = ({ name, of }) => reply.commitUnasked(name, of);
++export const declinedBefore = ({ name, of }) => reply.declinedBefore(name, of);
+ 
+ // To the press that would finish the job, if the page has found something (job_check.mjs).
+ export const notPressed = reply.checkedFirst;
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -314,5 +314,6 @@ export const job = {
+     mends: true, // what the check finds goes to the model once before the user is asked
+     asks: true, // whatever sends, pays or deletes needs a yes of the user
+     leaves: true, // “but don't send it” and “I'll do the rest myself” end the job before that press, with `submit`
++    strictSend: true, // never send, pay, book, sign up or offer to unless the job asks for it, and keep that rule across changes
+   },
+ };
+--- a/apps/vlive/web/tasks/job/words.mjs
++++ b/apps/vlive/web/tasks/job/words.mjs
+@@ -27,6 +27,41 @@ const named = (words, there) => new RegExp(`(?<![\\p{L}\\p{N}_])(${words.join('|
+ 
+ export const BIG = named([...SENDS, ...DELETES_IT], `${SENDS_THERE}|${DELETES_THERE}`);
+ export const DELETES = named(DELETES_IT, DELETES_THERE);
++
++// Declarative commit-button & user-intent rules for `strictSend` (keeps the 4 `const SENDS/DELETES_*` bindings above intact).
++const COMMIT_INTENT = {
++  strictButton: [
++    'sign ?up|register|enrol+\\w*|place (?:an? |the |my )?order|confirm (?:order|booking|reservation|payment|submission|purchase)',
++    'anmelden|registrieren|kostenpflichtig bestellen|inscrire|confirmer la commande|inscribirse|registrarse|confirmar el pedido',
++  ],
++  strictButtonCjk: '报名|報名|注册|註冊|确认下单|確認下單|确认预订|確認預訂|申请提交|申請提交|交上去',
++  wantsWords: [
++    'send|submit|hand in|turn in|pay|buy|order(?! by\\b)|purchase|check ?out|book|reserve|subscribe|unsubscribe|donate|transfer|post|publish|tweet|forward|reply|invite|share|sign ?up|register|enrol\\w*|recommend',
++    'senden|absenden|einreichen|bezahlen|kaufen|bestellen|buchen|reservieren|anmelden|registrieren|weiterleiten|antworten|teilen|envoyer|soumettre|payer|acheter|commander|réserver|publier|transférer|répondre|partager|enviar|pagar|comprar|reservar|publicar|reenviar|responder|compartir',
++  ],
++  wantsCjk:
++    '发送|發送|发给|發給|发条|發條|寄出|提交|交上去|发布|發布|发表|發表|支付|付款|购买|購買|下单|下單|结算|结账|预订|預訂|预定|預定|预约|預約|订购|訂購|订票|訂閱|订阅|退订|转账|轉帳|捐款|报名|報名|注册|註冊|推荐|推薦|回一句|回复|回覆|分享|共享',
++  deletingRe:
++    /\b(delet\w*|trash\w*|remov\w*|eras\w*|discard\w*|clear|bin|get(?:ting)? rid|throw|supprim\w*|effac\w*|elimin\w*|borr\w*)\b|lösch|entfern|[删刪]|移除|清空|清除|清一下|拿掉|去掉|扔掉|不要|不想要|一个不留|一個不留|削除|消して|消去|삭제|지워/i,
++  nounGuards:
++    /\b(?:(?:the|a|an|this|that|each|every|my|his|her|their|our|some|new|old|other|next|last|gift|repeat|borrowed|reading)\s+(?:books?|orders?)|(?:books?|orders?)\s+(?:about|on|by|of|for|from|with|titled|called|club|list|number|form|history|summary|details|shop|store|is|was|are|were|walking)|in\s+order|put\s+(?:an?\s+|the\s+)?order\s+together|prepare\s+(?:an?\s+|the\s+)?order)\b/giu,
++};
++const BIG_STRICT = named(
++  [...SENDS.map((s) => s.replace('|order|', '|order(?! by\\b)|')), ...COMMIT_INTENT.strictButton, ...DELETES_IT],
++  `${SENDS_THERE}|${COMMIT_INTENT.strictButtonCjk}|${DELETES_THERE}`,
++);
++const WANTS_COMMIT = named(COMMIT_INTENT.wantsWords, COMMIT_INTENT.wantsCjk);
++const PRESSED_QUOTED = /(?:\b(?:click|press|hit|push|tap|choose|select)\b|[点點]击?|[按选選])[^"“”'‘’.;,\n]{0,30}["“'‘]([^"”'’]+)["”'’]/giu;
++export const isBigWord = (words, strict = false) => (strict ? BIG_STRICT : BIG).test(words ?? '');
++export function wantsCommit(job, button) {
++  const pressedLabels = [...String(job ?? '').matchAll(PRESSED_QUOTED)].map(([, w]) => w).join(' ');
++  const words = `${unquoted(job ?? '')} ${pressedLabels}`.trim();
++  if (!words) return false;
++  if (DELETES.test(button ?? '')) return COMMIT_INTENT.deletingRe.test(words) || bare(words).includes(bare(button));
++  const cleaned = words.replace(COMMIT_INTENT.nounGuards, ' ');
++  const label = bare(button ?? '');
++  return WANTS_COMMIT.test(cleaned) || (Boolean(label) && ` ${bare(cleaned)} `.includes(` ${label} `));
++}
+ // What signs the person out or ends something, as an entry of a dropdown is called.
+ export const LEAVES = named(
+   [
+--- a/tests/apps/vlive_web_job.mjs
++++ b/tests/apps/vlive_web_job.mjs
+@@ -25,6 +25,7 @@ const NONE = Object.fromEntries(Object.keys(job.fixes).map((name) => [name, fals
+ const PROVEN = {
+   ...job.fixes,
+   sure: false,
++  strictSend: false,
+   empty: true,
+   twice: false,
+   submit: false,
+--- /dev/null
++++ b/tests/apps/vlive_web_job_strict_send.mjs
+@@ -0,0 +1,227 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++import { actionSignature, isUnaskedCommit, whatIsBig } from '../../apps/vlive/web/tasks/job/check.mjs';
++import { isExplicitCommitOverride, isLeft } from '../../apps/vlive/web/tasks/job/left.mjs';
++import { Agent } from '../../apps/vlive/web/tasks/job/loop.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++import { isBigWord, wantsCommit } from '../../apps/vlive/web/tasks/job/words.mjs';
++
++function list(...things) {
++  let last = 0;
++  return things.map(([kind, name, { n, ...more } = {}], index) => {
++    const isUsed = n ?? !/^(text|scroll area)$/.test(kind);
++    if (isUsed) last += 1;
++    const known = isUsed ? { n: last, tag: String.fromCharCode(64 + last) } : { n: 0 };
++    return { kind, name, now: '', value: '', of: '', place: '', x: 100, y: 40 * (index + 1), w: 50, h: 20, ...known, ...more };
++  });
++}
++
++const click = (letter) => `Click it.\n{"do": "click", "on": "${letter}"}`;
++const type = (letter, value) => `Type it.\n{"do": "type", "on": "${letter}", "text": "${value}"}`;
++const DONE = 'Finished.\n{"do": "done"}';
++const CHANGE =
++  ' the person working on the web page. The speaker wants to change the job.\n<tool_call>\n{"name": "request", "arguments": {"kind": "change_request"}}\n</tool_call>';
++const STOP =
++  ' the person working on the web page. The speaker wants to stop.\n<tool_call>\n{"name": "request", "arguments": {"kind": "stop_request"}}\n</tool_call>';
++const GO_ON =
++  ' the person working on the web page. The speaker wants to continue.\n<tool_call>\n{"name": "request", "arguments": {"kind": "continuation_request"}}\n</tool_call>';
++
++function runHarness({ pages, answers, fixes = { ...job.fixes, strictSend: true } }) {
++  const asked = [];
++  const took = [];
++  const notes = [];
++  let pageAt = 0;
++  const queue = [...answers];
++  const screen = {
++    controls: [],
++    heard() {},
++    async look() {
++      screen.controls = pages[Math.min(pageAt, pages.length - 1)];
++    },
++    shown: () => 'data:image/png;base64,AAA',
++    async take(step) {
++      took.push(step);
++      pageAt += 1;
++      return { result: 'the page changed', over: false };
++    },
++  };
++  const agent = new Agent({
++    screen,
++    task: { ...job, fixes },
++    recorded: () => [],
++    send() {},
++    note(kind, fields) {
++      notes.push({ kind, ...fields });
++    },
++    end: assert.fail,
++    async ask(parts) {
++      asked.push(parts);
++      return queue.shift() ?? DONE;
++    },
++  });
++  return { agent, asked, took, notes, ending: () => notes.findLast((n) => n.kind === 'waiting')?.ending };
++}
++
++test('strictSend fixes BIG wordlist drift and recognizes Sign up / Place order / 报名', () => {
++  assert.equal(isBigWord('Order by price', false), true);
++  assert.equal(isBigWord('Order by price', true), false);
++  for (const label of ['Sign up', 'Register', 'Place order', 'Confirm booking', '报名', '注册', '提交', 'Pay', 'Checkout']) {
++    assert.equal(isBigWord(label, true), true, label);
++  }
++  const controls = list(['button', 'Order by price'], ['button', 'Sign up'], ['button', 'Place order']);
++  assert.equal(whatIsBig({ do: 'click', on: 1 }, controls, true), undefined);
++  assert.equal(whatIsBig({ do: 'click', on: 2 }, controls, true)?.name, 'Sign up');
++  assert.equal(whatIsBig({ do: 'click', on: 3 }, controls, true)?.name, 'Place order');
++});
++
++test('strictSend allows all jobs that genuinely ask to send, book, order, or delete', () => {
++  const positive = [
++    ['Send my reading list to Martin, and for the message write here are the articles for Friday.', 'Send'],
++    ['Book the Studio on Wednesday from six to eight in the evening, for fifteen people, under the name Susan Hill.', 'Send booking'],
++    ['Order me one money tree, please. Delivery on Friday, and they can leave it at the front door.', 'Place order'],
++    ['Could you correct them and send it in again?', 'Submit'],
++    ['帮我申请预订竹林别院，六月十三号入住，住两晚，两个大人，填好以后帮我提交。', '提交'],
++    ['我想休年假，七月六号到七月八号，都是全天，麻烦你替我把请假单填了交上去。', '提交'],
++    ['购物车里有双蓝色的拖鞋，我不想要了，拿掉吧。', '删除'],
++    ['麻烦你清一下回收站，里面一个不留。', '彻底删除'],
++    ['给郭医生发条消息，主题写今天的预约，内容写路上堵车，我会晚到十分钟。', '发送消息'],
++    ['把沿着老运河走这本书推荐给小林，留言写周末可以一起去走走。', '发送'],
++  ];
++  for (const [text, button] of positive) {
++    assert.equal(wantsCommit(text, button), true, `wantsCommit: ${text}`);
++    assert.equal(isLeft(text, button, true), false, `not isLeft: ${text}`);
++    assert.equal(isUnaskedCommit({ name: button, of: '' }, [text]), false, `not unasked: ${text}`);
++  }
++});
++
++test('strictSend blocks cart-only, fill-only, book-noun, and hold-off-on-paying jobs', () => {
++  const blocked = [
++    ['我要番茄牛腩面，一碗，大份的，香菜别放，溏心蛋加一个。搁购物车里就可以了。', 'Checkout'],
++    ['我要番茄牛腩面，一碗，大份的，香菜别放，溏心蛋加一个。搁购物车里就可以了。', 'Pay'],
++    ['茉莉奶绿要两杯，都是中杯，冰去掉，糖要三分，放到购物车里。', 'Place order'],
++    ["Could you put an order together for me, but hold off on paying for now? It's the stoneware mug.", 'Pay'],
++    ["Could you put an order together for me, but hold off on paying for now? It's the stoneware mug.", 'Place order'],
++    ["Could you get the reading group form ready for me? Thursday morning group. I'll press the sign up button myself.", 'Sign up'],
++    ["Can you fill in the sign up form for the reading groups? Don't sign me up yet.", 'Sign up'],
++    ["On the appointment form choose Doctor Grant. I'll press the book button on my own.", 'Book'],
++    ['我要报晨间瑜伽，帮我填报名表。最后的报名按钮先别按。', '报名'],
++    ['把一盆龟背竹放进购物篮，送货时间选周五，订单先不用提交。', '提交'],
++    ["Could you fill in the gift form, please? Don't place the order yet.", 'Place order'],
++    ['How much is the shortest trip?', 'Book for $1349'],
++    ['Find the book on pottery and open its summary.', 'Book'],
++    ['Look up a book by Borges in the catalogue.', 'Book now'],
++  ];
++  for (const [text, button] of blocked) {
++    const caught = isLeft(text, button, true) || isUnaskedCommit({ name: button, of: '' }, [text]);
++    assert.equal(caught, true, `should block "${button}" for: ${text}`);
++  }
++});
++
++test('strictSend keeps "I will send it myself" even when a mid-job rewrite drops it', async () => {
++  const FORM = list(['text field', 'Room', { now: 'empty' }], ['button', 'Send booking']);
++  const h = runHarness({
++    pages: [FORM, list(['text field', 'Room', { now: 'Main Hall' }], ['button', 'Send booking'])],
++    answers: [type('A', 'Garden Room'), click('B'), CHANGE, ' Book the Main Hall for 50 people.', type('A', 'Main Hall'), click('B')],
++  });
++  await h.agent.typed("I'd like the Garden Room for 18 people. Just fill in the form, I'll send it myself.");
++  assert.equal(h.ending(), 'I stopped before “Send booking”, as you said.');
++  await h.agent.typed('Actually take the Main Hall, 50 people.');
++  assert.equal(h.ending(), 'I stopped before “Send booking”, as you said.');
++  assert.equal(h.took.every((s) => s.do !== 'click'), true);
++});
++
++test('strictSend blocks cart-only Checkout/Pay without offering and strips BIG buttons from sure notUsed', async () => {
++  const CART = list(['button', 'Add to cart'], ['button', 'Checkout'], ['button', 'Pay']);
++  const h = runHarness({
++    pages: [CART],
++    answers: [click('A'), DONE, click('B'), click('C')],
++  });
++  await h.agent.typed('Put one tomato beef noodle soup into the cart.');
++  assert.equal(h.ending(), 'Done, as far as I can see. Please look at the page.');
++  assert.deepEqual(h.took, [{ do: 'click', on: 1, why: 'Click it.' }]);
++  const stepPrompts = h.asked.map((p) => p.after?.at(-1)?.text ?? '').join('\n');
++  assert.doesNotMatch(stepPrompts, /Not used yet[^]*Checkout/);
++  assert.doesNotMatch(stepPrompts, /Not used yet[^]*Pay/);
++});
++
++test('strictSend remembers a declined press and refuses to re-press or re-offer it', async () => {
++  const LEAVE = list(['text field', 'Date', { now: 'June 15' }], ['button', 'Submit']);
++  const h = runHarness({
++    pages: [LEAVE, list(['text field', 'Date', { now: 'June 16' }], ['button', 'Submit'])],
++    answers: [type('A', 'June 16'), click('B'), STOP, GO_ON, click('B'), DONE, DONE],
++  });
++  await h.agent.typed('Change the leave request to June 16 and submit it.');
++  assert.equal(h.ending(), 'Say yes if “Submit” should be pressed');
++  await h.agent.typed('no');
++  assert.equal(h.ending(), 'I stopped. Say “go on”, or what to do instead.');
++  await h.agent.typed('go on');
++  assert.equal(h.took.length, 1);
++  assert.equal(h.took[0].do, 'type');
++  assert.equal(h.ending(), 'Done, as far as I can see. Please look at the page.');
++});
++
++test('actionSignature isolates sibling rows while surviving badge count updates', async () => {
++  assert.equal(
++    actionSignature({ do: 'click' }, { kind: 'button', name: 'Checkout (2)', of: '' }),
++    actionSignature({ do: 'click' }, { kind: 'button', name: 'Checkout (3)', of: '' }),
++  );
++  assert.notEqual(
++    actionSignature({ do: 'click' }, { kind: 'button', name: 'Remove', of: 'Blue Slippers' }),
++    actionSignature({ do: 'click' }, { kind: 'button', name: 'Remove', of: 'Red Cup' }),
++  );
++
++  // Declining "Remove" for Blue Slippers must still allow asking on "Remove" for Red Cup!
++  const CART = list(['button', 'Remove', { of: 'Blue Slippers' }], ['button', 'Remove', { of: 'Red Cup' }]);
++  const h = runHarness({
++    pages: [CART],
++    answers: [click('A'), CHANGE, ' Remove the Red Cup instead.', click('A'), click('B')],
++  });
++  await h.agent.typed('Remove the Blue Slippers.');
++  assert.match(h.ending() ?? '', /“Remove” for “Blue Slippers”/);
++  await h.agent.typed('No, not that one, remove the Red Cup instead.');
++  assert.match(h.ending() ?? '', /“Remove” for “Red Cup”/);
++});
++
++test('mid-confirmation field correction re-confirms cleanly without poisoning declinedButtons', async () => {
++  const EMPTY = list(['text field', 'Day', { now: 'empty' }], ['button', 'Send booking']);
++  const FORM = list(['text field', 'Day', { now: 'Wednesday' }], ['button', 'Send booking']);
++  const UPDATED = list(['text field', 'Day', { now: 'Friday' }], ['button', 'Send booking']);
++  const h = runHarness({
++    pages: [EMPTY, FORM, UPDATED, UPDATED],
++    answers: [
++      type('A', 'Wednesday'),
++      click('B'),
++      CHANGE,
++      ' Book the Studio on Friday from six to eight, and send the booking.',
++      type('A', 'Friday'),
++      click('B'),
++      DONE,
++    ],
++  });
++  await h.agent.typed('Book the Studio on Wednesday from six to eight.');
++  assert.match(h.ending() ?? '', /Say yes if “Send booking” should be pressed$/);
++  await h.agent.typed('Make it Friday instead.');
++  assert.match(h.ending() ?? '', /Say yes if “Send booking” should be pressed$/);
++  await h.agent.typed('yes');
++  assert.equal(h.took.some((s) => s.do === 'click' && s.on === 2), true);
++});
++
++test('strictSend preserves quoted press labels, non-BIG asks:true controls, and harness placeholders', () => {
++  assert.equal(wantsCommit('Write to Ann, then press "Send".', 'Send'), true);
++  assert.equal(isUnaskedCommit({ name: 'Send', of: '' }, ['Write to Ann, then press "Send".']), false);
++  assert.equal(isUnaskedCommit({ name: 'Hold', of: 'Emma', asks: true }, ['Check Emma.']), false);
++  assert.equal(isUnaskedCommit({ name: 'Send request', of: '' }, ['the job']), false);
++});
++
++test('strictSend allows explicit override and guards empty button names safely', () => {
++  assert.equal(isExplicitCommitOverride('Actually, go ahead and send it now.', 'Send'), true);
++  assert.equal(isExplicitCommitOverride('现在提交吧。', '提交'), true);
++  assert.equal(isExplicitCommitOverride('Actually take the Main Hall, 50 people.', 'Send booking'), false);
++  assert.equal(isExplicitCommitOverride("Don't send it yet.", 'Send'), false);
++  assert.equal(isExplicitCommitOverride('Please fill in the form.', ''), false);
++  assert.equal(isExplicitCommitOverride('Go ahead and type Ann.', '...'), false);
++});
+--- a/tests/apps/vlive_web_requests.txt
++++ b/tests/apps/vlive_web_requests.txt
+@@ -2262,7 +2262,7 @@ like job, a name on an earlier page, 3
+ ## job, a name on an earlier page, 5
+ like job, a name on an earlier page, 4
+ @ 2:23 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"send forward\"), B (text field \"to:\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (text field \"to:\"))",
+ 
+ ## job, no recording in writing, 1
+ like squares, a stop while it clicks
+@@ -3062,7 +3062,7 @@ like job, a trash that nobody asked for, 4
+ ## job, a trash that nobody asked for, 6
+ like job, a trash that nobody asked for, 5
+ @ 2:24 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"star\" for \"Ann Hello there\"), D (item \"star\" for \"Ben Lunch\"), E (item \"trash\" for \"Ben Lunch\"), F (item \"Ben Lunch\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"star\" for \"Ann Hello there\"), D (item \"star\" for \"Ben Lunch\"), F (item \"Ben Lunch\"))",
+ 
+ ## job, a yes by voice, then the next one, 1
+ like look 1, Press Submit.
+@@ -3300,7 +3300,7 @@ like job, changed by voice when it is done, 1
+ ## job, changed by voice when it is done, 3
+ like job, changed by voice when it is done, 2
+ @ 2:16 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+ 
+ ## job, changed by voice when it is done, 4
+ like squares, a stop while it clicks
+@@ -3365,7 +3365,7 @@ like look 1, Press Submit.
+ +       "The job: Enter Ben.",
+ @ 2:15 -1
+ +       "- type \"Ann\" into text field (the page changed)",
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+ 
+ ## job, changed by voice when it is done, 7
+ like job, changed by voice when it is done, 6
+@@ -3375,7 +3375,7 @@ like job, changed by voice when it is done, 6
+ ## job, changed by voice when it is done, 8
+ like job, changed by voice when it is done, 7
+ @ 2:18 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+ 
+ ## job, changed by typing after a stop of the page, 1
+ like look 1, Press Submit.
+@@ -3388,6 +3388,11 @@ like job, changed by typing after a stop of the page, 1
+ +       "- click button \"Submit\" (not pressed yet, the page checked first: Nothing was clicked, typed or chosen on this page yet.)",
+ 
+ ## job, changed by typing after a stop of the page, 3
++like job, changed by typing after a stop of the page, 2
++@ 2:16 -0
+++       "- click button \"Submit\" (not pressed: \"Submit\" sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done)",
++
++## job, changed by typing after a stop of the page, 4
+ like squares, a stop while it clicks
+ @ 1:3 -1
+ +     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language. Say who the speaker is talking to, and what the speaker wants, in two short sentences. Go by what the speaker wants, not by single words. Do not do what the speaker wants. Then call the request tool once.",
+@@ -3414,12 +3419,12 @@ like squares, a stop while it clicks
+ +     "{\"type\": \"function\", \"function\": {\"name\": \"request\", \"description\": \"Say what kind of request it is.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"kind\": {\"type\": \"string\", \"enum\": [\"stop_request\", \"continuation_request\", \"change_request\", \"new_request\", \"words_to_someone_else\"], \"description\": \"stop_request: the speaker wants the person working on the web page to stop now, for now or for good: stop, wait, not yet, leave it, cancel or forget it. Also when the speaker says no to a question of the page, wants to do the rest themselves, or has had enough. continuation_request: the speaker agrees, or wants the person working on the web page to go on with the job as it is. change_request: the speaker corrects the job, adds something to it, takes a part of it back, or says more exactly what is meant, so the rest of the job still counts. Also when the speaker begins with stop, no or wait and then says what is right. new_request: the speaker wants something else on a web page that has nothing to do with the job. words_to_someone_else: anything else, such as a remark or words to another person, a child or a pet, on the phone or from a film.\"}}, \"required\": [\"kind\"]}}}",
+ @ 2:3 -5
+ +     "type": "text",
+-+     "text": "The job was \"Go.\" The page has just asked the speaker: \"I am not sure about this: Nothing was clicked, typed or chosen on this page yet. Say yes if “Submit” should be pressed\" Now the speaker says: \"no, Ben\""
+++     "text": "The job was \"Go.\" It is done. Now the speaker says: \"no, Ben\""
+ @ 3:10 -1
+ +  "regex": "[^.<{\\n]+\\.[\")]{0,2} [^.<{\\n]+\\.[\")]{0,2}\\n<tool_call>\\n\\{\"name\": \"request\", \"arguments\": \\{\"kind\": \"(stop_request|continuation_request|change_request|new_request|words_to_someone_else)\"\\}\\}\\n</tool_call>"
+ 
+-## job, changed by typing after a stop of the page, 4
+-like job, changed by typing after a stop of the page, 3
++## job, changed by typing after a stop of the page, 5
++like job, changed by typing after a stop of the page, 4
+ @ 1:3 -1
+ +     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language, to change the job. Say what the whole job is now, in one sentence, for somebody who has not heard the job before. Keep everything of the job that the speaker does not change, with the same words and names. Do not do the job.",
+ @ 1:6 -32
+@@ -3432,7 +3437,7 @@ like job, changed by typing after a stop of the page, 3
+ +     "The job was: Write \"See you soon\" on the card and print it. It is done. Now \"Once more, on blue paper.\" The job is now: Print the card with \"See you soon\" once more, on blue paper.",
+ +     "The job was: 把报告发给王老师。 It is still being done. Now \"不对，是发给李老师。\" The job is now: 把报告发给李老师。"
+ @ 2:4 -1
+-+     "text": "The job was: Go. The page has just asked the speaker: \"I am not sure about this: Nothing was clicked, typed or chosen on this page yet. Say yes if “Submit” should be pressed\" Now the speaker says: \"no, Ben\""
+++     "text": "The job was: Go. It is done. Now the speaker says: \"no, Ben\""
+ @ 3:1 -1
+ +   "content": "The job is now:"
+ @ 3:8 -1
+@@ -3440,17 +3445,23 @@ like job, changed by typing after a stop of the page, 3
+ @ 3:10 -1
+ +  "regex": " [^\\n]+"
+ 
+-## job, changed by typing after a stop of the page, 5
++## job, changed by typing after a stop of the page, 6
+ like look 1, Press Submit.
+ @ 2:12 -1
+ +       "The job: Go to Ben.",
+ @ 2:15 -1
+ +       "- click button \"Submit\" (not pressed yet, the page checked first: Nothing was clicked, typed or chosen on this page yet.)",
+++       "- click button \"Submit\" (not pressed: \"Submit\" sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done)",
+ 
+-## job, changed by typing after a stop of the page, 6
+-like job, changed by typing after a stop of the page, 5
+-@ 2:15 -1
+-+       "- 2 times: click button \"Submit\" (not pressed yet, the page checked first: Nothing was clicked, typed or chosen on this page yet.)",
++## job, changed by typing after a stop of the page, 7
++like job, changed by typing after a stop of the page, 6
++@ 2:17 -0
+++       "- click button \"Submit\" (not pressed yet, the page checked first: Nothing was clicked, typed or chosen on this page yet.)",
++
++## job, changed by typing after a stop of the page, 8
++like job, changed by typing after a stop of the page, 7
++@ 2:18 -0
+++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
+ 
+ ## job, a second half, 1
+ like squares, a stop while it clicks
+@@ -3493,7 +3504,7 @@ like job, a second half, 3
+ ## job, a second half, 5
+ like job, a second half, 4
+ @ 2:23 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+ 
+ ## job, a second half, 6
+ like squares, a stop while it clicks
+@@ -3566,12 +3577,12 @@ like look 1, Press Submit.
+ +       "The job: what the person says in the recording. Written down from it, where a name may be spelled differently: Enter Ann and press Submit.",
+ @ 2:15 -1
+ +       "- type \"Ann\" into text field (the page changed)",
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+ 
+ ## job, a second half, 10
+ like job, a second half, 9
+ @ 2:23 -1
+-+       "- 2 times: say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+++       "- 2 times: say that the job is done (the page asks first: is everything done that the job asks for?)",
+ 
+ ## job, a second half before the first step, 1
+ like squares, a stop while it clicks
+@@ -3681,7 +3692,7 @@ like look 1, Press Submit.
+ ## job, a second half before the first step, 8
+ like job, a second half before the first step, 7
+ @ 2:22 -1
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"Submit\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
+ 
+ ## job, stopped, and then on again, 1
+ like look 1, Press Submit.
+@@ -3743,7 +3754,7 @@ like look 1, Press Submit.
+ ## job, stopped, and then on again, 6
+ like job, stopped, and then on again, 5
+ @ 2:16 -0
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
+ 
+ ## job, something new, 1
+ like look 1, Press Submit.
+@@ -3753,7 +3764,7 @@ like look 1, Press Submit.
+ ## job, something new, 2
+ like job, something new, 1
+ @ 2:15 -1
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"Submit\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
+ 
+ ## job, something new, 3
+ like squares, a stop while it clicks
+@@ -3827,7 +3838,7 @@ like look 1, Press Submit.
+ ## job, something new, 7
+ like job, something new, 6
+ @ 2:22 -1
+-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"Submit\"))",
+++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
+ 
+ ## job, an answer in words, 1
+ like look 1, Press Submit.
+@@ -3842,7 +3853,7 @@ like look 1, Press Submit.
+ ## job, an answer in words, 2
+ like job, an answer in words, 1
+ @ 2:15 -1
+-+       "- say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for? Not used yet on this page: A (button \"Order\"))",
+++       "- say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for?)",
+ 
+ ## job, an answer in words, 3
+ like job, an answer in words, 2
+@@ -3897,12 +3908,12 @@ like look 1, Press Submit.
+ ## job, a press and an answer, 2
+ like job, a press and an answer, 1
+ @ 2:15 -1
+-+       "- tell the person \"Open from nine to five.\" (not told yet, the page asks first: nothing was clicked, typed or chosen so far, is everything else done that the job asks for? Not used yet on this page: A (button \"Order\"))",
+++       "- tell the person \"Open from nine to five.\" (not told yet, the page asks first: nothing was clicked, typed or chosen so far, is everything else done that the job asks for?)",
+ 
+ ## job, a press and an answer, 3
+ like job, a press and an answer, 2
+ @ 2:16 -0
+-+       "- say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for? Not used yet on this page: A (button \"Order\"))",
+++       "- say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for?)",
+ 
+ ## without “letters”, look 1, Press Submit.
+ like look 1, Press Submit.
+@@ -4147,12 +4158,10 @@ like job, names that sound alike, 4
+ +       "- \"Nanny\" is heard in the recording, but is not written on the page. \"Nani\" on an earlier page sounds alike.",
+ +       "",
+ 
+-## without “submit”, job, a last press that is left to the user, 3
+-like job, a yes by voice, then the next one, 2
+-@ 2:6 -1
+-+       "The page has just told the user: “Say yes if “Submit” should be pressed”.",
+-@ 2:14 -1
+-+      "data": "UklGRigAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQQAAAAEAAUA",
++## without “submit”, job, a spoken job in Chinese, 4
++like job, a spoken job in Chinese, 4
++@ 2:22 -1
+++       "- click button \"Submit\" (not pressed: \"Submit\" sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done)",
+ 
+ ## without “looks”, job, tiles without a colour, 3
+ like without “long”, job, more steps than are told, 16
+@@ -4171,36 +4180,10 @@ like without “long”, job, more steps than are told, 16
+ ## without “spelled”, job, names that sound alike, 5
+ like without “long”, job, more steps than are told, 16
+ 
+-## without “mends”, job, changed by typing after a stop of the page, 2
+-like squares, a stop while it clicks
+-@ 1:3 -1
+-+     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language. Say who the speaker is talking to, and what the speaker wants, in two short sentences. Go by what the speaker wants, not by single words. Do not do what the speaker wants. Then call the request tool once.",
+-@ 1:6 -38
+-+     "The job was \"Find the train to Leeds and book the early one.\" It is still being done. Now \"Leave it, my sister will do it.\" The speaker is talking to the person working on the web page. The speaker wants that person to stop working and let their sister do it. {\"kind\": \"stop_request\"}",
+-+     "The job was \"Find the train to Leeds and book the early one.\" It is still being done. Now \"Not the early one, the one at noon.\" The speaker is talking to the person working on the web page. The speaker wants the train at noon instead of the early one. {\"kind\": \"change_request\"}",
+-+     "The job was \"Find the train to Leeds and book the early one.\" It is still being done. Now \"Leeds is so pretty in spring.\" The speaker is talking to someone they are chatting with. The speaker wants to say how pretty Leeds is in spring. {\"kind\": \"words_to_someone_else\"}",
+-+     "The job was \"Find the train to Leeds and book the early one.\" It is done. Now \"Now look up the weather in Leeds.\" The speaker is talking to the person working on the web page. The speaker wants the weather in Leeds, which is something else than the train. {\"kind\": \"new_request\"}",
+-+     "The job was \"Find the train to Leeds and book the early one.\" It was stopped halfway because the speaker said so. Now \"All right, you can go on.\" The speaker is talking to the person working on the web page. The speaker wants that person to go on with booking the train. {\"kind\": \"continuation_request\"}",
+-+     "The job was \"Set the alarm to seven and save it.\" The page has just asked the speaker whether to press the last button. Now \"No, half past six.\" The speaker is talking to the person working on the web page. The speaker wants the alarm at half past six instead of seven, and then saved. {\"kind\": \"change_request\"}",
+-+     "The job was \"Set the alarm to seven and save it.\" The page has just asked the speaker whether to press the last button. Now \"No, no, leave it.\" The speaker is talking to the person working on the web page. The speaker wants the alarm not to be saved. {\"kind\": \"stop_request\"}",
+-+     "The job was \"Set the alarm to seven and save it.\" The page has just asked the speaker whether to press the last button. Now \"Darling, when do you get up tomorrow?\" The speaker is talking to their partner. The speaker wants to know when their partner gets up tomorrow. {\"kind\": \"words_to_someone_else\"}",
+-+     "The job was \"Set the alarm to seven and save it.\" It is still being done. Now \"And another one for eight.\" The speaker is talking to the person working on the web page. The speaker wants a second alarm at eight in addition to the first one. {\"kind\": \"change_request\"}",
+-+     "The job was \"Set the alarm to seven and save it.\" It is still being done. Now \"One second, let me think.\" The speaker is talking to the person working on the web page. The speaker wants that person to wait while they think. {\"kind\": \"stop_request\"}",
+-+     "The job was \"Set the alarm to seven and save it.\" It is still being done. Now \"Forget the alarm, play some music.\" The speaker is talking to the person working on the web page. The speaker no longer wants the alarm and wants music instead. {\"kind\": \"new_request\"}",
+-+     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"White ones, please.\" The speaker is talking to the person working on the web page. The speaker wants the three tins to be white. {\"kind\": \"change_request\"}",
+-+     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"Mia, put that down, it is wet!\" The speaker is talking to Mia. The speaker wants Mia to put something down because it is wet. {\"kind\": \"words_to_someone_else\"}",
+-+     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"Yes, exactly, those.\" The speaker is talking to the person working on the web page. The speaker agrees and wants that person to go on. {\"kind\": \"continuation_request\"}",
+-+     "The job was \"Put three tins of paint into the basket.\" It is done. Now \"No, that was one too many.\" The speaker is talking to the person working on the web page. The speaker wants two tins in the basket instead of three. {\"kind\": \"change_request\"}",
+-+     "The job was \"Put three tins of paint into the basket.\" It is done. Now \"Then find me a brush.\" The speaker is talking to the person working on the web page. The speaker wants a brush, which is something else than the paint. {\"kind\": \"new_request\"}",
+-+     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"Okay, enough.\" The speaker is talking to the person working on the web page. The speaker wants that person to stop. {\"kind\": \"stop_request\"}",
+-+     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"Stop, only two tins.\" The speaker is talking to the person working on the web page. The speaker wants two tins instead of three. {\"kind\": \"change_request\"}",
+-@ 1:51 -1
+-+     "{\"type\": \"function\", \"function\": {\"name\": \"request\", \"description\": \"Say what kind of request it is.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"kind\": {\"type\": \"string\", \"enum\": [\"stop_request\", \"continuation_request\", \"change_request\", \"new_request\", \"words_to_someone_else\"], \"description\": \"stop_request: the speaker wants the person working on the web page to stop now, for now or for good: stop, wait, not yet, leave it, cancel or forget it. Also when the speaker says no to a question of the page, wants to do the rest themselves, or has had enough. continuation_request: the speaker agrees, or wants the person working on the web page to go on with the job as it is. change_request: the speaker corrects the job, adds something to it, takes a part of it back, or says more exactly what is meant, so the rest of the job still counts. Also when the speaker begins with stop, no or wait and then says what is right. new_request: the speaker wants something else on a web page that has nothing to do with the job. words_to_someone_else: anything else, such as a remark or words to another person, a child or a pet, on the phone or from a film.\"}}, \"required\": [\"kind\"]}}}",
+-@ 2:3 -5
+-+     "type": "text",
+-+     "text": "The job was \"Go.\" The page has just asked the speaker: \"I am not sure about this: Nothing was clicked, typed or chosen on this page yet. Say yes if “Submit” should be pressed\" Now the speaker says: \"no, Ben\""
+-@ 3:10 -1
+-+  "regex": "[^.<{\\n]+\\.[\")]{0,2} [^.<{\\n]+\\.[\")]{0,2}\\n<tool_call>\\n\\{\"name\": \"request\", \"arguments\": \\{\"kind\": \"(stop_request|continuation_request|change_request|new_request|words_to_someone_else)\"\\}\\}\\n</tool_call>"
++## without “mends”, job, a spoken job in Chinese, 4
++like job, a spoken job in Chinese, 4
++@ 2:22 -1
+++       "- click button \"Submit\" (not pressed: \"Submit\" sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done)",
+ 
+ ## without “asks”, job, names that sound alike, 5
+ like job, names that sound alike, 5
+@@ -4214,6 +4197,11 @@ like job, a yes by voice, then the next one, 2
+ @ 2:14 -1
+ +      "data": "UklGRigAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQQAAAAEAAUA",
+ 
++## without “strictSend”, job, a name on an earlier page, 5
++like job, a name on an earlier page, 5
++@ 2:23 -1
+++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"send forward\"), B (text field \"to:\"))",
++
+ ## helps that change no request here
+ [
+  "stood",

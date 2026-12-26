@@ -1,0 +1,45 @@
+# Single-GPU (1x 96 GB NVIDIA RTX PRO 6000 Blackwell G4) duplex MRv2 deploy config
+# for Qwen/Qwen3-Omni-30B-A3B-Instruct on vLLM / vLLM-Omni 0.34.0.
+#
+# Replaces the 2-GPU allocation in qwen3_omni_moe.yaml (stage 0 on cuda:0,
+# stages 1+2 on cuda:1) and upgrades from retired V1 qwen3_omni_duplex.yaml
+# to V2 qwen3_omni_duplex_mrv2.yaml.
+#
+# Per-stage VRAM budget on 95.59 GiB G4:
+#   Stage 0 (Thinker ~59.3 GiB weights): 0.75 -> 71.7 GiB
+#   Stage 1 (Talker  ~5.8 GiB weights):  0.12 -> 11.5 GiB
+#   Stage 2 (Code2Wav ~0.4 GiB weights): 0.05 ->  4.8 GiB
+#   Total:                               0.92 -> 88.0 GiB (~7.6 GiB headroom)
+base_config: /usr/local/lib/python3.13/dist-packages/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+
+session_mode: duplex
+duplex_session:
+  max_sessions: 4
+  disconnect_grace_s: 2.0
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    tensor_parallel_size: 1
+    gpu_memory_utilization: 0.75
+    max_num_seqs: 8
+    max_model_len: 16384
+    max_num_batched_tokens: 16384
+    limit_mm_per_prompt:
+      audio: 4
+      image: 8
+
+  - stage_id: 1
+    devices: "0"
+    tensor_parallel_size: 1
+    gpu_memory_utilization: 0.12
+    max_num_seqs: 8
+    max_model_len: 8192
+    max_num_batched_tokens: 8192
+
+  - stage_id: 2
+    devices: "0"
+    tensor_parallel_size: 1
+    gpu_memory_utilization: 0.05
+    max_num_seqs: 8
+    max_num_batched_tokens: 65536

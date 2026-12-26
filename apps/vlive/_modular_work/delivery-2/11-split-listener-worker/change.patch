@@ -1,0 +1,594 @@
+--- a/apps/vlive/web/index.html
++++ b/apps/vlive/web/index.html
+@@ -186,6 +186,12 @@
+             value="ws://localhost:8091"
+             required
+           />
++          <label for="worker-server">Worker server (optional; blank uses the same server)</label>
++          <input id="worker-server" type="url" pattern="(ws|http)s?://.+" placeholder="http://localhost:8092" />
++          <label for="worker-model">Worker model (optional; blank uses the same model)</label>
++          <input id="worker-model" placeholder="Qwen/Qwen3.8-27B" />
++          <label for="worker-adapter">Worker adapter (optional; blank uses active adapter)</label>
++          <input id="worker-adapter" placeholder="optional adapter id" />
+           <!-- (end of server endpoint) -->
+ 
+           <!-- 4. Model selection -->
+--- a/apps/vlive/web/main.mjs
++++ b/apps/vlive/web/main.mjs
+@@ -215,6 +215,13 @@ function ended(reason) {
+   showRunning(false);
+ }
+ 
++function readWorker() {
++  const server = byId('worker-server')?.value.trim() || '';
++  const model = byId('worker-model')?.value.trim() || '';
++  const adapter = byId('worker-adapter')?.value.trim() || '';
++  return server || model || adapter ? { server, model, adapter } : null;
++}
++
+ function showRunning(running) {
+   byId('start').disabled = running;
+   byId('stop').disabled = !running;
+@@ -245,6 +252,7 @@ byId('controls').addEventListener('submit', (event) => {
+   // ---- 3. Session instantiation & connection start
+   const made = new Session({
+     run,
++    worker: readWorker(),
+     task,
+     screen,
+     pointer,
+--- a/apps/vlive/web/runtime/list_loop.mjs
++++ b/apps/vlive/web/runtime/list_loop.mjs
+@@ -78,8 +78,17 @@ export class Agent extends Listening {
+   // Returns null when no answer came that can be used. The log then says why.
+   async #put({ question, read }, about, signal) {
+     const asked = question(about);
++    const toWorker = this.isSplit && !asked.sound;
++    const ask = toWorker ? (this.askWorker ?? this.ask) : this.ask;
++    const payload = toWorker
++      ? {
++          ...asked,
++          silent: true,
++          ...(about.heard && { after: [...(asked.after ?? []), { type: 'text', text: `The user says: "${about.heard}"` }] }),
++        }
++      : asked;
+     try {
+-      return read(await this.ask(asked, signal), about);
++      return read(await ask(payload, signal), about);
+     } catch (error) {
+       if (!signal.aborted) this.note('wish', { error: error.message });
+       return null;
+@@ -108,15 +117,19 @@ export class Agent extends Listening {
+     let [follow, wished, missed] = ['', '', ''];
+     const told = [];
+     const tell = (...more) => [...told, ...more].join(' ');
++    if (this.isSplit && !request.heard && request.sound.length) {
++      request.heard = (await this.#put(written, { sound: request.sound }, signal)) ?? '';
++      if (signal.aborted) return '';
++    }
+     for (let asked = 1; asked <= MOST_QUESTIONS; asked += 1) {
+       const controls = await screen.controls();
+-      const about = { controls, screenshot, done: request.done, before: this.#before, missed, follow };
++      const about = { controls, screenshot, done: request.done, before: this.#before, missed, follow, heard: request.heard };
+       const list = await this.#put(task.list, about, signal);
+       if (!list) return NOT_UNDERSTOOD;
+       const { heard, wish, steps, ending } = list;
+       if (ending && !told.includes(ending)) told.push(ending);
+       this.note('wish', list);
+-      request.heard = heard;
++      request.heard = heard || request.heard;
+       if (!steps.length && !told.length && (asked === 1 || missed || follow)) {
+         const isOver = follow ? !NEEDS_A_STEP.test(wished) : NOTHING.test(wish);
+         if (missed || isOver) {
+--- a/apps/vlive/web/runtime/listening.mjs
++++ b/apps/vlive/web/runtime/listening.mjs
+@@ -25,8 +25,8 @@ export class Listening {
+   #running = null;
+   #stopped = false;
+ 
+-  constructor({ screen, task, send, screenshot, note, ask, recorded, end }) {
+-    Object.assign(this, { screen, task, send, screenshot, note, ask, recorded, end });
++  constructor({ screen, task, send, screenshot, note, ask, askWorker, isSplit = false, recorded, end }) {
++    Object.assign(this, { screen, task, send, screenshot, note, ask, askWorker, isSplit, recorded, end });
+   }
+ 
+   stop() {
+--- a/apps/vlive/web/runtime/session.mjs
++++ b/apps/vlive/web/runtime/session.mjs
+@@ -13,6 +13,7 @@ const OPEN_TIMEOUT_MS = 30_000;
+ const CLOSE_TIMEOUT_MS = 1000;
+ const LIST_TIMEOUT_MS = 30_000; // A small card with several users needs more than ten seconds for a list of steps.
+ const SERVER_BUSY = 'The server is busy with another session. Close that one, or press Start again in a minute.';
++import * as modelRegistry from '../models/index.mjs';
+ 
+ function realtimeUrl(server, model) {
+   const url = new URL('/v1/realtime', server.replace(/^http/, 'ws'));
+@@ -48,6 +49,7 @@ export class Session {
+       task,
+       note: (kind, fields) => this.#noted(kind, fields),
+       ask: (parts, signal) => this.#askList(parts, signal),
++      ...this.#initWorker(config.worker),
+       recorded: () => this.#recording.sentence,
+       askSend: task.asksSend && (() => this.#controller.askSend()),
+       askRecall: task.asksRecall && (() => this.#controller.askRecall()),
+@@ -113,9 +115,28 @@ export class Session {
+ 
+   // ---- HTTP question delivery for asking loops
+   //
+-  async #askList(parts, signal) {
+-    const body = question(this.run.model, parts, parts.sound ?? this.#recording.said, SAMPLE_RATE);
+-    const text = await this.#questions.ask(body, signal, parts.patience ?? LIST_TIMEOUT_MS).catch((error) => {
++  #worker = null;
++
++  #initWorker(worker) {
++    const server = worker?.server?.trim() || '';
++    const model = worker?.model?.trim() || '';
++    const adapter = worker?.adapter?.trim() || '';
++    if (!server && !model && !adapter) return {};
++    const questions = new Questions(model || this.run.model);
++    if (server) questions.connect(server);
++    this.#worker = { server, model: model || this.run.model, adapter, questions };
++    return {
++      isSplit: true,
++      askWorker: (parts, signal) => this.#askList(parts, signal, this.#worker),
++    };
++  }
++
++  async #askList(parts, signal, worker = null) {
++    const build = (worker?.adapter && modelRegistry.modelFor?.(worker.adapter)?.question) || question;
++    const target = worker ? worker.questions : this.#questions;
++    const model = worker ? worker.model : this.run.model;
++    const body = build(model, parts, parts.sound ?? this.#recording.said, SAMPLE_RATE);
++    const text = await target.ask(body, signal, parts.patience ?? LIST_TIMEOUT_MS).catch((error) => {
+       if (error.name === 'TypeError')
+         this.end(`The server takes no questions from this page. Start it with ${location.origin} in --allowed-origins.`);
+       throw error;
+@@ -164,6 +185,7 @@ export class Session {
+   #connect(url) {
+     this.#url = url;
+     this.#questions.connect(url);
++    if (this.#worker && !this.#worker.server) this.#worker.questions.connect(url);
+     const socket = new WebSocket(url);
+     this.#socket = socket;
+     socket.onopen = () => socket.send(JSON.stringify(this.#loop.sessionUpdate(this.run.model, SAMPLE_RATE, this.task)));
+--- a/apps/vlive/web/runtime/transport.mjs
++++ b/apps/vlive/web/runtime/transport.mjs
+@@ -14,9 +14,10 @@ export class Questions {
+     this.model = model;
+   }
+ 
+-  // `url` is the one of the live session.
++  // `url` is a ws://, wss://, http://, or https:// URL (string or URL).
+   connect(url) {
+-    this.#url = new URL('/v1/chat/completions', url.href.replace(/^ws/, 'http'));
++    const href = typeof url === 'string' ? url : url.href;
++    this.#url = new URL('/v1/chat/completions', href.replace(/^ws/, 'http'));
+   }
+ 
+   // What the model says to one of the questions in `models/`. Never throws: a question that failed is `unclear`.
+--- a/apps/vlive/web/tasks/job/check.mjs
++++ b/apps/vlive/web/tasks/job/check.mjs
+@@ -245,3 +245,5 @@ export async function check(about) {
+     ...(await amount({ written, controls, wholePage, ask })),
+   ];
+ }
++
++export { domCheckStep } from './dom_check.mjs';
+--- /dev/null
++++ b/apps/vlive/web/tasks/job/dom_check.mjs
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++// Deterministic DOM-vs-job page check & structured facts ported from `6-our-code/web-specialist/`.
++// Gated behind `fixes.domCheck` so any vision-text or bare worker gets zero-model pre-step checking and location facts.
++import { bare } from '../../lib/text.mjs';
++import { aimed } from './steps.mjs';
++
++const FINISHING = /\b(?:submit|order|done|send|save|finish|confirm)\b/i;
++const DESCRIPTIVE = /\b(?:similar|related|like|starts?|ends?|synonyms?|opposite)\b/i;
++const NO_NAME = /^(on|the|it|them|their|any|all|one|here|below|above|button|link|then|and)$/i;
++const pad = (s) => ` ${bare(s)} `;
++const named = (job, title) => Boolean(bare(title)) && pad(job).includes(pad(title));
++const isChecked = (c) => /\b(?:checked|selected|marked)\b/i.test(c.now ?? '') && !/\bnot (?:checked|selected|marked)\b/i.test(c.now ?? '');
++const listNames = (items) => items.map((c) => `"${c.name}"`).join(', ');
++const whereOf = (x) => (x.out === 'below' ? 'further down' : x.out === 'above' ? 'further up' : 'in sight');
++
++export function domCheckStep(jobText, controls, step) {
++  if (!jobText || !controls?.length || !step || DESCRIPTIVE.test(String(jobText).replace(/"[^"]*"/g, ''))) return null;
++  const boxes = new Set(controls.filter((c) => c.n && /^(?:checkbox|option)$/.test(c.kind) && bare(c.name)));
++  if (boxes.size < 2) return null;
++  const asked = [...boxes].filter((c) => named(jobText, c.name));
++  if (!asked.length) return null;
++  const askedSet = new Set(asked);
++  const missing = asked.filter((c) => !isChecked(c));
++  const target = aimed(controls, step);
++
++  if (step.do === 'click' && target) {
++    if (boxes.has(target)) {
++      if (!askedSet.has(target) && !isChecked(target)) {
++        return { why: 'not_asked', result: `not pressed: "${target.name}" is not asked for in the job.${missing.length ? ` Still need ${listNames(missing)}.` : ''}` };
++      }
++      if (askedSet.has(target) && isChecked(target)) {
++        return { why: 'takes_back', result: `not pressed: "${target.name}" is already checked, another click would uncheck it.` };
++      }
++    }
++    if (FINISHING.test(target.name) && missing.length) {
++      return { why: 'not_done', result: `not pressed: still need ${listNames(missing)} before "${target.name}".` };
++    }
++  }
++  if (step.do === 'scroll' && missing.length) {
++    const dirs = [...new Set(missing.map((c) => c.out || 'here'))];
++    if (dirs.length === 1 && ((dirs[0] === 'above' && step.dy > 0) || (dirs[0] === 'below' && step.dy < 0))) {
++      const opposite = dirs[0] === 'above' ? 'above, not below' : 'below, not above';
++      return { why: 'scrolls_away', result: `refused: remaining needed items (${listNames(missing)}) are ${opposite}.` };
++    }
++  }
++  return null;
++}
++
++export function structuredPageFacts({ job, controls, past = [] }) {
++  const things = (controls ?? []).filter((x) => x.kind !== 'scroll area');
++  const quoted = [...String(job ?? '').matchAll(/"([^"]+)"/g)].map((m) => m[1]);
++  const caps = [...String(job ?? '').matchAll(/(?<=[a-z,:] )\p{Lu}[\p{L}'-]+(?: \p{Lu}[\p{L}'-]+)*/gu)].map((m) => m[0]);
++  const wanted = [...new Set([...quoted, ...caps])]
++    .filter((w) => !NO_NAME.test(w))
++    .map((word) => {
++      const w = bare(word);
++      const found = things.filter((x) => bare(x.name) === w || pad(x.name).includes(` ${w} `));
++      return {
++        word,
++        where: found.length ? [...new Set(found.map(whereOf))].join(' and ') : 'not found on this page',
++        things: found.slice(0, 12).map((x) => ({ kind: x.kind, name: x.name, where: whereOf(x), ...(x.n && { n: x.n }) })),
++      };
++    });
++  return { wanted, last: past.at(-1) ?? null };
++}
++
++export function formatDomFacts({ job, controls, past = [] }) {
++  const { wanted } = structuredPageFacts({ job, controls, past });
++  return wanted.length ? [`DOM locations: ${wanted.map(({ word, where }) => `"${word}" is ${where}`).join('; ')}.`] : [];
++}
+--- a/apps/vlive/web/tasks/job/guard.mjs
++++ b/apps/vlive/web/tasks/job/guard.mjs
+@@ -255,6 +255,10 @@ export async function heldStep(ctx, job, step, said, signal) {
+ 
+   const doubt = fixes.careful && (doubted(controls, job, step, said) || unopened(controls, job, step));
+   if (doubt) return { result: doubt };
++  if (fixes.domCheck) {
++    const checkedDom = check.domCheckStep(job.typed || job.written, controls, step);
++    if (checkedDom) return { result: checkedDom.result };
++  }
+ 
+   const isOpen = job.past.slice(job.past.findLastIndex(({ held }) => !held) + 1).some(({ result }) => result.startsWith('not done yet'));
+   if (fixes.careful && !isOpen && meant.cameInstead(step, controls, job.past.slice(job.since), job.typed || job.written)?.isTurned)
+--- a/apps/vlive/web/tasks/job/loop.mjs
++++ b/apps/vlive/web/tasks/job/loop.mjs
+@@ -108,7 +108,7 @@ export class Agent extends Listening {
+ 
+   async #start(job, signal, words = asWritten()) {
+     const { fixes } = this.task;
+-    const isUnwritten = !words.written && (job.typed || fixes.written || fixes.shown);
++    const isUnwritten = !words.written && (job.typed || fixes.written || fixes.shown || this.isSplit);
+     Object.assign(job, words, {
+       pairs: undefined, saidDone: false, told: [], checked: false, warned: false, left: false, waited: false,
+       openTold: [], unsaved: false, unchosen: false, judged: false, refused: [], doubted: [], unopened: [],
+@@ -276,9 +276,20 @@ export class Agent extends Listening {
+   }
+ 
+   async #put(parts, signal) {
++    const toListener = !parts.silent && Boolean(parts.sound?.length) && !parts.after?.some((p) => p.type === 'image_url');
++    const ask = toListener ? this.ask : (this.askWorker ?? this.ask);
++    let payload = !toListener && this.isSplit ? { ...parts, silent: true } : parts;
++    if (!toListener && this.isSplit && this.#job?.written && payload.after?.at(-1)?.type === 'text') {
++      const { asSaid, written } = this.#job;
++      const prev = payload.after.at(-1).text;
++      if (prev.includes(`The job: ${moments.HEARD}`)) {
++        const updated = prev.replace(`The job: ${moments.HEARD}`, `The job: ${moments.HEARD_AND_WRITTEN(moments.inEnglish(asSaid, written))}`);
++        payload = { ...payload, after: [...payload.after.slice(0, -1), text(updated)] };
++      }
++    }
+     for (let tries = 0; tries < TRIES && !signal.aborted; tries += 1) {
+       try {
+-        return await this.ask(parts, signal);
++        return await ask(payload, signal);
+       } catch (error) {
+         if (!signal.aborted) this.note('error', { code: 'no_answer', message: error.message });
+       }
+--- a/apps/vlive/web/tasks/job/moment.mjs
++++ b/apps/vlive/web/tasks/job/moment.mjs
+@@ -14,6 +14,7 @@ import { countedBack, goesFromBottom, isAboutLack, isAboutRow, lacking } from '.
+ import { alike } from './spoken.mjs';
+ import { called, letterFor, marked } from './steps.mjs';
+ import { bare, isMarked } from './words.mjs';
++import { formatDomFacts } from './dom_check.mjs';
+ 
+ const MOST_STEPS = 20;
+ // A text with more words than this beside a name is something to read.
+@@ -240,6 +241,7 @@ export function moment({ job, written = '', spoken = true, past, controls, seen,
+     ...similar.map(([name, there]) => moments.soundsAlike(name, there)),
+     ...earlier.map(([name, there]) => moments.soundsAlike(name, there, true)),
+     ...(fixes.marks ? tiles(controls) : []),
++    ...(fixes.domCheck && written ? formatDomFacts({ job: written, controls, past }) : []),
+   ];
+ 
+   return moments.nextStep({
+--- a/apps/vlive/web/tasks/job/task.mjs
++++ b/apps/vlive/web/tasks/job/task.mjs
+@@ -298,6 +298,7 @@ export const job = {
+ 
+     // ---- 8. Experimental / unproven switches (off by default)
+     begin: false, // these notes as the first words of the model's own answer instead. More got worse than better with it
++    domCheck: false, // zero-model DOM-vs-job check and structured page location facts for split or bare workers
+     empty: false, // a smaller form of `sure`: only if nothing was done at all
+     met: false, // a note about a name that sounds like one on an earlier page. The check `spelled` alone is better
+     large: false, // a larger picture for a large page, not counted yet
+--- a/tests/apps/vlive_web_requests.txt
++++ b/tests/apps/vlive_web_requests.txt
+@@ -4140,6 +4140,11 @@ like job, scrolling to and fro, 6
+ + "continue_final_message": true,
+ + "add_generation_prompt": false
+ 
++## with “domCheck”, look 5, How many Large items are there?
++like look 5, How many Large items are there?
++@ 2:28 -0
+++       "- DOM locations: \"Large\" is not found on this page.",
++
+ ## with “met”, job, names that sound alike, 4
+ like job, names that sound alike, 4
+ @ 2:30 -0
+--- /dev/null
++++ b/tests/apps/vlive_web_split.mjs
+@@ -0,0 +1,252 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++import { question } from '../../apps/vlive/web/models/index.mjs';
++import { Agent as ListAgent } from '../../apps/vlive/web/runtime/list_loop.mjs';
++import { Session } from '../../apps/vlive/web/runtime/session.mjs';
++import { computer } from '../../apps/vlive/web/tasks/computer/task.mjs';
++import { domCheckStep, structuredPageFacts } from '../../apps/vlive/web/tasks/job/dom_check.mjs';
++import { Agent as JobAgent } from '../../apps/vlive/web/tasks/job/loop.mjs';
++import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
++
++const thing = (n, kind, name, more = {}) => ({
++  n,
++  tag: ' ABCDEF'[n],
++  id: n,
++  kind,
++  name,
++  of: '',
++  now: '',
++  value: '',
++  place: '',
++  out: '',
++  x: 100,
++  y: 60 * n,
++  w: 60,
++  h: 30,
++  ...more,
++});
++
++function makeScreen(controls) {
++  const took = [];
++  const screen = {
++    controls: [],
++    cells: [],
++    heard() {},
++    async look() {
++      screen.controls = controls;
++    },
++    async take(step) {
++      took.push(step);
++      return { over: false, result: 'the page changed: done' };
++    },
++    shown: () => 'data:shown',
++    cutOut: () => 'data:cut',
++    wholePage: () => 'data:page',
++    closeUp: () => 'data:close',
++    drawing: () => ({ url: 'data:d', look: Array(16).fill(1), placeOf: ([x, y]) => ({ x, y }) }),
++  };
++  return { screen, took };
++}
++
++test('split listener/worker routes audio only to listener and vision-only text steps to worker, even when written/shown switches are off', async () => {
++  const listenerCalls = [];
++  const workerCalls = [];
++  const { screen, took } = makeScreen([thing(1, 'button', 'Open menu')]);
++  const pcm = [new ArrayBuffer(640)];
++
++  let workerStep = 0;
++  const agent = new JobAgent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, written: false, shown: false, domCheck: true, check: false, finds: false, more: false, pairs: false, sure: false } },
++    note() {},
++    recorded: () => pcm,
++    isSplit: true,
++    ask: async (parts) => {
++      listenerCalls.push(parts);
++      return 'Click "Open menu" now.';
++    },
++    askWorker: async (parts) => {
++      workerCalls.push(parts);
++      workerStep += 1;
++      const built = question('Qwen/Qwen3.8-27B', parts, parts.sound ?? [], 16000);
++      const hasAudio = built.messages.some((m) => Array.isArray(m.content) && m.content.some((c) => c.type === 'input_audio'));
++      assert.equal(hasAudio, false, 'worker must NEVER receive input_audio in split mode');
++      return workerStep === 1 ? 'Clicking Open menu.\n{"do": "click", "on": "A"}' : 'Finished.\n{"do": "done"}';
++    },
++  });
++
++  await agent.said(false);
++  assert.ok(listenerCalls.length >= 1, 'listener must transcribe spoken job in split mode even when fixes.written is false');
++  assert.equal(workerCalls.length, 2);
++  assert.equal(workerCalls[0].silent, true);
++  assert.match(workerCalls[0].after.at(-1).text, /Click "Open menu" now/, 'worker must receive the listener transcript');
++  assert.match(workerCalls[0].after.at(-1).text, /DOM locations: "Open menu" is in sight/, 'fixes.domCheck embeds structuredPageFacts into bare worker prompt');
++  assert.equal(took.length, 1);
++  assert.equal(took[0].on, 1);
++});
++
++test('list_loop.mjs (computer and practice tasks) routes audio transcription to listener and screenshot planning to worker in split mode', async () => {
++  const listenerCalls = [];
++  const workerCalls = [];
++  const took = [];
++  const screen = {
++    prompt: '',
++    heard() {},
++    async controls() {
++      return [{ name: 'Calendar', kind: 'app' }];
++    },
++    async take(step) {
++      took.push(step);
++      return true;
++    },
++  };
++
++  const agent = new ListAgent({
++    screen,
++    task: computer,
++    screenshot: () => 'data:image/jpeg;base64,SCREEN',
++    note() {},
++    recorded: () => [new ArrayBuffer(640)],
++    isSplit: true,
++    ask: async (parts) => {
++      listenerCalls.push(parts);
++      const hasImage = [...(parts.before ?? []), ...(parts.after ?? [])].some((c) => c?.type === 'image_url');
++      assert.equal(hasImage, false, 'audio-only listener must NEVER receive screenshot images in list_loop split mode');
++      return 'Open Calendar';
++    },
++    askWorker: async (parts) => {
++      workerCalls.push(parts);
++      assert.equal(parts.silent, true, 'worker must receive silent: true (no raw audio)');
++      assert.ok((parts.after ?? []).some((c) => c?.text?.includes('Open Calendar')), 'worker must receive transcribed user request');
++      return '<tool_call>\n{"name": "steps", "arguments": {"heard": "Open Calendar", "wish": "open Calendar", "not_meant": "", "steps": [{"open": "Calendar"}], "others": []}}\n</tool_call>';
++    },
++  });
++
++  await agent.said(false);
++  assert.equal(listenerCalls.length, 1, 'listener called once to transcribe audio');
++  assert.equal(workerCalls.length, 1, 'worker called once with screenshot + text transcript');
++  assert.equal(took.length, 1, 'planned step executed on screen');
++});
++
++test('Stop and speech_started abort BOTH in-flight worker and listener requests immediately with zero late DOM actions', async () => {
++  const { screen, took } = makeScreen([thing(1, 'button', 'Submit')]);
++  let workerSignal = null;
++  let listenerSignal = null;
++
++  const agent1 = new JobAgent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, check: false, finds: false, more: false, pairs: false, sure: false } },
++    note() {},
++    recorded: () => [new ArrayBuffer(320)],
++    isSplit: true,
++    ask: async () => 'Click Submit',
++    askWorker: (_parts, signal) =>
++      new Promise((_resolve, reject) => {
++        workerSignal = signal;
++        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
++      }),
++  });
++
++  const p1 = agent1.typed('Click Submit');
++  await new Promise((r) => setTimeout(r, 20));
++  assert.ok(workerSignal && !workerSignal.aborted);
++  agent1.stop();
++  assert.equal(workerSignal.aborted, true, 'Stop must abort worker AbortSignal synchronously');
++  await p1;
++  assert.equal(took.length, 0);
++
++  const agent2 = new JobAgent({
++    screen,
++    task: { ...job, fixes: { ...job.fixes, check: false, finds: false, more: false, pairs: false, sure: false } },
++    note() {},
++    recorded: () => [new ArrayBuffer(320)],
++    isSplit: true,
++    send() {},
++    ask: (_parts, signal) =>
++      new Promise((_resolve, reject) => {
++        listenerSignal = signal;
++        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
++      }),
++    askWorker: async () => assert.fail('worker must not be called after listener abort'),
++  });
++
++  const p2 = agent2.said(false);
++  await new Promise((r) => setTimeout(r, 20));
++  assert.ok(listenerSignal && !listenerSignal.aborted);
++  agent2.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: 100 });
++  assert.equal(listenerSignal.aborted, true, 'speech_started must abort listener AbortSignal synchronously');
++  await p2;
++  assert.equal(took.length, 0);
++});
++
++test('Session routes split worker requests to dedicated worker URL and model without disturbing listener transport', async () => {
++  const OriginalFetch = globalThis.fetch;
++  const fetchedUrls = [];
++  try {
++    globalThis.fetch = async (url, init) => {
++      fetchedUrls.push({ url: String(url), body: JSON.parse(init.body) });
++      return {
++        ok: true,
++        async json() {
++          return { choices: [{ message: { content: 'Done.\n{"do":"done"}' } }] };
++        },
++      };
++    };
++
++    const { screen } = makeScreen([thing(1, 'button', 'OK')]);
++    const session = new Session({
++      run: { model: 'Qwen/Qwen3-ASR-1.7B', task: 'job' },
++      worker: { server: 'http://localhost:8092', model: 'Qwen/Qwen3.8-27B' },
++      task: { ...job, fixes: { ...job.fixes, check: false, finds: false, more: false, pairs: false, sure: false } },
++      screen,
++      inSidePanel: false,
++      screenshot: () => '',
++      note() {},
++      status() {},
++      idle() {},
++      isReplaced: () => false,
++      onEnd() {},
++    });
++
++    await session.agent.typed('Click OK');
++    assert.ok(fetchedUrls.some((f) => f.url.startsWith('http://localhost:8092/v1/chat/completions') && f.body.model === 'Qwen/Qwen3.8-27B'));
++  } finally {
++    globalThis.fetch = OriginalFetch;
++  }
++});
++
++test('domCheckStep catches not_asked, takes_back, premature Submit, wrong scroll, and stays silent on descriptive "similar to" jobs', () => {
++  const controls = [
++    thing(1, 'checkbox', 'Apples', { now: 'not checked', out: '' }),
++    thing(2, 'checkbox', 'Bananas', { now: 'checked', out: '' }),
++    thing(3, 'checkbox', 'Carrots', { now: 'not checked', out: '' }),
++    thing(4, 'button', 'Submit', { out: '' }),
++  ];
++  const jobText = 'Check Apples and Bananas, then click Submit.';
++
++  assert.equal(domCheckStep(jobText, controls, { do: 'click', on: 3 })?.why, 'not_asked');
++  assert.equal(domCheckStep(jobText, controls, { do: 'click', on: 2 })?.why, 'takes_back');
++  assert.equal(domCheckStep(jobText, controls, { do: 'click', on: 4 })?.why, 'not_done');
++  assert.equal(domCheckStep(jobText, controls, { do: 'click', on: 1 }), null);
++
++  const scrolledControls = [
++    thing(1, 'checkbox', 'Apples', { now: 'not checked', out: 'above' }),
++    thing(2, 'checkbox', 'Bananas', { now: 'checked', out: '' }),
++  ];
++  assert.equal(domCheckStep(jobText, scrolledControls, { do: 'scroll', dy: 200 })?.why, 'scrolls_away');
++  assert.equal(domCheckStep(jobText, scrolledControls, { do: 'scroll', dy: -200 }), null);
++
++  const synonymControls = [
++    thing(1, 'checkbox', 'Happy', { now: 'not checked' }),
++    thing(2, 'checkbox', 'Joyful', { now: 'not checked' }),
++    thing(3, 'button', 'Submit'),
++  ];
++  assert.equal(domCheckStep('Select words similar to happy and click Submit.', synonymControls, { do: 'click', on: 2 }), null);
++
++  const facts = structuredPageFacts({ job: 'Open "Apples" and click Submit', controls: scrolledControls });
++  assert.equal(facts.wanted[0].word, 'Apples');
++  assert.equal(facts.wanted[0].where, 'further up');
++});
