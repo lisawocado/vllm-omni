@@ -283,6 +283,23 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
   if (fixes.stateUndo && step.do === 'click' && target && ['checkbox', 'switch', 'item'].includes(target.kind) && !isMarked(target) && target.now !== 'on' && !` ${target.now ?? ''} `.includes(' on ')) {
     recordAgentToggleOn(job.past, said);
   }
+  if ((fixes.universalIntent || fixes.stateUndo) && target && (step.do === 'click' || step.do === 'type')) {
+    const line = job.typed || job.written || '';
+    const markDoneOpt = (name) => {
+      const b = bare(name);
+      if (!b) return;
+      const checked = (job.doneChecked ??= []);
+      for (let k = 1; k <= controls.length + 8; k++) {
+        const key = `${line}::opt:${k}:${b}`;
+        if (!checked.includes(key)) checked.push(key);
+      }
+    };
+    if (step.do === 'click' && (target.kind === 'checkbox' || target.kind === 'switch') && isMarked(target)) markDoneOpt(target.name);
+    const heads = new Set(controls.filter((c) => (c.kind === 'text' || c.kind === 'page') && bare(c.name)).map((c) => bare(c.name)));
+    for (const sw of controls) {
+      if (sw !== target && sw.n && (sw.kind === 'checkbox' || sw.kind === 'switch') && !isMarked(sw) && heads.has(bare(sw.name))) markDoneOpt(sw.name);
+    }
+  }
   if (!fixes.universalIntent) return guardCommit(ctx, job, step, target, signal);
   if (step.do === 'key' && String(step.key ?? '').toLowerCase() === 'backspace' && !isTyping(controls) && !controls.some(isMarked)) {
     return null;
@@ -332,7 +349,8 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
   }
   const verifiedNonCommit = Boolean(u?.explicitRisk && (u.risk === 'safe_ui' || u.risk === 'cart_or_draft') && !target?.leaves);
   if (verifiedNonCommit) return null;
-  const held = await guardCommit(ctx, job, step, target, signal);
+  const authCtx = u?.turnIntent && u?.explicitRisk && !job.declinedButtons?.size ? { ...ctx, fixes: { ...fixes, unasked: false, leaves: false, strictSend: false } } : ctx;
+  const held = await guardCommit(authCtx, job, step, target, signal);
   if (!held && fixes.stateUndo && u?.risk === 'irreversible_commit' && !fixes.asks) job.commitConsumed = true;
   return held || (u?.needsConfirm && fixes.asks ? { asks: makeQuestion(u.control, false) } : null);
 }

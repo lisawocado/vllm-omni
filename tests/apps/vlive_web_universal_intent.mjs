@@ -493,7 +493,7 @@ test('Cluster D (office.same_for_april) & pan-script commit/delete/confirm flow 
   assert.ok(startedJob?.typed.includes('[Prior completed request: "Under travel, put 450 for March."] April needs the same.'));
 });
 
-test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader excludes decorative SVGs from kind=drawing', () => {
+test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader excludes decorative SVGs from kind=drawing', async () => {
   const photoRow3 = { n: 21, id: 21, tag: 'U', kind: 'checkbox', name: '选择 湖边日出.jpg', of: 'row "3"', now: 'on', asks: false };
   const turnIntent = {
     turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
@@ -557,4 +557,27 @@ test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader e
     mk('drawing', 'canvas', { 'aria-label': 'Sketch' }, 'Sketch'),
   ]);
   assert.deepEqual([...chosen].map((c) => c.name), ['Floor Plan', 'Sketch']);
+
+  // 3. Compact bullet prompts: TurnIntent PRECEDENCE + authorized_delete, ControlRisk "清空回收站" in safe_ui, and turn-OFF doneChecked guard
+  const tiText = buildTurnIntentRequest('麻烦你清一下回收站').after[0].text;
+  assert.ok(tiText.includes('- PRECEDENCE:') && tiText.includes('authorized_delete=true'), 'TurnIntent must include multi-clause PRECEDENCE and authorized_delete rule');
+  const crText = buildControlRiskRequest({ kind: 'button', name: '清空回收站' }, '文件管理').after[0].text;
+  assert.ok(crText.includes('- "safe_ui":') && crText.includes('"清空回收站"') && !crText.includes('without opens_dialog=true'), 'ControlRisk must classify 清空回收站 dialog opener under safe_ui without gating on opens_dialog');
+
+  const autoplaySw = { n: 19, id: 19, tag: 'S', kind: 'checkbox', name: '自动播放下一节', now: 'marked', asks: false, x: 1100, y: 150, w: 40, h: 24 };
+  const turnOffJob = {
+    typed: '关闭自动播放下一节', written: '关闭自动播放下一节', inEnglish: '',
+    turnIntent: {
+      turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
+      authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields', requirements: ['自动播放下一节'],
+    },
+    past: [], since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
+  };
+  const turnOffCtx = {
+    screen: { layout: 1, controls: Array.from({ length: 20 }, (_, i) => (i === 18 ? autoplaySw : { n: i + 1, id: i + 1, kind: 'button', name: `B${i}` })) },
+    fixes: { ...job.fixes, universalIntent: true, stateUndo: true },
+    note() {}, put: async () => JSON.stringify({ risk: 'safe_ui' }), asSeen: (x) => x, namesOn: () => [],
+  };
+  await heldStep(turnOffCtx, turnOffJob, { do: 'click', on: 19 }, 'click checkbox "自动播放下一节"', new AbortController().signal);
+  assert.ok(turnOffJob.doneChecked?.includes('关闭自动播放下一节::opt:19:自动播放下一节') && turnOffJob.doneChecked?.includes('关闭自动播放下一节::opt:15:自动播放下一节'), 'Turning OFF a marked switch must pre-mark doneChecked across popup index shifts');
 });

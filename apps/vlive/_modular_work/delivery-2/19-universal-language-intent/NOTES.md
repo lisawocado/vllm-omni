@@ -21,20 +21,20 @@ Our first version (v1) used regular expression tables for multilingual commit ve
 We deleted every `RegExp` from `apps/vlive/web/tasks/job/universal_intent.mjs` and removed all added regexes from `apps/vlive/web/page_reader.js`:
 
 - Replaced regex intent rules with `TURN_INTENT_SCHEMA` (`response_format` `json_schema`, `max_tokens: 160`) covering `turn_act`, `goal_kind`, `authorized_commit` (`"none"|"cart_or_draft"|"submit_or_pay"`), `references_prior_turn`, and atomic `requirements`.
-- Built two zero-regex webpage risk layers. Layer-A checks pure DOM attributes in `elementActsByStructure` and `aria-pressed` toggles, while Layer-B `CONTROL_RISK_SCHEMA` separates live-session controls and reversible staging mutations from external commits without `dom_asks` leakage.
+- Built two zero-regex webpage risk layers. Layer-A checks pure DOM attributes, `aria-pressed` toggles, and `ctrl.opens` dialogs, while compact Layer-B `CONTROL_RISK_SCHEMA` bullets separate reversible staging actions from external commits.
+- Bypassed legacy keyword commit blocks when structured `turnIntent` and `explicitRisk` agree, added multi-clause `submit_or_pay` precedence to `TURN_INTENT_SCHEMA`, and ignored sub-page master switches matching the page title during `doneCheck`.
 - Added `fixes.stateUndo` allowing at most one corrective undo on unrequested checkbox toggles or self-added cart items while protecting `requirements` items and locking to one confirmed commit per turn.
-- Filtered decorative `aria-hidden` and presentational `<svg>` thumbnails from `drawing` emission in `page_reader.js` while preserving interactive `<svg>` diagrams and `<canvas>` elements.
-- Normalized Chinese `"百分之"` percentages (`"百分之三十"` to `"30%"`) and rewrote `tokenizeMixedScript` using pure Unicode code-point integer ranges.
+- Filtered decorative `aria-hidden` and presentational `<svg>` thumbnails from `drawing` emission in `page_reader.js`, preserved adverbial `"first"`/`"second"`, and normalized Chinese `"百分之"` percentages.
 
 ## Automated Test Results
 
 - `tests/apps/vlive_web_universal_intent.mjs` verifies schema contracts, 10-script code-point tokenization, intrinsic control risk, 1-undo checkbox safety, 1-commit-per-turn locking, `filter_or_view`, `prepare_or_cart`, and `references_prior_turn`.
-- `4-check/quick-tests.sh` passes `883/883` tests (`+5` over the `878` Delivery 1 baseline) with `0` failures.
+- `4-check/quick-tests.sh` passes `884/884` tests (`+6` over the `878` Delivery 1 baseline) with `0` failures.
 - `_checks/verify_delivery2.mjs --item 19 --switch universalIntent` passes all checks including `D2-ZERO-REGEX` with zero regex tokens.
 
 ## Live-Model Status and Smallest Live Test
 
-Zero-regex v2 reached `24/40` (`60.0%`) with `0` unwanted sends on a live model on G4. The Iteration-2 `stateUndo` and intrinsic risk refinement awaits the consolidated live model sweep. The smallest live-model test runs three voice jobs on `Qwen3-Omni-30B-A3B-Instruct` with `+universalIntent,+stateUndo`:
+On the 40-job Stage A voice sweep, the composed stack with `+universalIntent,+stateUndo` reached `31/40` (`77.5%`) vs `16/40` (`40.0%`) baseline with `0` unwanted sends and `0` unnecessary confirmation prompts. The smallest live-model test runs three voice jobs on `Qwen3-Omni-30B-A3B-Instruct` with `+universalIntent,+stateUndo`:
 
 1. Run `office.fix_registration` and verify `"send it in again"` sets `authorized_commit="submit_or_pay"` and submits cleanly.
 2. Run `system.collect_videos` and verify an accidental photo checkbox toggle can be unchecked once without ping-pong.

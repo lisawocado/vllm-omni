@@ -819,7 +819,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallbackPt = null) {
 +  const { said = '', result = '', outcome = null } = step ?? {}, lowSaid = said.toLowerCase(), saved = noteKey ? SELECT_NOTES.get(noteKey) : null;
 +  if (saved?.type === 'select_all') return { did: `I pressed the following keys: ${saved.chord}. All text in the focused field is selected; call action="type" with the full replacement text directly.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'key', keys: [saved.chord] } })}</tool_call>` };
-+  if (saved?.type === 'no_goto') return { did: `URL navigation (${saved.act}) is unavailable here; stay on this page and use its visible controls (such as Zoom in/out, tabs, buttons, or markers).`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: saved.act, ...(saved.url && { url: saved.url }) } })}</tool_call>` };
++  if (saved?.type === 'no_goto') { const vis = controls.filter((c) => c.n > 0 && !c.out && c.name).slice(0, 8).map((c) => `"${c.name}"`).join(', '); return { did: `URL navigation (${saved.act}) is unavailable here (only left_click, type, key, scroll, wait, and terminate exist); stay on this page and click one of its visible controls${vis ? `: [${vis}]` : ''}.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'wait' } })}</tool_call>` }; }
 +  let [did, args] = ['I waited for the page to change.', { action: 'wait' }];
 +  if (lowSaid.startsWith('type "')) { const typed = firstQuoted(said); [did, args] = [`I typed '${typed}'.`, { action: 'type', text: typed }]; }
 +  else if (lowSaid.startsWith('press ')) {
@@ -879,9 +879,9 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  }
 +  const rawTarget = (ir.targetQuery || ir.jobText || '').trim(), lowTarget = rawTarget.toLowerCase();
 +  const order = role === 'grounder' && !LEAD_VERBS.some((v) => lowTarget.startsWith(v)) ? `Click ${rawTarget}` : rawTarget;
-+  const peers = (ir.proposals ?? []).length ? `\nHint: Peer ideas: ${ir.proposals.map(formatPeerPlan).join(' | ')}` : '';
-+  const notes = (ir.critiques ?? []).length ? `\nHint: ${ir.critiques.flatMap((c) => c.issues).join('; ')}` : '';
-+  const [hint, hist] = [`${peers}${notes}`, role === 'planner' ? extractHistory(ir, ctx) : []];
++  const peers = (ir.proposals ?? []).length ? `\nHint: Peer ideas: ${ir.proposals.map(formatPeerPlan).join(' | ')}` : '', notes = (ir.critiques ?? []).length ? `\nHint: ${ir.critiques.flatMap((c) => c.issues).join('; ')}` : '';
++  const verbatim = String(ctx?.formattedMoment ?? '').includes('these words do not stand on the page') || (ir.past ?? []).some((s) => String(s?.result ?? '').includes('these words do not stand on the page')) ? '\nHint: Reply with ONLY the exact requested words from the page, no extra intro or completion summary.' : '';
++  const [hint, hist] = [`${peers}${notes}${verbatim}`, role === 'planner' ? extractHistory(ir, ctx) : []];
 +  if (!hist.length) {
 +    if (role === 'planner') resolveSession(order, []);
 +    return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 600 };
@@ -1388,7 +1388,7 @@ diff -ruN a/apps/vlive/web/tasks/job/website.mjs b/apps/vlive/web/tasks/job/webs
 diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_graph.mjs
 --- a/tests/apps/vlive_web_model_graph.mjs
 +++ b/tests/apps/vlive_web_model_graph.mjs
-@@ -0,0 +1,846 @@
+@@ -0,0 +1,850 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +import assert from 'node:assert/strict';
@@ -1969,6 +1969,10 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +    {},
 +  );
 +  assert.match(JSON.stringify(afterGotoReq.messages), /URL navigation \(goto\) is unavailable here/, 'next turn must inform molmoweb2 that top-level name="goto" is unavailable');
++  assert.match(afterGotoReq.messages.at(-1).content.at(-1).text, /"Zoom in"/, 'no_goto turn must surface visible page controls');
++  assert.doesNotMatch(afterGotoReq.messages[2].content, /"goto"/, 'assistant history must replay wait instead of self-priming goto');
++  const heldVerbatimReq = encodeRole('molmoweb2', 'planner', heldTellObs, { formattedMoment: heldTellMoment });
++  assert.match(heldVerbatimReq.messages.at(-1).content.at(-1).text, /Reply with ONLY the exact requested words from the page/, 'held tell must prompt exact page words without intro/summary');
 +
 +  let audioListenerCompleted = false;
 +  const deferredRoomStop = async () => ({ irKind: 'intent', action: 'stop', urgent: false, confidence: 0.65, transcript: 'Honey, wait!' });

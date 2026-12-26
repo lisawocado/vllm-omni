@@ -233,7 +233,7 @@ function parseAtCoords(said) {
 function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallbackPt = null) {
   const { said = '', result = '', outcome = null } = step ?? {}, lowSaid = said.toLowerCase(), saved = noteKey ? SELECT_NOTES.get(noteKey) : null;
   if (saved?.type === 'select_all') return { did: `I pressed the following keys: ${saved.chord}. All text in the focused field is selected; call action="type" with the full replacement text directly.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'key', keys: [saved.chord] } })}</tool_call>` };
-  if (saved?.type === 'no_goto') return { did: `URL navigation (${saved.act}) is unavailable here; stay on this page and use its visible controls (such as Zoom in/out, tabs, buttons, or markers).`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: saved.act, ...(saved.url && { url: saved.url }) } })}</tool_call>` };
+  if (saved?.type === 'no_goto') { const vis = controls.filter((c) => c.n > 0 && !c.out && c.name).slice(0, 8).map((c) => `"${c.name}"`).join(', '); return { did: `URL navigation (${saved.act}) is unavailable here (only left_click, type, key, scroll, wait, and terminate exist); stay on this page and click one of its visible controls${vis ? `: [${vis}]` : ''}.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'wait' } })}</tool_call>` }; }
   let [did, args] = ['I waited for the page to change.', { action: 'wait' }];
   if (lowSaid.startsWith('type "')) { const typed = firstQuoted(said); [did, args] = [`I typed '${typed}'.`, { action: 'type', text: typed }]; }
   else if (lowSaid.startsWith('press ')) {

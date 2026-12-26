@@ -578,6 +578,8 @@ test('N=2 cross-dialect planners collaborate via iterate (propose_critique & deb
     {},
   );
   assert.match(JSON.stringify(afterGotoReq.messages), /URL navigation \(goto\) is unavailable here/, 'next turn must inform molmoweb2 that top-level name="goto" is unavailable');
+  assert.match(afterGotoReq.messages.at(-1).content.at(-1).text, /"Zoom in"/, 'no_goto turn must surface visible page controls');
+  assert.doesNotMatch(afterGotoReq.messages[2].content, /"goto"/, 'assistant history must replay wait instead of self-priming goto');
 
   let audioListenerCompleted = false;
   const deferredRoomStop = async () => ({ irKind: 'intent', action: 'stop', urgent: false, confidence: 0.65, transcript: 'Honey, wait!' });
