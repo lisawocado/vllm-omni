@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// What the words alone tell about a sentence that is said while a job is there. What it means is asked in words/qwen_omni/talk.mjs.
+// What the words alone tell about a sentence that is said while a job is there. What it means is asked in models/ talk.
 
 import { goesOn } from '../../lib/text.mjs';
 import { unquoted, withoutShortForms } from './words.mjs';
@@ -10,7 +10,10 @@ export { goesOn };
 
 // Whether a job breaks off before the words that it is about, such as “Reply to my sister that” or “Write to Ann.” What comes
 // next sounds like words for her, but it is the text.
-export const isUnfinished = (job) => WITHOUT_TEXT.some((one) => one.test(withoutShortForms(job)));
+import { isIncompleteClause, speakerGate } from '../../runtime/speaker_gate.mjs';
+
+export const isUnfinished = (job, patient = speakerGate.mode === 'patient') =>
+  WITHOUT_TEXT.some((one) => one.test(withoutShortForms(job))) || (Boolean(patient) && isIncompleteClause(job));
 const WITHOUT_TEXT = [
   /\b(?:that|say|says|saying|with|and|or|but|to|for|of|the|a|an|my|his|her|their|if|whether)[\s.,:…]*$/i,
   /^(?:please )?(?:write|reply|respond|answer|text|tell|ask)(?: back)?(?: to| in| on)?(?: [^\s.]+){1,3}[\s.,:…]*$/i,

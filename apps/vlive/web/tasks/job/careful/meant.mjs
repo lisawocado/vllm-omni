@@ -7,11 +7,13 @@
 // the same step taken again goes through.
 import { TAKES_BACK, wantsTwice } from './index.mjs';
 import { isAboutPlace } from '../map/order.mjs';
+import { earlyTellRedirect } from '../navigate.mjs';
 import { placeOf } from '../replies.mjs';
 import { called, told } from '../steps.mjs';
 import { bare, contentOf } from '../words.mjs';
 import { quoted } from '../../../lib/text.mjs';
 import { reply } from '../../../models/index.mjs';
+import { isStateUndoActive } from '../universal_intent.mjs';
 
 const CJK = /[\u3040-\u30ff\u3400-\u9fff]/u;
 const SMALL = new Set(
@@ -209,7 +211,8 @@ export function cameInstead(step, controls, past, job = '') {
   const other = old.findIndex((word, index) => word !== now[index]);
   const isPair = old.length >= 3 && old.length === now.length && other >= 0 && !/\d/.test(old[other] + now[other]) && (other > 0 || (SWITCHES.test(old[0]) && SWITCHES.test(now[0]))) && old.every((word, index) => index === other || word === now[index]);
   if (!isTurned && !isForm && !isPair) return undefined;
-  return { isTurned, why: reply.cameInstead(target.name, before, isTurned) };
+  const noHijack = isStateUndoActive(past);
+  return { isTurned: noHijack ? false : isTurned, stateUndoHold: noHijack && isTurned, why: reply.cameInstead(target.name, before, isTurned) };
 }
 
 const SHOWS_WORKED = /[✓✔☑]|(?<!\p{L})(?:thank\p{L}*|added|saved|sent|booked|reserved|planned|confirmed|done|gespeichert|gebucht|gesendet|danke|merci|ajoutée?|enregistrée?|réservée?|gracias|guardad[oa]|enviad[oa]|añadid[oa])(?!\p{L})|已|成功|完成/iu;
@@ -259,4 +262,9 @@ export function inWords(answer, controls, fixes) {
   const some = controls.filter((one) => one.n && (into ? called(one) === into : told({ do: 'click', on: one.n }, controls, fixes) === words));
   if (some.length !== 1) return null;
   return into ? { do: 'type', on: some[0].n, text, why } : { do: 'click', on: some[0].n, why };
+}
+
+export function tellRedirectFor(jobText, controls, past, toldText) {
+  const hit = earlyTellRedirect(jobText, controls, past, toldText);
+  return hit ? reply.openFirstToRead(hit.letter, hit.label) : '';
 }

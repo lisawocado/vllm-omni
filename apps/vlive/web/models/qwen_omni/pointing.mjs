@@ -83,8 +83,8 @@ export const pointing = {
     if (last?.colour) before = `The last request, already done: ${last.times ? clicks(last.times) : 'clicks'} on the ${last.colour} square.`;
     return `${before}\nWhat the user says now: `;
   },
-  read(text) {
-    const { heard, wish } = parseCall(text, 'sentence');
+  read(text, parse = parseCall) {
+    const { heard, wish } = parse(text, 'sentence');
     return Object.keys(WISHES).includes(wish) ? { heard, wish } : {};
   },
 };

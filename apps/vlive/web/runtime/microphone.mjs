@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { SAMPLE_RATE } from '../lib/protocol.mjs';
+import { speakerGate } from './speaker_gate.mjs';
 
 // What the browser calls it when there is no microphone to be had, and what to do then.
 export const NO_MICROPHONE = {
@@ -45,7 +46,7 @@ export class Microphone {
     await this.#audio.audioWorklet.addModule('mic_worklet.mjs');
     if (this.#closed) return;
     const capture = new AudioWorkletNode(this.#audio, 'mic-capture');
-    capture.port.onmessage = ({ data }) => this.onSound(data);
+    capture.port.onmessage = ({ data }) => this.onSound(speakerGate.processFrame(data));
     this.#audio.createMediaStreamSource(this.#media).connect(capture).connect(this.#audio.destination);
   }
 

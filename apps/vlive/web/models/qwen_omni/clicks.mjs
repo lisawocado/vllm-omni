@@ -108,9 +108,11 @@ export const clicking = {
   answers:
     '<tool_call>\\n\\{"name": "request", "arguments": \\{"kind": "' +
     `((${WITHOUT_A_NUMBER.join('|')})"|number_of_clicks_request", "times": [1-9][0-9]{0,2})\\}\\}\\n</tool_call>`,
-  read(text) {
-    if (!new RegExp(`^${clicking.answers}$`).test(text ?? '')) return { kind: 'unclear' };
-    const { kind, times } = parseCall(text, 'request');
+  read(text, parse = parseCall) {
+    if (parse === parseCall && !new RegExp(`^${clicking.answers}$`).test(text ?? '')) return { kind: 'unclear' };
+    const { kind, times } = parse(text, 'request');
+    if (!Object.hasOwn(KINDS, kind ?? '')) return { kind: 'unclear' };
+    if (kind === 'number_of_clicks_request' && !(Number.isInteger(times) && times > 0)) return { kind: 'unclear' };
     return { ...KINDS[kind], ...(times && { times }) };
   },
 };

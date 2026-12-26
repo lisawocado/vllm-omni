@@ -42,6 +42,22 @@ export class Agent extends Listening {
   #before = null;
   #request = null;
 
+  get standing() {
+    const req = this.#request;
+    if (!req) return null;
+    return {
+      job: req.heard,
+      state: req.isStopped ? 'stopped' : req.ending ? 'halted' : 'done',
+      ending: req.ending,
+      question: '',
+      answer: '',
+      steps: req.done.map(({ does }) => `${does} (the page changed)`),
+      pressed: [],
+      submitted: [],
+      waited: false,
+    };
+  }
+
   endingOf({ code, message }) {
     return FATAL_ERRORS[code] ?? message;
   }
@@ -78,8 +94,17 @@ export class Agent extends Listening {
   // Returns null when no answer came that can be used. The log then says why.
   async #put({ question, read }, about, signal) {
     const asked = question(about);
+    const toWorker = this.isSplit && !asked.sound;
+    const ask = toWorker ? (this.askWorker ?? this.ask) : this.ask;
+    const payload = toWorker
+      ? {
+          ...asked,
+          silent: true,
+          ...(about.heard && { after: [...(asked.after ?? []), { type: 'text', text: `The user says: "${about.heard}"` }] }),
+        }
+      : asked;
     try {
-      return read(await this.ask(asked, signal), about);
+      return read(await ask(payload, signal), about);
     } catch (error) {
       if (!signal.aborted) this.note('wish', { error: error.message });
       return null;
@@ -108,15 +133,19 @@ export class Agent extends Listening {
     let [follow, wished, missed] = ['', '', ''];
     const told = [];
     const tell = (...more) => [...told, ...more].join(' ');
+    if (this.isSplit && !request.heard && request.sound.length) {
+      request.heard = (await this.#put(written, { sound: request.sound }, signal)) ?? '';
+      if (signal.aborted) return '';
+    }
     for (let asked = 1; asked <= MOST_QUESTIONS; asked += 1) {
       const controls = await screen.controls();
-      const about = { controls, screenshot, done: request.done, before: this.#before, missed, follow };
+      const about = { controls, screenshot, done: request.done, before: this.#before, missed, follow, heard: request.heard };
       const list = await this.#put(task.list, about, signal);
       if (!list) return NOT_UNDERSTOOD;
       const { heard, wish, steps, ending } = list;
       if (ending && !told.includes(ending)) told.push(ending);
       this.note('wish', list);
-      request.heard = heard;
+      request.heard = heard || request.heard;
       if (!steps.length && !told.length && (asked === 1 || missed || follow)) {
         const isOver = follow ? !NEEDS_A_STEP.test(wished) : NOTHING.test(wish);
         if (missed || isOver) {

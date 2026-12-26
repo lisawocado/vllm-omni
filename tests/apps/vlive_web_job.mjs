@@ -25,6 +25,7 @@ const NONE = Object.fromEntries(Object.keys(job.fixes).map((name) => [name, fals
 const PROVEN = {
   ...job.fixes,
   sure: false,
+  strictSend: false,
   empty: true,
   twice: false,
   submit: false,
@@ -33,6 +34,7 @@ const PROVEN = {
   unasked: false,
   asks: false,
   talk: false,
+  navigateFirst: false,
   tongue: false,
   tell: false,
   large: false,
@@ -41,6 +43,7 @@ const PROVEN = {
   more: false,
   almost: false,
   pairs: false,
+  doneCheck: false,
 };
 
 // What is on a page, from top to bottom: [kind, name, more]. What can be used gets the next letter.

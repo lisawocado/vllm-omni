@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Everything that touches the practice page in a real tab is in this file. website.mjs is for every other page.
+import { Mv3Tab } from '../../lib/mv3_tab.mjs';
 
 // The pages that the model may use, and the names of what it may use there. Everything else on them is the user's.
 const PRACTICE = ['Friday', 'Saturday', 'Sunday', 'Food to bring', 'Add'];
@@ -14,40 +15,28 @@ const WRONG_PAGE = 'This works only on the practice page of the demo. Open it an
 
 const namesOn = (url) => PAGES.get(url?.split(/[?#]/)[0]);
 
-export class ChromeTab {
-  #listeners = [];
-
-  constructor(id) {
-    this.id = id;
-  }
-
+export class ChromeTab extends Mv3Tab {
   async open(onEnd) {
     await this.#check();
-    this.#listen(chrome.runtime.onMessage, (message, sender) => {
-      if (sender.tab?.id === this.id && message === 'stop') onEnd('Stopped');
-    });
-    this.#listen(chrome.tabs.onUpdated, (id, change) => {
+    this.watchBase(onEnd);
+    this.listen(chrome.tabs.onUpdated, (id, change) => {
       if (id === this.id && change.status === 'loading') onEnd('The page was left or loaded again. Press Start to go on.');
     });
-    this.#listen(chrome.tabs.onRemoved, (id) => id === this.id && onEnd('The tab was closed.'));
-    this.#listen(chrome.tabs.onActivated, ({ tabId, windowId }) => {
-      if (windowId === this.windowId && tabId !== this.id) onEnd('Another tab is in front now. Press Start to go on.');
-    });
-    await this.#run(switchOn);
+    await this.runFunc(switchOn);
     await chrome.action.setBadgeText({ tabId: this.id, text: 'ON' });
   }
 
   close() {
-    for (const [event, listener] of this.#listeners.splice(0)) event.removeListener(listener);
+    this.clearListeners();
     // The tab may already be gone or on another page. Then there is nothing left to switch off.
-    this.#run(switchOff).catch(() => {});
-    chrome.action.setBadgeText({ tabId: this.id, text: '' }).catch(() => {});
+    this.runFunc(switchOff).catch(() => {});
+    this.setBadge('');
   }
 
   // Everything that can be used on the visible part of the page. What is not known to be harmless only the user may press.
   async controls() {
     await this.#check();
-    const controls = await this.#run(readControls);
+    const controls = await this.runFunc(readControls);
     return controls.map((control) => ({ ...control, harmless: this.names.includes(control.name) }));
   }
 
@@ -55,7 +44,7 @@ export class ChromeTab {
   async act(name, text) {
     await this.#check();
     if (!this.names.includes(name)) return `Press “${name}” in the tab yourself if you want that.`;
-    const refused = await this.#run(applyStep, name, text, Date.now() + STEP_LIMIT_MS);
+    const refused = await this.runFunc(applyStep, name, text, Date.now() + STEP_LIMIT_MS);
     return refused && `“${name}” was not used: ${refused}.`;
   }
 
@@ -74,16 +63,6 @@ export class ChromeTab {
     if (!this.names) throw new Error(WRONG_PAGE);
     if (!active) throw new Error('The practice page is not in front.');
     this.windowId = windowId;
-  }
-
-  async #run(func, ...args) {
-    const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: this.id }, func, args });
-    return result;
-  }
-
-  #listen(event, listener) {
-    event.addListener(listener);
-    this.#listeners.push([event, listener]);
   }
 }
 

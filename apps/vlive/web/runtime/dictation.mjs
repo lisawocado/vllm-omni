@@ -145,6 +145,11 @@ class Dictation {
     this.#agent = this.#fresh();
   }
 
+  get standing() {
+    if (this.#language) return { state: 'dictation', ending: '', steps: [], pressed: [], submitted: [] };
+    return this.#agent.standing ?? null;
+  }
+
   stop() {
     this.#language = '';
     this.#session.abort();

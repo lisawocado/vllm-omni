@@ -4,6 +4,7 @@
 // What the model is told at every step of a browser job, after the recording and the picture: the job, the steps so far, the list of the
 // page, how far it goes on and what the page has checked. What belongs in there is decided by job_moment.mjs.
 import { quoted } from '../../lib/text.mjs';
+export { dragZoomRule, liveWatchRule } from './rules.mjs';
 
 const joined = (names, word) => names.map(quoted).join(` ${word} `);
 const them = ({ length }) => (length > 1 ? 'them' : 'it');
@@ -13,7 +14,19 @@ const are = ({ length }) => (length > 1 ? 'are' : 'is');
 // The job line when the job was spoken.
 export const HEARD = 'what the person says in the recording';
 export const inEnglish = (asSaid, written) => (asSaid === written ? written : `${asSaid} In English: ${written}`);
+const cleanQuote = (words) => String(words ?? '').replaceAll('"', "'");
 export const HEARD_AND_WRITTEN = (written) => `${HEARD}. Written down from it, where a name may be spelled differently: ${written}`;
+export const HEARD_SHORT = (asSaid, written = asSaid) =>
+  asSaid === written
+    ? `what the person asks for in the recording: "${cleanQuote(asSaid)}" (a name may be spelled differently)`
+    : `what the person asks for in the recording: "${cleanQuote(asSaid)}" (in English: "${cleanQuote(written)}"; a name may be spelled differently)`;
+export function unpackHeardWritten(jobLine, written) {
+  const prefix = HEARD_AND_WRITTEN('');
+  if (!written || !String(jobLine ?? '').startsWith(prefix)) return '';
+  const said = jobLine.slice(prefix.length);
+  const suffix = ` In English: ${written}`;
+  return said === written ? written : said.endsWith(suffix) ? said.slice(0, -suffix.length) : said;
+}
 export const HEARD_AND_CHANGED = (written) =>
   `${HEARD}, first the job and then what they changed. The job as it is now, where a name may be spelled differently: ${written}`;
 // What stands for a job that the model could not write down.
@@ -105,3 +118,6 @@ export function begun(facts, past) {
   const words = [...stuck, ...facts];
   return words.length ? `${words.join(' ')} So` : '';
 }
+
+// Round 4 live-translator assistant prefix: states the job (with inner quotes sanitized) and paraphrases the page message before acting.
+export const saysFirstPrefix = (jobLine) => `The job is "${String(jobLine ?? '').replaceAll('"', "'")}", and the page says that `;

@@ -26,5 +26,10 @@ export const type = (text, what) => `type ${quoted(text)} into ${what}`;
 export const WAIT = 'wait';
 export const scroll = (isUp, what) => `scroll ${isUp ? 'up' : 'down'} in ${what}`;
 export const press = (key) => `press ${key}`;
+export const drag = (what, to, value) =>
+  value !== undefined
+    ? `drag ${what} to ${value}`
+    : `drag ${what} to ${Array.isArray(to) ? `${Math.round(to[0])},${Math.round(to[1])}` : to}`;
+export const zoom = (direction, what) => `zoom ${direction} on ${what}`;
 export const tell = (text) => `tell the person ${quoted(text)}`;
 export const DONE = 'say that the job is done';

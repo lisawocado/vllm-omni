@@ -2,10 +2,12 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { HEIGHT, WIDTH } from './lib/canvas.mjs';
+import { listModels, selectModel } from './models/index.mjs';
 import { Session } from './runtime/session.mjs';
 import { attachTab, TASKS } from './tasks/registry.mjs';
 
 const tabId = globalThis.chrome?.sidePanel && Number(new URLSearchParams(location.search).get('tab'));
+import { resolveTopology } from './runtime/model_graph.mjs';
 const NOUNS = { click: 'click', type_text: 'text' };
 const OUTCOMES = {
   empty: ({ kind }) => `${kind === 'click' ? 'clicked' : 'typed'}, but nothing changed`,
@@ -29,6 +31,10 @@ const STOPPED = 'I heard a stop. Say “go on” or what to change';
 const byId = (id) => document.getElementById(id);
 const canvas = byId('screen');
 const context = canvas.getContext('2d');
+if (byId('phrasebook')) {
+  for (const { id, label } of listModels()) byId('phrasebook').add(new Option(label, id));
+  byId('phrasebook').addEventListener('change', () => byId('phrasebook').value && selectModel(byId('phrasebook').value));
+}
 let task;
 let screen;
 let pointer;
@@ -47,10 +53,45 @@ if (tabId) {
 }
 showTask();
 
+function wireFixesInput() {
+  const input = byId('fixes-spec');
+  if (!input || wireFixesInput.wired === input) return;
+  wireFixesInput.wired = input;
+  try {
+    if (!input.value) input.value = globalThis.localStorage?.getItem('vlive.fixes') ?? '';
+  } catch {}
+  input.addEventListener?.('change', () => {
+    const spec = input.value.trim();
+    try {
+      if (task?.withFixes) {
+        const resolved = task.resolveFixes(TASKS[byId('task').value].fixes, { storageSpec: '', inputSpec: spec });
+        try {
+          if (spec) globalThis.localStorage?.setItem('vlive.fixes', spec);
+          else globalThis.localStorage?.removeItem('vlive.fixes');
+        } catch {}
+        task = { ...task, fixes: resolved };
+        screen?.setFixes?.(resolved);
+        session?.setFixes?.(resolved);
+      }
+    } catch (error) {
+      addLine('Page', error.message);
+    }
+  });
+}
+
 function showTask() {
-  task = TASKS[byId('task').value];
+  const base = TASKS[byId('task').value];
+  wireFixesInput();
+  let resolvedFixes = base.fixes;
+  try {
+    if (base.resolveFixes) resolvedFixes = base.resolveFixes(base.fixes);
+  } catch (error) {
+    addLine('Page', error.message);
+  }
+  task = resolvedFixes ? { ...base, fixes: resolvedFixes } : base;
   const made = new task.Screen({
     tabId,
+    fixes: task.fixes,
     onMoved: () => made === screen && screenMoved(),
     onEnd: (reason) => made === screen && session?.end(reason),
   });
@@ -63,6 +104,7 @@ function showTask() {
   byId('hint').textContent = task.hint;
   byId('names').disabled = !task.asksRecallAgain;
   byId('pacing').hidden = !task.automatic;
+  if (byId('fixes-box')) byId('fixes-box').hidden = !base.fixes;
   byId('dictating').hidden = !task.dictation;
   byId('typing').hidden = !task.typed;
   byId('marker').hidden = true;
@@ -73,6 +115,8 @@ function clearLog() {
   changedAt = null;
   byId('marker').hidden = true;
   byId('log').replaceChildren();
+  const words = byId('words');
+  if (words) words.textContent = '';
 }
 
 function status(text) {
@@ -112,6 +156,11 @@ function note(kind, fields = {}) {
   else if (kind === 'filled') addLine('Page', `wrote “${row.text}” into ${row.target}, as you said`);
   else if (kind === 'elsewhere') addLine('Page', 'took that as not meant for the form. If it was, please say it again.');
   else if (kind === 'text') addLine('Model', `said “${row.text}”`);
+  else if (kind === 'said') {
+    const words = byId('words');
+    if (words) words.textContent = row.text;
+    addLine('Voice', row.text);
+  }
   else if (kind === 'wish' && row.error) addLine('Page', `could not find out what you want: ${row.error}`);
   else if (kind === 'wish' && row.steps?.length) addLine('Page', `is going to ${row.steps.map(({ does }) => does).join(', then ')}`);
   else if (kind === 'step') addLine('Page', `did it: ${row.does}`);
@@ -209,10 +258,38 @@ canvas.addEventListener('click', (event) => {
 });
 for (const type of ['scroll', 'resize']) window.addEventListener(type, () => pointer?.shifted(mouse && placeOf(mouse)));
 
+function wireTopologyInput() {
+  const el = byId('topology-spec');
+  if (!el || wireTopologyInput.wired === el) return;
+  wireTopologyInput.wired = el;
+  try {
+    const saved = globalThis.localStorage?.getItem?.('vlive.topology') || '';
+    if (saved && !el.value) el.value = saved;
+  } catch {}
+  el.addEventListener?.('change', () => {
+    const val = el.value.trim();
+    try {
+      if (val) globalThis.localStorage?.setItem?.('vlive.topology', val);
+      else globalThis.localStorage?.removeItem?.('vlive.topology');
+      session?.setTopology?.(resolveTopology(val || null));
+    } catch (err) {
+      status(`Topology error: ${err.message}`);
+    }
+  });
+}
+wireTopologyInput();
+
 function ended(reason) {
   session = null;
   status(reason);
   showRunning(false);
+}
+
+function readWorker() {
+  const server = byId('worker-server')?.value.trim() || '';
+  const model = byId('worker-model')?.value.trim() || '';
+  const adapter = byId('worker-adapter')?.value.trim() || '';
+  return server || model || adapter ? { server, model, adapter } : null;
 }
 
 function showRunning(running) {
@@ -235,6 +312,10 @@ byId('controls').addEventListener('submit', (event) => {
   if (task.automatic && byId('pace').value === 'automatic') task = { ...task, ...task.automatic };
   if (task.dictation && byId('dictation').checked) task = { ...task, ...task.dictation };
   // (end of active task options)
+  if (byId('phrasebook')?.value) selectModel(byId('phrasebook').value);
+  if (byId('bare')?.checked && task.fixes) {
+    task = { ...task, fixes: Object.fromEntries(Object.keys(task.fixes).map((k) => [k, false])) };
+  }
 
   // ---- 2. Session wiring & lifecycle callbacks
   const mine = screen;
@@ -245,6 +326,7 @@ byId('controls').addEventListener('submit', (event) => {
   // ---- 3. Session instantiation & connection start
   const made = new Session({
     run,
+    worker: readWorker(),
     task,
     screen,
     pointer,
@@ -255,6 +337,8 @@ byId('controls').addEventListener('submit', (event) => {
     idle,
     isReplaced,
     onEnd: ended,
+    readAloud: Boolean(byId('readAloud')?.checked),
+    talkFreely: Boolean(byId('talkFreely')?.checked),
   });
   session = made;
   showRunning(true);
@@ -282,6 +366,52 @@ document.addEventListener('keydown', (event) => {
 });
 
 window.addEventListener('pagehide', stop);
+
+import { speakerGate } from './runtime/speaker_gate.mjs';
+
+const micMode = byId('mic-mode');
+const pttBtn = byId('ptt-talk');
+const enrollBtn = byId('enroll-voice');
+const setPttUi = (held) => {
+  if (held && speakerGate.mode !== 'ptt') {
+    speakerGate.setMode('ptt');
+    if (micMode) micMode.value = 'ptt';
+  }
+  speakerGate.setPttHeld(held);
+  if (pttBtn?.dataset) pttBtn.dataset.holding = held ? 'true' : 'false';
+};
+micMode?.addEventListener?.('change', () => speakerGate.setMode(micMode.value));
+for (const ev of ['pointerdown', 'keydown']) {
+  pttBtn?.addEventListener?.(ev, (e) => {
+    if (ev === 'keydown' && e.key !== ' ' && e.key !== 'Enter') return;
+    setPttUi(true);
+  });
+}
+for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture', 'keyup', 'blur']) {
+  pttBtn?.addEventListener?.(ev, () => setPttUi(false));
+}
+const isEditableEl = (el) => Boolean(el && (/^(?:INPUT|TEXTAREA|SELECT|BUTTON)$/i.test(el.tagName ?? '') || el.isContentEditable));
+document.addEventListener('keydown', (event) => {
+  if ((event.code === 'Space' || event.key === ' ') && speakerGate.mode === 'ptt' && !isEditableEl(document.activeElement)) {
+    event.preventDefault();
+    if (!event.repeat) setPttUi(true);
+  }
+});
+document.addEventListener('keyup', (event) => {
+  if ((event.code === 'Space' || event.key === ' ') && speakerGate.pttHeld) setPttUi(false);
+});
+window.addEventListener('blur', () => speakerGate.pttHeld && setPttUi(false));
+enrollBtn?.addEventListener?.('click', () => {
+  if (speakerGate.isEnrolled || speakerGate.isEnrolling) {
+    speakerGate.clearEnrollment();
+    enrollBtn.textContent = 'Enroll voice (3s)';
+    if (enrollBtn.dataset) enrollBtn.dataset.active = 'false';
+  } else {
+    speakerGate.startEnrollment(3000);
+    enrollBtn.textContent = 'Voice enrolled (clear)';
+    if (enrollBtn.dataset) enrollBtn.dataset.active = 'true';
+  }
+});
 
 byId('download').addEventListener('click', () => {
   const link = document.createElement('a');

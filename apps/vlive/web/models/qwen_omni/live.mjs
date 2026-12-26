@@ -126,3 +126,5 @@ export const form = {
   nothingHit:
     'Nothing changed. Look at the screenshot again. If you have done everything the user said, call wait.',
 };
+
+export * as voice from './voice.mjs';

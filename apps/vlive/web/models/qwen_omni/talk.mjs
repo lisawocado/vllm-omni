@@ -54,6 +54,19 @@ const AT_FIRST = [
   [ALARM, 'new', 'Take your time.', 'go_on', HERE, 'is in no hurry but still wants the alarm.'],
 ];
 
+const MID_ASIDE = [
+  [PAINT, 'running', '妈，有人敲门，你去开一下好吗？', 'else', 'their mother.', 'wants their mother to answer the door.'],
+  [TRAIN, 'running', 'Hang on, Dad, the kettle is boiling!', 'else', 'their father.', 'wants their father to wait because the kettle is boiling.'],
+  [ALARM, 'running', 'Hör auf damit, Jonas, das tut ihr weh!', 'else', 'Jonas.', 'wants Jonas to stop because he is hurting someone.'],
+  [PAINT, 'running', 'Thanks! And a coffee, please.', 'change', HERE, 'thanks them and wants a coffee added in addition to the paint.'],
+  [PAINT, 'running', '再来一杯咖啡。', 'change', HERE, 'wants a coffee added as well.'],
+  [PAINT, 'running', 'Bella, off the bed! Oh, and two brushes too.', 'change', HERE, 'wants two brushes added while telling Bella to get off the bed.'],
+];
+
+const OWN_STYLE_RULE =
+  ' Other people may talk at the same time, before or after, also louder or longer. If someone is talking to the person ' +
+  'working on the web page, go by those words and leave the rest aside.';
+
 const KINDS = {
   stop: [
     'stop_request',
@@ -104,9 +117,32 @@ const text = (words) => ({ type: 'text', text: words });
 const situation = ({ job, state, asked, typed }) =>
   `${job} ${asked ? `The page has just asked the speaker: "${asked}"` : STATES[state]} Now the speaker says:${typed ? ` "${typed}"` : ''}`;
 
+// 3-rule priority classifier: (1) explicit non-`else` tool kind stays, (2) actionable desire addressed to page wins even
+// beside courtesy words ("Thanks! Also add an oat latte"), (3) room-addressee / zero-control-overlap / pure chat stays `else`.
+const NEGATED_WANT = /\b(?:does(?:n't| not)|do(?:n't| not)|no longer|never) want\b/i;
+const ACTION_VERB =
+  /\b(?:add|include|change|correct|update|replace|remove|delete|switch|swap|put|order|buy|book|send|choose|select|pick|enter|fill|set|make|also|instead)\b/i;
+const ACTIONABLE_WANT =
+  /\bwants (?:a|an|the|some|one|two|three|\d+|more|extra|another)\b|\bwants to (?:[^.]*\b(?:and|also|then)\s+)?(?:add|include|change|correct|update|replace|remove|delete|switch|swap|put|order|buy|book|send|choose|select|pick|enter|fill|set|make|get|have|take)\b|\bwants (?!to (?:express|inform|know|clarify|comment|remark|chat|praise|compliment)\b)[^.]*\b(?:added|included|changed|corrected|updated|replaced|removed|deleted|switched|ordered|booked|selected|chosen|picked|instead|in addition|as well)\b/i;
+const ROOM_ADDRESSEE =
+  /^(?:hey|hi|honey|darling|sweetheart|sweetie|babe|mom|mum|dad|kids?)\b|[，,\s]+(?:honey|darling|sweetheart|mom|mum|dad)\b|^(?:妈|爸|老婆|老公|宝贝|宝宝)[，,！!\s]/iu;
+
+const tokensIn = (str) => [...(String(str).toLowerCase().match(/[\p{Script=Han}]{2,}|[\p{L}\p{N}]{3,}/gu) ?? [])];
+const hasControlOverlap = (utterance, controlNames = []) => {
+  if (!utterance || !controlNames.length) return false;
+  const controlTokens = new Set(controlNames.flatMap(tokensIn));
+  return tokensIn(utterance).some((tok) => controlTokens.has(tok));
+};
+
+const instructionsFor = (state, midAside) => {
+  const base = midAside ? INSTRUCTIONS.replace(' Then call the request tool once.', `${OWN_STYLE_RULE} Then call the request tool once.`) : INSTRUCTIONS;
+  const extra = [state === 'new' && shown(AT_FIRST), midAside && shown(MID_ASIDE)].filter(Boolean);
+  return extra.length ? `${base}\n${extra.join('\n')}` : base;
+};
+
 export const talk = {
-  question: (about) => ({
-    instructions: about.state === 'new' ? `${INSTRUCTIONS}\n${shown(AT_FIRST)}` : INSTRUCTIONS,
+  question: (about, opts = {}) => ({
+    instructions: instructionsFor(about.state, Boolean(opts.midAside ?? about.midAside)),
     tool: TOOL,
     form: FORM,
     before: [text(`The job was ${situation({ ...about, job: `"${about.job}"` })}`)],
@@ -116,7 +152,17 @@ export const talk = {
   // One of the kinds above, or undefined.
   read: (answer) => Object.keys(KINDS).find((kind) => KINDS[kind][0] === answer?.match(/"kind": "(\w+)"/)?.[1]),
   // “I have a railcard” is a remark for the model, but it says that the page is meant, not somebody else in the room.
-  isToPage: (answer) => answer.trim().startsWith(HERE),
+  isToPage: (answer) => Boolean(answer?.trim().startsWith(HERE)),
+  isAdditionToPage: (answer, { utterance = '', controlNames = [] } = {}) => {
+    const trimmed = answer?.trim() ?? '';
+    if (!trimmed.startsWith(HERE)) return false;
+    const rest = trimmed.slice(HERE.length).split('\n')[0];
+    if (!NEGATED_WANT.test(rest) && ACTIONABLE_WANT.test(rest)) return true;
+    if (ROOM_ADDRESSEE.test(utterance.trim()) && !hasControlOverlap(utterance, controlNames)) return false;
+    return false;
+  },
+  isRoomAside: (utterance = '', controlNames = []) =>
+    ROOM_ADDRESSEE.test(utterance.trim()) && !ACTION_VERB.test(utterance) && !hasControlOverlap(utterance, controlNames),
 };
 
 // What the whole job is after a change, in one sentence.

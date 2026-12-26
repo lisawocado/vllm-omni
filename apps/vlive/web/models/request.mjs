@@ -4,6 +4,18 @@
 // Model-agnostic HTTP request builder, WAV encoder, and logprobs lead calculator.
 // Model-specific tool-call formatting and parsing are injected via `createRequestBuilder(calls)`.
 
+const B64_CHUNK = 8192;
+function toBase64(buffers) {
+  let binary = '';
+  for (const part of buffers) {
+    const bytes = new Uint8Array(part);
+    for (let i = 0; i < bytes.length; i += B64_CHUNK) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + B64_CHUNK));
+    }
+  }
+  return btoa(binary);
+}
+
 function wav(chunks, sampleRate) {
   const size = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
   const header = new DataView(new ArrayBuffer(44));
@@ -20,7 +32,7 @@ function wav(chunks, sampleRate) {
   header.setUint16(34, 16, true);
   text(36, 'data');
   header.setUint32(40, size, true);
-  return btoa([header.buffer, ...chunks].map((part) => String.fromCharCode(...new Uint8Array(part))).join(''));
+  return toBase64([header.buffer, ...chunks]);
 }
 
 function recording(chunks, sampleRate) {
@@ -36,6 +48,8 @@ function body(model, system, turns, maxTokens) {
     max_tokens: maxTokens,
   };
 }
+
+export { recording as audioPart };
 
 // The model goes on with the last message instead of beginning one of its own.
 const GOES_ON = { continue_final_message: true, add_generation_prompt: false };
@@ -66,51 +80,62 @@ function leadsOf({ kinds }, logprobs) {
   return {};
 }
 
-// Binds request/response builders to a model's tool-calling wire format (`calls`: { answers, parseCall, toolOf, tools }).
-export function createRequestBuilder(calls) {
-  const { answers, parseCall, toolOf, tools } = calls;
+const DEFAULT_CAPABILITIES = {
+  nativeTools: false,
+  structuredRegex: true,
+  continueFinalMessage: true,
+  logprobs: true,
+  duplexTools: true,
+};
 
-  // Every question to the model stands in a file of its own in `models/<model>/`, so that its words can be exchanged:
-  //   instructions  what the model is told. With `tool`, or with `kinds` to choose from, the form of a call comes after it.
-  //   answers       the only form that an answer can have, as a regular expression. `exact` makes it from the kinds.
-  //   before        what the page tells the model before the recording
-  //   after         what it tells the model after the recording
-  //   begins        the first words of the answer, after which the model goes on
-  //   read          what an answer means for the page. Without it the answer is one of the kinds.
-  //   leads         also ask how sure the model is of each kind
+// Binds request/response builders to a model's tool-calling wire format and declared capabilities.
+export function createRequestBuilder(calls, capabilities = DEFAULT_CAPABILITIES) {
+  const { answers, parseCall, toolOf, tools } = calls;
+  const caps = { ...DEFAULT_CAPABILITIES, ...capabilities };
+  const asOpenAiTool = (tool) => (typeof tool === 'string' ? JSON.parse(tool) : tool);
+
   function requestQuestion(q, model, chunks, sampleRate, about) {
     const { instructions, kinds, before, after, begins, heard } = q;
-    const format = q.answers ?? (q.exact && answers(q));
+    const format = caps.structuredRegex ? (q.answers ?? (q.exact && answers(q))) : null;
     const tool = q.tool ?? (kinds && toolOf(q));
     const turns = before
       ? [user({ type: 'text', text: before(about) }, recording(chunks, sampleRate))]
       : after
         ? [user(recording(chunks, sampleRate), { type: 'text', text: after })]
         : conversation(chunks, sampleRate);
-    if (begins) turns.push({ role: 'assistant', content: begins(about) });
+    const prefix = begins ? begins(about) : '';
+    if (prefix) {
+      if (caps.continueFinalMessage) turns.push({ role: 'assistant', content: prefix });
+      else turns.push(user({ type: 'text', text: `Begin your answer with: ${prefix}` }));
+    }
+    const system = tool && !caps.nativeTools ? instructions + tools(tool) : instructions;
     return {
-      ...body(model, tool ? instructions + tools(tool) : instructions, turns, q.maxTokens ?? (heard ? 160 : 64)),
+      ...body(model, system, turns, q.maxTokens ?? (heard ? 160 : 64)),
+      ...(tool && caps.nativeTools && { tools: [asOpenAiTool(tool)], tool_choice: 'auto' }),
       ...(format && { structured_outputs: { regex: format } }),
-      ...(q.leads && { logprobs: true, top_logprobs: 5 }),
-      ...(begins && GOES_ON),
+      ...(q.leads && caps.logprobs && { logprobs: true, top_logprobs: 5 }),
+      ...(prefix && caps.continueFinalMessage && GOES_ON),
     };
   }
 
-  // The question of a loop that brings its own. With `form` the server lets the model write only what fits this expression.
-  // `before` and `after` stand around the recording, `silent` leaves the recording out, and the model goes on after `begins`,
-  // the first words of its answer. A question may do without instructions.
   function question(model, { instructions, tool, form, before = [], after = [], silent, begins, maxTokens }, chunks, sampleRate) {
     const said = silent ? [] : [recording(chunks, sampleRate)];
-    const turns = [user(...before, ...said, ...after), ...(begins ? [{ role: 'assistant', content: begins }] : [])];
+    const extra = begins && !caps.continueFinalMessage ? [{ type: 'text', text: `Begin your answer with: ${begins}` }] : [];
+    const turns = [
+      user(...before, ...said, ...after, ...extra),
+      ...(begins && caps.continueFinalMessage ? [{ role: 'assistant', content: begins }] : []),
+    ];
+    const system = tool && !caps.nativeTools ? instructions + tools(tool) : instructions;
     return {
-      ...body(model, tool ? instructions + tools(tool) : instructions, turns, maxTokens),
-      ...(form && { structured_outputs: { regex: form } }),
-      ...(begins && GOES_ON),
+      ...body(model, system, turns, maxTokens),
+      ...(tool && caps.nativeTools && { tools: [asOpenAiTool(tool)], tool_choice: 'auto' }),
+      ...(form && caps.structuredRegex && { structured_outputs: { regex: form } }),
+      ...(begins && caps.continueFinalMessage && GOES_ON),
     };
   }
 
   function parseRequest(q, text) {
-    if (q.read) return q.read(text);
+    if (q.read) return q.read(text, parseCall);
     const { kind, times, heard } = parseCall(text, q.name ?? 'request');
     if (!Object.hasOwn(q.kinds, kind ?? '')) return { kind: 'unclear' };
     if (kind !== 'number') return q.heard ? { kind, heard } : { kind };

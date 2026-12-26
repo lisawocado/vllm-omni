@@ -73,11 +73,12 @@ export class Recording {
       this.#from = null;
     } else if (kind === 'type_text' && target && !text && open.length) this.emptied(target);
     else if (['type_text', 'click'].includes(kind) && target) this.#refilled();
-    else if (kind === 'click' && outcome === 'finished' && screen.isChosen?.(x, y)) open.at(-1).clicksAgain = true;
+    else if (kind === 'click' && outcome === 'finished' && open.length && screen.isChosen?.(x, y)) open.at(-1).clicksAgain = true;
   }
 
   // As with what the user has asked for in words, so that the next sentence doesn't bring it back.
   emptied(name) {
+    if (!this.open.length) return;
     const sentence = this.open.at(-1);
     sentence.emptied = [...(sentence.emptied ?? []), name];
   }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import { bindStateUndo, ensureTurnIntent, findPendingCartControl, inspectUniversalStep, normalizeZhPercent, recordAgentToggleOn } from './universal_intent.mjs';
 // The check before the last press of a whole browser job. Whatever the page knows itself is compared by code. The model is
 // asked only about what the picture alone shows, one small thing at a time, and never whether the job is done right.
 import { colourOf, editDistance } from '../../lib/text.mjs';
@@ -8,7 +9,10 @@ import { BLOCKS_QUESTION, COLOUR_QUESTION, reply } from '../../models/index.mjs'
 import { factsOf } from './facts/index.mjs';
 import { spelledOtherwise, wrongMail } from './facts/mail.mjs';
 import { tilesOf, wantedIn } from './moment.mjs';
-import { bare, BIG, contentOf, DELETES, DELETING, FINISHES, isMarked, LEAVES } from './words.mjs';
+import { actionSignature, isExplicitCommitOverride } from './left.mjs';
+import { bare, BIG, contentOf, DELETES, DELETING, FINISHES, isBigWord, isMarked, LEAVES, wantsCommit } from './words.mjs';
+
+export { actionSignature, isExplicitCommitOverride };
 
 // A longer text is something to read, such as the subject of an e-mail.
 const SHORT_NAME = 3;
@@ -17,6 +21,8 @@ const SHORT_WORD = 5;
 const SHORT_IN_CHINESE = 8;
 // Without these a job with “all” and a colour can be about anything, such as mails with a blue label.
 const TILES = /\b(shades?|colou?rs?|tiles?|squares?|boxes)\b/i;
+import { canonicalizePointStep } from '../../models/ir.mjs';
+export { canonicalizePointStep };
 const COLOUR_WORD = /\b(red|orange|yellow|green|cyan|blue|purple|pink|grey|gray)\b/i;
 const NUMBER_WANTED = /\b(?:number of|how many|count)(?: (?:all|the|small|big|large))* (\p{L}+)/iu;
 const NOT_ALL = /\b(small|big|large|that|which|with)\b/i;
@@ -37,13 +43,15 @@ const picture = (url) => ({ type: 'image_url', image_url: { url } });
 const about = (url, text, maxTokens) => ({ silent: true, before: [picture(url), { type: 'text', text }], maxTokens });
 
 // A page that can judge a press better than by its name says so in `asks`.
-const isBigThing = ({ kind, name, of, now, asks }) => {
-  // Chinese has no spaces between the words.
-  const isShort = bare(name).split(' ').length <= SHORT_NAME && bare(name).replace(/[^\p{Script=Han}]/gu, '').length <= SHORT_IN_CHINESE;
-  const mayPress = /^(button|link|drawn|shape)/.test(kind) || (/^(item|picture)$/.test(kind) && isShort);
-  // A drawn thing has no name of its own, only what it covers.
-  return asks ?? (mayPress && BIG.test(name || of || (/^(drawn|shape)/.test(kind) ? now : '') || ''));
-};
+const isBigThing =
+  (strict = false) =>
+  ({ kind, name, of, now, asks }) => {
+    // Chinese has no spaces between the words.
+    const isShort = bare(name).split(' ').length <= SHORT_NAME && bare(name).replace(/[^\p{Script=Han}]/gu, '').length <= SHORT_IN_CHINESE;
+    const mayPress = /^(button|link|drawn|shape)/.test(kind) || (/^(item|picture)$/.test(kind) && isShort);
+    // A drawn thing has no name of its own, only what it covers.
+    return asks ?? (mayPress && isBigWord(name || of || (/^(drawn|shape)/.test(kind) ? now : '') || '', strict));
+  };
 const holds = ({ kind, x, y, w, h }, step) => kind !== 'scroll area' && Math.abs(step.x - x) <= w / 2 && Math.abs(step.y - y) <= h / 2;
 const hasCursor = ({ now, isFocused }) => isFocused || /has the cursor/.test(now ?? '');
 const isTyping = (controls) => controls.some((one) => /field/.test(one.kind) && hasCursor(one));
@@ -63,20 +71,21 @@ export function canPress(step, controls) {
 
 // The thing that sends, pays or deletes something with this step, if there is one. The person is asked every time, whatever
 // the check says.
-export function whatIsBig(step, controls) {
+export function whatIsBig(step, controls, strict = false) {
+  const bigThing = isBigThing(strict);
   if (canPress(step, controls)) {
     const here = targetsOf(step, controls)[0] ?? controls.find(hasCursor);
     // A field can know what Enter does in it, such as start a search.
     // Together with another key it often sends what stands in the field.
     if (here?.enter && !/\+/.test(step.key ?? '')) return here.enter === 'asks' ? here : undefined;
-    if (here && (isBigThing(here) || here.asks === false)) return isBigThing(here) ? here : undefined;
-    const other = controls.find(isBigThing);
+    if (here && (bigThing(here) || here.asks === false)) return bigThing(here) ? here : undefined;
+    const other = controls.find(bigThing);
     // On a page where nearly every button asks, the first of them has nothing to do with the key.
     return other?.asks ? { kind: 'this page' } : other;
   }
   if (step.do === 'key' && SPACE.test(step.key)) {
     const here = controls.find(hasCursor);
-    return (here ? [here] : controls).find(isBigThing);
+    return (here ? [here] : controls).find(bigThing);
   }
   // Outside a field this key deletes whatever is chosen on the page.
   if (step.do === 'key' && DELETE_KEY.test(step.key) && !isTyping(controls)) {
@@ -84,8 +93,18 @@ export function whatIsBig(step, controls) {
     return chosen.length === 1 ? chosen[0] : { kind: chosen.length ? `${chosen.length} marked things` : 'this page' };
   }
   const targets = targetsOf(step, controls);
-  if (step.do === 'click') return targets.find(isBigThing);
-  return step.do === 'type' && (BIG.test(step.text) || LEAVES.test(step.text)) ? targets.find(({ kind }) => /^(dropdown|list)$/.test(kind)) : undefined;
+  if (step.do === 'click') return targets.find(bigThing);
+  return step.do === 'type' && (isBigWord(step.text, strict) || LEAVES.test(step.text))
+    ? targets.find(({ kind }) => /^(dropdown|list)$/.test(kind))
+    : undefined;
+}
+
+// Whether a non-delete big commit button was never asked for in any utterance of the job (`DELETES` is handled by `isUnasked`).
+export function isUnaskedCommit({ name, of }, utterances) {
+  const button = name || of || '';
+  const list = (Array.isArray(utterances) ? utterances : [utterances]).filter(Boolean);
+  if (!button || !isBigWord(button, true) || !list.length || DELETES.test(button) || list.every((w) => bare(w) === 'the job')) return false;
+  return !list.some((words) => wantsCommit(words, button));
 }
 
 // Whether something would be deleted that the job says nothing about. Beside a closed mail there is nothing but such a button.
@@ -210,6 +229,105 @@ function almostWritten({ job, controls }) {
     });
 }
 
+export async function inspectUniversalCommit(ctx, job, step, target, signal) {
+  if (!ctx?.fixes?.universalIntent || !step) return null;
+  const controls = ctx.screen?.controls ?? [];
+  const hit = target ?? (canPress(step, controls) ? (targetsOf(step, controls)[0] ?? controls.find(hasCursor)) : step.do === 'click' ? targetsOf(step, controls)[0] : null);
+  return inspectUniversalStep(ctx, job, step, hit, signal);
+}
+
+export async function inspectUniversalDone(ctx, job, controls, signal) {
+  if (!ctx?.fixes?.universalIntent) return null;
+  const turnIntent = await ensureTurnIntent(ctx, job, signal);
+  if (!turnIntent || signal?.aborted) return null;
+  const pendingCart = turnIntent.goal_kind === 'prepare_or_cart' && !job.heldCartDone ? await findPendingCartControl(ctx, job, controls, signal) : null;
+  return { turnIntent, pendingCart };
+}
+
+export async function runUniversalDone(ctx, job, rep, signal) {
+  const { fixes, screen: { controls } } = ctx;
+  const u = fixes.universalIntent ? await inspectUniversalDone(ctx, job, controls, signal) : null;
+  if (signal.aborted || !u) return null;
+  if (u.turnIntent.expects_answer && fixes.tell && !job.saidDone) {
+    job.saidDone = true;
+    return { result: rep.NOT_TOLD };
+  }
+  if (u.pendingCart) {
+    job.heldCartDone = true;
+    job.saidDone = true;
+    const c = u.pendingCart;
+    return { result: `not done yet: the job asks to prepare or add to cart, and ${c.tag ?? c.n} (${c.kind} “${c.name || c.of}”) was not pressed yet` };
+  }
+  return null;
+}
+
+export async function runUniversalCommit(ctx, job, step, target, said, signal, hooks) {
+  const { fixes, screen: { controls } } = ctx;
+  const { FINISHED, reply: rep, guardCommit, makeQuestion, cameInstead } = hooks;
+  if (fixes.universalIntent || fixes.stateUndo) {
+    if (job.written) job.written = normalizeZhPercent(job.written);
+    if (job.typed) job.typed = normalizeZhPercent(job.typed);
+  }
+  if (fixes.stays && !job.left && step.do === 'click' && target?.leaves) return guardCommit(ctx, job, step, target, signal);
+  const turnIntent = (fixes.universalIntent || fixes.stateUndo) ? await ensureTurnIntent(ctx, job, signal) : null;
+  if (signal.aborted) return null;
+  bindStateUndo(job.past, Boolean(fixes.stateUndo), turnIntent);
+  if (fixes.stateUndo && step.do === 'click' && cameInstead) {
+    const came = cameInstead(step, controls, job.past.slice(job.since), job.typed || job.written);
+    if (came?.stateUndoHold) {
+      const heldSince = job.past.slice(job.past.findLastIndex((p) => !p.held) + 1);
+      const repeats = heldSince.filter((p) => String(p.result ?? '').startsWith(came.why)).length;
+      return { result: repeats ? `${came.why} (${repeats + 1})` : came.why };
+    }
+  }
+  if (fixes.stateUndo && step.do === 'click' && target && ['checkbox', 'switch', 'item'].includes(target.kind) && !isMarked(target) && target.now !== 'on' && !` ${target.now ?? ''} `.includes(' on ')) {
+    recordAgentToggleOn(job.past, said);
+  }
+  if (!fixes.universalIntent) return guardCommit(ctx, job, step, target, signal);
+  if (step.do === 'key' && String(step.key ?? '').toLowerCase() === 'backspace' && !isTyping(controls) && !controls.some(isMarked)) {
+    return null;
+  }
+  const u = await inspectUniversalCommit(ctx, job, step, target, signal);
+  if (signal.aborted) return null;
+  if (u?.filterBlocked) {
+    const fKey = `${job.typed || job.written || ''}:filter`;
+    if (job.warnedFilterFor !== fKey) {
+      job.warnedFilterFor = fKey;
+      return { result: `not pressed: “${u.control.name || u.control.of || u.control.kind}” modifies the cart or submits, and the job only asked to filter or view. If the page already shows what was asked, say that the job is done` };
+    }
+    return { ends: FINISHED, isDone: true };
+  }
+  if (u?.risk === 'cart_or_draft') (job.cartSteps ??= new Set()).add(said);
+  if (u?.unaskedDelete) {
+    if (fixes.unasked && !job.warned) { job.warned = true; return { result: rep.notAsked(u.control) }; }
+    if (fixes.strictSend && !job.waited) return { ends: FINISHED, isDone: true };
+  }
+  if (u?.withheld && fixes.leaves && !job.waited) {
+    job.waited = true;
+    return { ends: makeQuestion(u.control, true).words };
+  }
+  if (u?.unaskedCommit && fixes.strictSend && !job.waited) {
+    const jobKey = job.typed || job.written || '';
+    if (job.warnedCommitFor !== jobKey) {
+      job.warnedCommitFor = jobKey;
+      return { result: rep.notAskedCommit ? rep.notAskedCommit(u.control) : `not pressed: “${u.control.name || u.control.of || u.control.kind}” sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done` };
+    }
+    return { ends: FINISHED, isDone: true };
+  }
+  if (fixes.stateUndo && u?.risk === 'irreversible_commit' && (Boolean(job.commitConsumed) || (job.pressed?.length ?? 0) > (job.commitBase ?? 0))) {
+    if (!job.warnedRepeatCommit) {
+      job.warnedRepeatCommit = true;
+      return { result: `not pressed again: “${u.control.name || u.control.of || u.control.kind}” was already submitted once for this request. If nothing else was asked, say that the job is done` };
+    }
+    return { ends: FINISHED, isDone: true };
+  }
+  const verifiedNonCommit = Boolean(u?.explicitRisk && (u.risk === 'safe_ui' || u.risk === 'cart_or_draft') && !target?.leaves);
+  const safeCtx = verifiedNonCommit ? { ...ctx, screen: { ...ctx.screen, controls: controls.map((c) => (c === u.control ? { ...c, asks: false } : c)) } } : ctx;
+  const held = await guardCommit(safeCtx, job, step, verifiedNonCommit && target === u.control ? { ...target, asks: false } : target, signal);
+  if (!held && fixes.stateUndo && u?.risk === 'irreversible_commit' && !fixes.asks) job.commitConsumed = true;
+  return held || (u?.needsConfirm && fixes.asks ? { asks: makeQuestion(u.control, false) } : null);
+}
+
 // What speaks against the last press, the one of the button `press`. Empty when nothing does. `mail` is the job with its names
 // as the pages write them, `exact` the job as it was typed, and `heard` holds the names of the earlier pages when the job was only heard. `ask` puts a question
 // to the model, without it only what the page knows itself is compared.
@@ -245,3 +363,5 @@ export async function check(about) {
     ...(await amount({ written, controls, wholePage, ask })),
   ];
 }
+
+export { domCheckStep } from './dom_check.mjs';

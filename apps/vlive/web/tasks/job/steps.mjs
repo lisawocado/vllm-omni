@@ -5,7 +5,7 @@
 // is told afterwards.
 
 import { bare, contentOf } from './words.mjs';
-import { doing } from '../../models/index.mjs';
+import { canonicalizePointStep, doing } from '../../models/index.mjs';
 
 const isDrawn = (kind) => /^drawn/.test(kind);
 
@@ -38,37 +38,27 @@ function numberOf(given, fixes, controls) {
   return isNumber ? n : word;
 }
 
-// The last piece of JSON with a “do” in it. Anything else is no step. Several steps one right after the other are a list, and it
-// begins with its first one. `controls` is the list that the model has read.
-export function read(text, fixes, controls = []) {
-  const found = [...String(text).matchAll(/\{[^{}]*\}/g)].flatMap(({ 0: piece, index }) => {
-    try {
-      const step = JSON.parse(piece);
-      return typeof step.do === 'string' ? [{ step, from: index, to: index + piece.length }] : [];
-    } catch {
-      return [];
-    }
-  });
-  const isNext = ({ from }, before) => /^[\s,;[\]]*$/.test(String(text).slice(before.to, from));
-  let first = found.length - 1;
-  while (first > 0 && isNext(found[first], found[first - 1])) first -= 1;
-  const step = found[first]?.step;
-  if (!step) return null;
-  const why = String(text)
-    .split('{')[0]
-    .replace(/```\w*|\s+/g, ' ')
-    .trim()
-    .slice(0, 240);
+function parseOne(step, why, fixes, controls) {
   const on = numberOf(step.on, fixes, controls);
   // To a cell of a table, or to something inside of a drawing (job_map.mjs).
   const { row, column, table, what } = step;
   const isPlaced = fixes.map && [row, column, what].some((one) => one !== undefined && one !== null && one !== '');
-  const place = isPlaced ? Object.fromEntries(Object.entries({ row, column, table, what }).filter(([, one]) => one !== undefined && one !== null)) : {};
+  const sliderClickAt =
+    (Array.isArray(fixes) ? controls?.dragZoom : fixes?.dragZoom) &&
+    step.do === 'click' &&
+    Array.isArray(step.at) &&
+    step.at.length === 2 &&
+    step.at.every(Number.isFinite)
+      ? { x: step.at[0], y: step.at[1] }
+      : {};
+  const place = isPlaced
+    ? { ...Object.fromEntries(Object.entries({ row, column, table, what }).filter(([, one]) => one !== undefined && one !== null)), ...sliderClickAt }
+    : sliderClickAt;
   const known = on !== undefined || isPlaced;
   switch (step.do) {
     case 'click':
       if (!step.on && fixes.point && Array.isArray(step.at) && step.at.length === 2 && step.at.every(Number.isFinite)) {
-        return { do: 'click', x: step.at[0], y: step.at[1], why };
+        return canonicalizePointStep({ do: 'click', x: step.at[0], y: step.at[1], why }, controls, true);
       }
       return known ? { do: 'click', on, ...place, why } : null;
     case 'type':
@@ -79,12 +69,97 @@ export function read(text, fixes, controls = []) {
       return { do: 'key', key: String(step.key), why };
     case 'done':
       return { do: 'done', why };
+    case 'drag': {
+      const [fx, list] = Array.isArray(fixes) ? [controls ?? {}, fixes] : [fixes ?? {}, controls];
+      if (!fx.dragZoom) return null;
+      const startOn = Array.isArray(fixes) ? numberOf(step.on, fx, list) : on;
+      const isPair = (pt) => Array.isArray(pt) && pt.length === 2 && pt.every(Number.isFinite);
+      const from = isPair(step.from) ? [step.from[0], step.from[1]] : undefined;
+      const toOn = step.to !== undefined && !Array.isArray(step.to) ? numberOf(step.to, fx, list) : undefined;
+      const toCtrl = toOn !== undefined ? list.find(({ n }) => n === toOn) : undefined;
+      const to = isPair(step.to) ? [step.to[0], step.to[1]] : toCtrl ? [toCtrl.x, toCtrl.y] : undefined;
+      const value = step.value !== undefined && step.value !== '' && Number.isFinite(Number(step.value)) ? Number(step.value) : undefined;
+      if ((startOn === undefined && !from) || (!to && value === undefined && toOn === undefined)) return null;
+      return {
+        do: 'drag',
+        ...(startOn !== undefined && { on: startOn }),
+        ...(from && { from }),
+        ...(to && { to }),
+        ...(toOn !== undefined && { toOn }),
+        ...(value !== undefined && { value }),
+        why,
+      };
+    }
+    case 'zoom': {
+      const [fx, list] = Array.isArray(fixes) ? [controls ?? {}, fixes] : [fixes ?? {}, controls];
+      if (!fx.dragZoom) return null;
+      const targetOn = Array.isArray(fixes) ? numberOf(step.on, fx, list) : on;
+      const at = Array.isArray(step.at) && step.at.length === 2 && step.at.every(Number.isFinite) ? [step.at[0], step.at[1]] : undefined;
+      const rawScale = step.scale !== undefined && step.scale !== '' ? Number(step.scale) : NaN;
+      const scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : undefined;
+      const direction = step.direction === 'out' || (scale !== undefined && scale < 1) ? 'out' : step.direction === 'in' || scale !== undefined ? 'in' : '';
+      if ((targetOn === undefined && !at) || !direction) return null;
+      return {
+        do: 'zoom',
+        ...(targetOn !== undefined && { on: targetOn }),
+        ...(at && { at }),
+        ...(scale !== undefined && { scale }),
+        direction,
+        why,
+      };
+    }
+    case 'wait': {
+      const fx = Array.isArray(fixes) ? (controls ?? {}) : (fixes ?? {});
+      return fx.liveWatch ? { do: 'wait', dy: 0.1, liveWatch: true, why } : null;
+    }
     case 'tell':
       return fixes.tell && /[\p{L}\p{N}]/u.test(step.text ?? '') ? { do: 'tell', text: String(step.text).trim(), why } : null;
     default:
       return null;
   }
 }
+
+function contiguousSteps(text) {
+  const raw = String(text);
+  const found = [...raw.matchAll(/\{[^{}]*\}/g)].flatMap(({ 0: piece, index }) => {
+    try {
+      const step = JSON.parse(piece);
+      return typeof step.do === 'string' ? [{ step, from: index, to: index + piece.length }] : [];
+    } catch {
+      return [];
+    }
+  });
+  if (!found.length) return { items: [], why: '' };
+  const isNext = ({ from }, before) => /^[\s,;[\]]*$/.test(raw.slice(before.to, from));
+  let first = found.length - 1;
+  while (first > 0 && isNext(found[first], found[first - 1])) first -= 1;
+  const why = raw
+    .split('{')[0]
+    .replace(/```\w*|\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+  return { items: found.slice(first).map(({ step }) => step), why };
+}
+
+// The last piece of JSON with a “do” in it. Anything else is no step. Several steps one right after the other are a list, and it
+// begins with its first one. `controls` is the list that the model has read.
+export function read(text, fixes, controls = []) {
+  const { items, why } = contiguousSteps(text);
+  return items.length ? parseOne(items[0], why, fixes, controls) : null;
+}
+
+// Up to `limit` contiguous JSON steps from one answer (used when `fixes.batch` is enabled).
+export function readAll(text, fixes, controls = [], limit = 4) {
+  const { items, why } = contiguousSteps(text);
+  const parsed = [];
+  for (const [index, raw] of items.slice(0, limit).entries()) {
+    const one = parseOne(raw, index === 0 ? why : '', fixes, controls);
+    if (!one) break;
+    parsed.push(one);
+  }
+  return parsed;
+}
+read.all = readAll;
 
 // The thing that a step goes to.
 export const aimed = (controls, { on }) => (on ? controls.find(({ n }) => n === on) : undefined);
@@ -94,6 +169,7 @@ const nameless = (on, fixes) => (typeof on === 'string' ? doing.byName(on) : on 
 // What a step does, in the words in which the model reads it again under “Steps so far”.
 export function told(step, controls, fixes) {
   if (!step) return doing.NO_STEP;
+  canonicalizePointStep(step, controls, true);
   if (step.spot) return doing.clickInside(step.spot.what, step.spot.name);
   const target = step.goal ?? aimed(controls, step);
   // A drawn point has no name. What it covers says where it is.
@@ -111,12 +187,27 @@ export function told(step, controls, fixes) {
       return Math.abs(step.dy) < 1 ? doing.WAIT : doing.scroll(step.dy < 0, what);
     case 'key':
       return doing.press(step.key);
+    case 'drag': {
+      const start = step.on ? what : step.from ? `${Math.round(step.from[0])},${Math.round(step.from[1])}` : doing.THE_PAGE;
+      const toCtrl = step.toOn !== undefined ? aimed(controls, { on: step.toOn }) : undefined;
+      const dest = step.toOn !== undefined ? (toCtrl ? called(toCtrl) : nameless(step.toOn, fixes ?? {})) : step.to;
+      return doing.drag(start, dest, step.value);
+    }
+    case 'zoom': {
+      const where = step.on ? what : step.at ? `${Math.round(step.at[0])},${Math.round(step.at[1])}` : doing.THE_PAGE;
+      return doing.zoom(step.direction || (step.scale < 1 ? 'out' : 'in'), where);
+    }
+    case 'wait':
+      return doing.WAIT;
     case 'tell':
       return doing.tell(step.text);
     default:
       return doing.DONE;
   }
 }
+
+import { canRenewProgressLease, checkProgressLease, planWithPrefetch } from './structured_io.mjs';
+Object.assign(told, { checkLease: checkProgressLease, canRenew: canRenewProgressLease, planWithPrefetch });
 
 const SMALL = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
 

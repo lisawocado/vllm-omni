@@ -6,6 +6,7 @@
 import { agreement, dictating, joined, moments, talk, translating, writeDown as writeDownPrompt } from '../../models/index.mjs';
 import { digits, isOtherScript, isSameLanguage } from './spoken.mjs';
 import { goesOn, isUnfinished, pointsBack } from './talk.mjs';
+import { mapTurnActToTalkKind, normalizeCodeSwitchedWritten, queryTurnIntent, withPriorTurnContext } from './universal_intent.mjs';
 
 const MOST_TOKENS = 220;
 const STEP = /\{\s*"/;
@@ -20,9 +21,9 @@ const text = (words) => ({ type: 'text', text: words });
 export const asWritten = (asSaid = '', written = asSaid, inEnglish = written) => ({ asSaid, written, inEnglish });
 const withTyped = (words, typed) => asWritten(...Object.values(words).map((one) => [one, typed].filter(Boolean).join(' ')));
 
-const situation = ({ asSaid, asks, state, past }, { typed, continued }) => {
+const situation = ({ asSaid, asks, state, past, midAside }, { typed, continued }) => {
   const isNew = state === 'running' && continued && !asks && !past.length;
-  return { job: asSaid || moments.UNWRITTEN, asked: asks?.words, state: isNew ? 'new' : state, typed };
+  return { job: asSaid || moments.UNWRITTEN, asked: asks?.words, state: isNew ? 'new' : state, typed, midAside };
 };
 
 const asAudio = ({ sound }) => ({ sound, silent: !sound.length });
@@ -32,7 +33,8 @@ const asAudio = ({ sound }) => ({ sound, silent: !sound.length });
 function noted(ctx, [asSaid, inEnglish = asSaid], signal) {
   const [own, english] = [digits(asSaid), digits(inEnglish)];
   const isOne = own === english || isOtherScript(own) || isSameLanguage(own, english);
-  const written = isOne ? own : english;
+  const baseWritten = isOne ? own : english;
+  const written = (ctx.fixes?.universalIntent || ctx.fixes?.stateUndo) ? normalizeCodeSwitchedWritten(baseWritten, english) : baseWritten;
   if (!signal.aborted) ctx.note('written', { words: asSaid, digits: written });
   return asWritten(isOne || !asSaid ? written : asSaid, written, english);
 }
@@ -50,7 +52,11 @@ async function written(ctx, sound, signal) {
 // its first step instead of the sentence.
 export async function writeDown(ctx, job, signal) {
   const words = job.typed ? asWritten(job.typed) : await written(ctx, job.sound, signal);
-  if (!signal.aborted) Object.assign(job, words);
+  if (!signal.aborted) {
+    Object.assign(job, words);
+    const list = (job.rawUtterances ??= []);
+    for (const one of [words.asSaid, words.written, words.inEnglish]) if (one && !list.includes(one)) list.push(one);
+  }
 }
 
 export async function agreed(ctx, asked, typed, signal) {
@@ -58,13 +64,24 @@ export async function agreed(ctx, asked, typed, signal) {
   const { instructions, ...parts } = agreement.question({ asked: asked.words });
   const answer = await ctx.put({ sound: asked.heard, instructions, ...parts }, signal);
   ctx.note('agreed', { answer });
-  return answer?.trim() === 'yes';
+  if (answer?.trim() === 'yes') return true;
+  if (!ctx.fixes?.universalIntent || !answer || answer.trim() === 'not_yes') return false;
+  return (await queryTurnIntent(ctx, answer, { state: 'confirm', asked: asked.words }, signal))?.turn_act === 'confirm_yes';
 }
 
 // Returns undefined when no answer came.
 async function meant(ctx, job, said, signal) {
   if (!job.written) await writeDown(ctx, job, signal);
   if (signal.aborted) return undefined;
+  if (ctx.fixes?.universalIntent && (said.typed || said.transcript)) {
+    const ti = await queryTurnIntent(ctx, said.typed || said.transcript, { state: job.asks ? 'confirm' : job.state, asked: job.asks?.words, priorJob: job.written }, signal);
+    said.turnIntent = ti;
+    const mapped = mapTurnActToTalkKind(ti, job);
+    if (mapped) {
+      if (!signal.aborted) ctx.note('talk', { wants: mapped, text: ti.turn_act });
+      return mapped;
+    }
+  }
   const answer = await ctx.put({ ...talk.question(situation(job, said)), ...asAudio(said) }, signal);
   const kind = talk.read(answer);
   if (!signal.aborted) ctx.note('talk', { wants: kind, text: answer });
@@ -86,12 +103,15 @@ function rest(job, ending) {
   return ending;
 }
 
-// What is said while a job is there (models/qwen_omni/talk.mjs).
+// What is said while a job is there (models/ talk question).
 export async function listen(ctx, job, said, signal) {
   const { asks, state } = job;
   if (asks) {
     // A typed yes doesn't count if something else was said meanwhile.
-    const yes = !(said.typed && said.sound.length) && (await agreed(ctx, asks, said.typed, signal));
+    const universalYes = ctx.fixes?.universalIntent && said.typed && !said.sound.length && !TYPED_YES.test(said.typed)
+      ? (await queryTurnIntent(ctx, said.typed, { state: 'confirm', asked: asks.words }, signal))?.turn_act === 'confirm_yes'
+      : false;
+    const yes = !(said.typed && said.sound.length) && (universalYes || (await agreed(ctx, asks, said.typed, signal)));
     if (signal.aborted) return '';
     if (yes) {
       [job.asks, job.isLast] = [null, false];
@@ -105,7 +125,14 @@ export async function listen(ctx, job, said, signal) {
   const [heardKind, words] = await Promise.all([meant(ctx, job, said, signal), whole ? written(ctx, whole, signal) : asWritten()]);
   const isApart = heardKind === 'stop' ? !goesOn(job.written, words.written) : heardKind === 'else' && !isUnfinished(job.written);
   const isPart = said.continued && Boolean(heardKind) && !isApart;
-  let kind = isPart ? 'change' : heardKind;
+  const controlNames = ctx.fixes.midAside ? ctx.namesOn(ctx.screen.controls ?? []) : [];
+  const rescued =
+    ctx.fixes.midAside &&
+    heardKind === 'else' &&
+    !said.continued &&
+    talk.isAdditionToPage(job.lastTalk, { utterance: said.typed, controlNames });
+  const forcedAside = ctx.fixes.midAside && !said.continued && said.typed && talk.isRoomAside(said.typed, controlNames);
+  let kind = forcedAside ? 'else' : isPart || rescued ? 'change' : heardKind;
   // What was typed stands in no recording, so together with a recording it all goes on in writing.
   const isMixed = Boolean(said.typed && said.sound.length);
   const heard = kind === 'new' && said.sound.length ? await written(ctx, said.sound, signal) : asWritten();
@@ -119,13 +146,17 @@ export async function listen(ctx, job, said, signal) {
   // Until all of it is understood, whatever the user says next belongs to it.
   const now = kind === 'change' && !both ? await changed(ctx, job, said, signal) : words;
   if (signal.aborted) return '';
+  if (ctx.fixes.strictSend && asks?.buttonKey) {
+    const switchedRow = kind === 'change' && Boolean(asks.targetOf) && !String(now.written || said.typed || '').toLowerCase().includes(asks.targetOf.toLowerCase());
+    if (kind === 'stop' || switchedRow) (job.declinedButtons ??= new Set()).add(asks.buttonKey);
+  }
   ctx.clearSaid();
   job.isLast = kind === 'change' || (kind === 'else' && said.continued);
   switch (kind) {
     case 'stop':
       return state === 'done' ? job.ending : rest(job, STOPPED);
     case 'else':
-      return asks ? asks.words : state === 'running' ? ctx.work(job, signal) : job.ending;
+      return asks ? ((ctx.fixes.midAside && (asks.heard = [])), asks.words) : state === 'running' ? ctx.work(job, signal, { resumed: true }) : job.ending;
     case 'go_on':
       // Nothing is pressed without a clear yes, and nothing is done twice.
       if (asks) asks.heard = [];
@@ -136,16 +167,25 @@ export async function listen(ctx, job, said, signal) {
       if (both) job.sound = both;
       else if (!now.written) return rest(job, NO_ANSWER);
       else {
+        if (said.typed) (job.rawUtterances ??= []).push(said.typed);
+        if (asks?.buttonKey && !asks.targetOf) job.declinedButtons?.delete(asks.buttonKey);
         // Words that were typed stand in no recording, so the job then goes on in writing.
         if (job.typed || said.typed) Object.assign(job, { typed: now.asSaid, sound: [] });
         else job.sound = [...job.sound, ...said.sound];
         // Its steps stay.
         Object.assign(job, { asks: null, changed: true, since: job.past.length });
       }
+      Object.assign(job, { commitConsumed: false, warnedRepeatCommit: false, commitBase: job.pressed?.length ?? 0 });
       return ctx.start(job, signal, now);
     case 'new': {
-      const fresh = ctx.replaceJob(isMixed ? itself.asSaid : said.typed, isMixed ? [] : said.sound);
-      return ctx.start(fresh, signal, itself);
+      const ti = ctx.fixes?.universalIntent && job.written && itself.written
+        ? (said.turnIntent ?? (await queryTurnIntent(ctx, itself.asSaid || itself.written, { state: 'new', priorJob: job.written }, signal)))
+        : said.turnIntent;
+      if (signal.aborted) return '';
+      const nextWords = ti?.references_prior_turn && job.written ? withPriorTurnContext(itself, job.written) : itself;
+      const fresh = ctx.replaceJob(isMixed || nextWords !== itself ? (said.typed || isMixed ? nextWords.asSaid : '') : said.typed, isMixed ? [] : said.sound);
+      if (ti) Object.assign(fresh, { turnIntent: ti, turnIntentFor: nextWords.asSaid || nextWords.written, priorWritten: job.written });
+      return ctx.start(fresh, signal, nextWords);
     }
     default:
       return rest(job, NO_ANSWER);

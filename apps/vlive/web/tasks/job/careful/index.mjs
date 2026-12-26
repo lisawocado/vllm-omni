@@ -7,10 +7,12 @@
 // on the website the job is done, and at “done” of a job with several parts which of them is still open. The page carries the answers along as facts. What
 // the page says to a step, and which button was not pressed since something was changed, is told by the reader of the page.
 import { whatIsBig } from '../check.mjs';
+import { deterministicDoneCheck, hasUnverifiedClauses } from '../done_check.mjs';
 import { becameOf, placeOf } from '../replies.mjs';
 import { called } from '../steps.mjs';
 import { bare, escaped } from '../words.mjs';
 import { askEachDone, askMade, askWhere, askWhichIsTrue, reply } from '../../../models/index.mjs';
+import { canUndoToggle, isStateUndoActive } from '../universal_intent.mjs';
 
 // The situation without what only the question for the next step needs.
 const plainly = (now) => now.split(/\n\nThe (?:first |second )?picture shows/)[0];
@@ -177,13 +179,25 @@ export function takesBack(past, step, said, job, target) {
     // “Those that are waiting should be aboard”: the state that comes last is the one to reach.
     const lastAt = (words) => String(job).toLowerCase().lastIndexOf(words.toLowerCase());
     const isSure = stood === says && (!isWordIn(job, before) || lastAt(before) < lastAt(says));
-    return { isSure, why: reply.saysItAlready(says) };
+    const baseWhy = reply.saysItAlready(says);
+    if (isStateUndoActive(past)) {
+      const repeats = past.slice(past.findLastIndex((p) => !p.held) + 1).filter((p) => String(p.result ?? '').startsWith(baseWhy)).length;
+      return { isSure: false, why: repeats ? `${baseWhy} (${repeats + 1})` : baseWhy };
+    }
+    return { isSure, why: baseWhy };
   }
   const [, state] = becameOf(last).match(/^is (marked|on|open) now/) ?? [];
   if (!state) return undefined;
   const isDay = /\("(?:[12]?\d|3[01])"\)$|"(?:[12]?\d|3[01])"$/.test(said);
   const isMark = state !== 'open' && !isDay && (said.startsWith('click the cell in ') || /^(?:item|checkbox|switch|radio)$/.test(target?.kind ?? ''));
-  return { isSure: isMark, why: reply.isAlready(state, target?.kind === 'radio') };
+  const canUndoMark = state !== 'open' && (!isDay || said.includes(' in row "')) && (said.startsWith('click the cell in ') || /^(?:item|checkbox|switch)$/.test(target?.kind ?? ''));
+  if (canUndoMark && canUndoToggle(past, placeOf(said), target)) return undefined;
+  const baseWhy = reply.isAlready(state, target?.kind === 'radio');
+  if (isStateUndoActive(past)) {
+    const repeats = past.slice(past.findLastIndex((p) => !p.held) + 1).filter((p) => String(p.result ?? '').startsWith(baseWhy)).length;
+    return { isSure: false, why: repeats ? `${baseWhy} (${repeats + 1})` : baseWhy };
+  }
+  return { isSure: isMark, why: baseWhy };
 }
 // “I set it to "waiting"”, and the cell says "waiting" already. A click would only make something else of it.
 export function saysAlready(step, said) {
@@ -265,3 +279,17 @@ export function demanded(past, said) {
 const LATER = /(?<!\p{L})(?:again|once more|later|in a (?:moment|minute)|wait|noch einmal|erneut|später|réessa\p{L}*|plus tard|de nuevo|más tarde)(?!\p{L})|再试|重试|稍[后候]/iu;
 
 export const { isStillOpen } = reply;
+
+export function checkBeforeDone(job, controls) {
+  const line = job.typed || job.written || '';
+  const checked = (job.doneChecked ??= []);
+  const seen = checked.filter((k) => k.startsWith(`${line}::`)).map((k) => k.slice(line.length + 2));
+  const hit = deterministicDoneCheck(line, controls, job.past, seen, Boolean(job.unsaved));
+  if (!hit) return null;
+  checked.push(`${line}::${hit.key}`);
+  if (hit.kind === 'suggest') return reply.pickSuggestion(hit.field, hit.suggestions);
+  if (hit.kind === 'apply') return reply.applyChanges(hit.target.tag ?? hit.target.n, called(hit.target));
+  return reply.missingFieldValue(hit.value, hit.target.tag ?? hit.target.n, called(hit.target));
+}
+
+export const shouldKeepSure = (job) => hasUnverifiedClauses(job.typed || job.written, job.past.slice(job.since));

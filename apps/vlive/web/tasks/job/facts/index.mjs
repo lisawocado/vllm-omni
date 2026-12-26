@@ -3,11 +3,14 @@
 
 // Plain facts that the page itself checks against the job, by code and without a model. No kind of page is known by name.
 // Every fact is a sentence for the model, with the words of words/. `differs` says that the page doesn't show yet what the job asks for.
+import { recordRelationalStep, relationalFacts } from '../relational.mjs';
 import { counted, extremes, isDrawn, listedWords, nthWord, offers, sizeOf, sizesOf, TWO_SIZES } from './finds.mjs';
 import { inTheseLetters, moreOf, similarBoxes, twoPeople, wayTo, withoutPicture } from './more.mjs';
 import { pairsLeft } from './pairs.mjs';
 import { bare, escaped, isMarked, namedWordForWord } from '../words.mjs';
 import { tell } from '../../../models/index.mjs';
+
+export { isShortRequest } from '../tell.mjs';
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const NUMBER = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };
@@ -295,14 +298,15 @@ function names({ job, things, ref }) {
 // `job` is the job in writing, `seen` holds the pages of results so far (see `remember`), and `ref` says how a thing on the
 // page is pointed at behind its name. `more` adds what job_finds.mjs finds, for which `past` holds the steps so far, and
 // `further` what job_more.mjs finds. `pairs` is what the model has said about similar words (job_pairs.mjs).
-export function factsOf({ job, controls, seen = {}, past = [], pairs = null, more = false, further = false, ref = letterOf }) {
+export function factsOf({ job, controls, seen = {}, past = [], pairs = null, more = false, further = false, relational = false, ref = letterOf }) {
   const things = wholePage(controls);
   const at = (one) => [one.name, ref(one)];
   const about = { job, controls, things, seen, past, pairs, more, further, ref, at };
+  if (relational) recordRelationalStep(past, controls, job);
   const newest = further ? [moreOf] : [];
   const finds = more ? [offers, extremes, nthWord] : [];
   const checks = [boxes, marks, amounts, dates, results, spellings, ...newest, oddOrEven, ...finds, drawings];
   const facts = checks.flatMap((check) => check(about));
   const named = facts.some(({ text }) => text.startsWith(tell.NAMED)) ? [] : names(about);
-  return [...facts, ...named, ...(further ? twoPeople(about) : [])];
+  return [...facts, ...named, ...(further ? twoPeople(about) : []), ...(relational ? relationalFacts(about) : [])];
 }

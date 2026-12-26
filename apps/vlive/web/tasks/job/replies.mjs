@@ -5,7 +5,7 @@
 // result comes from whatever has the tab. The words are in words/, here is when each of them is said.
 import { offers } from './facts/finds.mjs';
 import { aimed, called, told } from './steps.mjs';
-import { bare, contentOf, isMarked } from './words.mjs';
+import { bare, contentOf, isBigWord, isMarked } from './words.mjs';
 import { reply } from '../../models/index.mjs';
 
 export const { CUT_OFF, NOT_KNOWN, NOT_THERE, NOT_TOLD, NOTHING_DONE, UNREADABLE, nobodyBy } = reply;
@@ -21,7 +21,8 @@ const isFilled = (one, past) =>
 // What can be used on this page and hasn't been yet.
 function unused({ controls, past }, fixes) {
   const did = new Set(past.map(({ said }) => said));
-  const left = controls.filter((one) => one.n && !did.has(told({ do: 'click', on: one.n }, controls, fixes)) && !isFilled(one, past));
+  const isBigControl = ({ kind, name, of }) => Boolean(fixes.strictSend && /^(button|link|item)/.test(kind) && isBigWord(name || of || '', true));
+  const left = controls.filter((one) => one.n && !did.has(told({ do: 'click', on: one.n }, controls, fixes)) && !isFilled(one, past) && !isBigControl(one));
   // On an ordinary page most things have nothing to do with the job.
   if (!left.length || left.length > MANY) return '';
   const some = left.slice(0, MOST_UNUSED).map(({ n, tag, kind, name, of }) => ({ letter: tag ?? n, kind, name, of }));
@@ -103,6 +104,8 @@ export function refused(step, about, fixes) {
 
 // To the first press of a button that deletes something, if the job says nothing about that.
 export const notAsked = ({ name, of }) => reply.deletesUnasked(name, of);
+export const notAskedCommit = ({ name, of }) => reply.commitUnasked(name, of);
+export const declinedBefore = ({ name, of }) => reply.declinedBefore(name, of);
 
 // To the press that would finish the job, if the page has found something (job_check.mjs).
 export const notPressed = reply.checkedFirst;

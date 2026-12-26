@@ -23,6 +23,7 @@
 import { withDictation } from '../../runtime/dictation.mjs';
 import * as jobLoop from './loop.mjs';
 import { isCell } from './map/index.mjs';
+import { checkProgressLease, isWaitStep, pollLiveWatch, resetLiveWatch, scaleStepToPage } from './structured_io.mjs';
 
 const VIEW = { width: 640, height: 480 };
 // As large as the server makes a picture of 640 x 480 for a live session.
@@ -42,12 +43,12 @@ const DRAWING = 1024;
 const GREY = 'rgb(60, 64, 72)';
 const call = (method, ...args) => globalThis.tabCall(method, ...args);
 
-function canvasOf({ width, height }, draw) {
+function canvasOf({ width, height }, draw, type = 'image/png', quality) {
   const canvas = Object.assign(document.createElement('canvas'), { width, height });
   const context = canvas.getContext('2d');
   context.imageSmoothingQuality = 'high';
   draw(context);
-  return canvas.toDataURL('image/png');
+  return canvas.toDataURL(type, quality);
 }
 
 // How light a picture is in each of its small squares, to see whether another one shows about the same.
@@ -71,17 +72,29 @@ export class JobScreen {
   #image = null;
   #view = null;
   #isOpen = false;
+  #fixes = null;
 
-  constructor({ onMoved = () => {} } = {}) {
+  constructor({ onMoved = () => {}, fixes = null, task = null } = {}) {
     this.onMoved = onMoved;
+    this.#fixes = fixes ?? task?.fixes ?? null;
   }
 
-  async attach() {
+  get #activeFixes() {
+    return this.#fixes ?? job.fixes;
+  }
+
+  setFixes(fixes) {
+    this.#fixes = fixes;
+  }
+
+  async attach(fixes) {
+    if (fixes) this.#fixes = fixes;
     this.#isOpen = true;
     // Some helps are in the way the page is read.
+    const active = this.#activeFixes;
     await call(
       'open',
-      Object.keys(job.fixes).filter((name) => job.fixes[name]),
+      Object.keys(active).filter((name) => active[name]),
     );
     await this.look();
   }
@@ -92,6 +105,8 @@ export class JobScreen {
     Promise.resolve()
       .then(() => call('close'))
       .catch(() => {});
+    this.#image?.close?.();
+    this.#image = null;
   }
 
   heard() {
@@ -100,7 +115,9 @@ export class JobScreen {
 
   async look() {
     const { picture, scale, part, controls } = await call('look');
+    const oldImage = this.#image;
     this.#image = await createImageBitmap(await (await fetch(picture)).blob());
+    oldImage?.close?.();
     const size = Math.min(VIEW.width / part.width, VIEW.height / part.height, MOST_SCALE);
     this.#view = { part, scale, size, left: (VIEW.width - part.width * size) / 2, top: (VIEW.height - part.height * size) / 2 };
     const things = controls.map((one) => ({ ...one, ...this.#shownAt(one) }));
@@ -119,9 +136,19 @@ export class JobScreen {
 
   // Carries out one step. A step to a free place has its place in the view.
   async take({ why, goal, spot, ...step }) {
-    if (step.x === undefined) return call('act', step);
-    const { part, size, left, top } = this.#view;
-    return call('act', { ...step, x: (step.x - left) / size + part.x, y: (step.y - top) / size + part.y });
+    const fx = job.resolveFixes?.() ?? job.fixes;
+    if (isWaitStep(step)) {
+      if (step.liveWatch || fx?.liveWatch) {
+        return pollLiveWatch({ screen: this, beforeControls: [...this.controls, ...this.cells], readControls: async () => (await call('look'))?.controls ?? [], structuredIO: Boolean(fx?.structuredIO), delayMs: step.watchDelayMs });
+      }
+      return call('act', scaleStepToPage({ ...step, do: 'scroll', dy: step.dy ?? 0.1 }, this.#view));
+    }
+    resetLiveWatch(this);
+    return call('act', scaleStepToPage(step, this.#view));
+  }
+
+  checkProgressLease(curJob, controls = this.controls, stuckText, moreLeftFn) {
+    return checkProgressLease(curJob, controls, this.cells, stuckText, moreLeftFn);
   }
 
   // Dictated words go to the cursor in the tab. No words only ask where that is.
@@ -143,12 +170,12 @@ export class JobScreen {
   // The picture that the model gets with the list.
   shown() {
     const { size } = this.#view;
-    if (job.fixes.large && size < 1) {
+    if (this.#activeFixes.large && size < 1) {
       const steps = Math.min(WIDEST, Math.ceil(VIEW.width / size / STEP.width));
       return canvasOf({ width: steps * STEP.width, height: steps * STEP.height }, (context) => {
         context.scale((steps * STEP.width) / VIEW.width, (steps * STEP.height) / VIEW.height);
         this.draw(context);
-      });
+      }, 'image/jpeg', 0.9);
     }
     const view = document.createElement('canvas');
     Object.assign(view, VIEW);
@@ -223,6 +250,70 @@ export class JobScreen {
   }
 }
 
+// Apply a switch-override specification (e.g. "+map,-sure", "all-off,+letters", "bare") without mutating `baseFixes`.
+export function applyFixesSpec(baseFixes, spec) {
+  const next = { ...baseFixes };
+  if (!spec) return next;
+  const tokens = String(spec)
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  for (const token of tokens) {
+    if (token === 'all-off' || token === 'bare') {
+      for (const key of Object.keys(next)) next[key] = false;
+      continue;
+    }
+    if (token === 'all-on') {
+      for (const key of Object.keys(next)) next[key] = true;
+      continue;
+    }
+    const match = /^([+-])([A-Za-z0-9_]+)$/.exec(token);
+    if (!match) throw new Error(`Invalid fixes switch token "${token}" (expected +name, -name, all-off, all-on, or bare)`);
+    const [, sign, name] = match;
+    if (!Object.hasOwn(next, name)) throw new Error(`Unknown fixes switch "${name}"`);
+    next[name] = sign === '+';
+  }
+  return next;
+}
+
+function readStoredFixesSpec() {
+  try {
+    return globalThis.localStorage?.getItem('vlive.fixes') ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function queryParam(search, key) {
+  const match = new RegExp(`(?:^|[?&])${key}=([^&#]*)`).exec(String(search));
+  if (!match) return '';
+  let decoded = match[1];
+  try {
+    decoded = decodeURIComponent(match[1]);
+  } catch {
+    decoded = match[1];
+  }
+  return decoded.replace(/\+([+-])/g, ' $1').replace(/(^|,)\+(all-(?:off|on))(?=,|$)/g, '$1$2');
+}
+
+// Unified 4-source precedence chain (works identically in standalone tabs and Chrome MV3 side panels):
+//   1. `baseFixes` defaults -> 2. `localStorage` ('vlive.fixes') -> 3. live `#fixes-spec` input -> 4. `?fixes=` / `?bare=1` / `FIXES_OVERRIDE`
+export function resolveFixes(baseFixes = job.fixes, sources = {}) {
+  const storageSpec = sources.storageSpec ?? readStoredFixesSpec();
+  const inputSpec = sources.inputSpec ?? globalThis.document?.getElementById?.('fixes-spec')?.value ?? '';
+  const search = sources.search ?? globalThis.location?.search ?? '';
+  const urlParts = [
+    queryParam(search, 'bare') === '1' ? 'all-off' : '',
+    queryParam(search, 'fixes'),
+    sources.overrideSpec ?? globalThis.FIXES_OVERRIDE ?? '',
+  ].filter(Boolean);
+  let active = { ...baseFixes };
+  for (const spec of [storageSpec, inputSpec, urlParts.join(',')]) {
+    if (spec) active = applyFixesSpec(active, spec);
+  }
+  return active;
+}
+
 export const job = {
   Screen: JobScreen,
   loop: jobLoop,
@@ -232,12 +323,22 @@ export const job = {
   hint: 'Press Start and say what to do on the web page, the whole job in one sentence.',
   label: 'The web page as the model sees it, with a letter for everything that can be used',
   outcomes: {},
+  withFixes(spec) {
+    return { ...this, fixes: applyFixesSpec(this.fixes, spec) };
+  },
+  resolveFixes(baseFixes = this.fixes, sources) {
+    return resolveFixes(baseFixes, sources);
+  },
   typed: true, // a job can also be typed
   // Every help by itself. Each line can be switched off.
   // Key order is preserved verbatim for `vlive_web_requests.txt` delta parity, with spaced section headers for patch isolation.
   fixes: {
     // ---- 1. Page list & reader representation (proven on practice jobs)
     letters: true, // letters instead of numbers, because a number can be a part of the job
+    dragZoom: false, // native drag (including range sliders) and wheel zoom on drawings and maps
+    structuredIO: false, // attach structured DOM outcome codes and diffs alongside legacy result prose
+    liveWatch: false, // bounded 1s live-page snapshot polling on {"do": "wait"} for rising gauges and incoming events
+    progressBudget: false, // renew step lease up to 120 on net-new DOM states while halting state-cycling stalls at 10
     whole: true, // also what is out of sight, and one step reaches it
     stood: true, // what a drawn point covers
     pages: true, // which number is a page of results, and which sign leads to the next one
@@ -247,12 +348,15 @@ export const job = {
     colour: true, // colours in words
     point: true, // a click on a free place of a drawing
     opens: true, // the entry of a menu that opens another one
+    fullText: true, // carry full text of long paragraphs (`full` up to 4000 chars) so `tell` reads them whole
+    richReader: false, // expose tables, rows, cells, repeating cards (`inCard`), and canvas/SVG drawings in `page_reader.js`
     //
     // (end of page list & reader representation)
 
     // ---- 2. Written job intake & baseline fact checks
     written: true, // the model writes down once what it has heard, for the checks of the page
     shown: true, // and reads it again beside the recording
+    shortRequest: true, // short verbless requests use “asks for” wording on step 0 so small models do not type them into fields
     //
     // (end of written job intake)
 
@@ -260,16 +364,21 @@ export const job = {
     check: true, // what the page finds out itself about the job, as a note under the list
     finds: true, // more such notes: the cheapest one, the Nth word, what is counted
     talk: true, // what is said during a job can stop it, change it, let it go on, be a new one, or be for somebody else
+    midAside: false, // keep step budget on mid-job asides, rescue polite additions, and add multi-speaker own-style examples
     //
     // (end of core page facts & mid-job talk)
 
     // ---- 4. Read-back, step budget & spoken language
     tell: true, // a job can end with an answer in words: “read me the first paragraph”
+    relational: false, // session target memory, 2D spatial/size relations, photo-to-button proximity, and exclusion progress
     long: true, // up to 30 steps instead of 15
     tongue: true, // the model reads a job in the language in which it was said, not in English
     marks: true, // which tiles are marked, with their colours
     alike: true, // a name that sounds like one on the page
     closed: true, // a mail has to be opened before it can be forwarded
+    terse: false, // allow JSON alone on easy steps instead of a full reason sentence every time
+    batch: false, // run up to 4 independent non-destructive steps from one answer within the step budget
+    prefetch: false, // pre-read the page (read-only, deduplicated) while the person finishes speaking
     //
     // (end of read-back, step budget & spoken language)
 
@@ -279,6 +388,7 @@ export const job = {
     scrolled: true, // a scroll that has been to the end of the page already, with only scrolls since, is refused
     named: true, // the name of a thing counts like its letter, and the model hears it if nothing is called that
     stays: true, // the first press of a link that `leaves` the website is held back once
+    doneCheck: true, // check open suggestions, unapplied filter buttons, and requested values/options before accepting “done”
     //
     // (end of completion, loop & off-site navigation guards)
 
@@ -286,6 +396,7 @@ export const job = {
     stuck: true, // if nothing came of five steps, the page stops and says so
     pairs: true, // which words are similar is asked once before the first click, and kept
     more: true, // still more notes: what isn't opened yet, how often a thing is there, which dishes carry the picture
+    says_first: true, // live translator: ask plainly first, retry with "The job is ..., and the page says that" when a page notice is overlooked
     unasked: true, // a press that deletes, in a job that says nothing about it, goes to the model once before the user is asked
     //
     // (end of stuck guard, word pairs & extended facts)
@@ -293,26 +404,32 @@ export const job = {
     // ---- 7. Spatial map & careful-mode verification (off by default)
     map: false, // tables as rows and columns, a step to a cell and into a drawing
     careful: false, // the right page first, every part of the job before “done”, and doubted-target checks
+    navigateFirst: true, // open the matching section or detail page before acting or answering from the page in front
     //
     // (end of spatial map & careful-mode verification)
 
     // ---- 8. Experimental / unproven switches (off by default)
     begin: false, // these notes as the first words of the model's own answer instead. More got worse than better with it
+    domCheck: false, // zero-model DOM-vs-job check and structured page location facts for split or bare workers
     empty: false, // a smaller form of `sure`: only if nothing was done at all
     met: false, // a note about a name that sounds like one on an earlier page. The check `spelled` alone is better
     large: false, // a larger picture for a large page, not counted yet
     //
     // (end of experimental switches)
+    patientPause: false, // wait +750 ms before cutting unfinished spoken clauses
 
     // ---- 9. Pre-submit checks & commit confirmation guards
     submit: true, // the check before the last press
     looks: true, // for that check also questions about small parts of the picture
     whom: true, // who a mail goes to, for that check and in the question to the user
+    universalIntent: false, // structured TurnIntent and ControlRisk schemas with structural DOM commit safety
+    stateUndo: false, // allow one corrective checkbox undo on unrequested agent toggles and one commit per user turn
     unsaid: true, // what was filled in without being said is told in that question too
     almost: true, // whether a field holds almost a word of a typed job
     spelled: true, // and whether an earlier page writes the name of a spoken job in another way
     mends: true, // what the check finds goes to the model once before the user is asked
     asks: true, // whatever sends, pays or deletes needs a yes of the user
     leaves: true, // “but don't send it” and “I'll do the rest myself” end the job before that press, with `submit`
+    strictSend: true, // never send, pay, book, sign up or offer to unless the job asks for it, and keep that rule across changes
   },
 };

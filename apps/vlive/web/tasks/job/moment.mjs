@@ -5,7 +5,7 @@
 // far, everything on the page as a list, how far the page goes on, and what the page has checked itself.
 import { colourOf } from '../../lib/text.mjs';
 import { moments } from '../../models/index.mjs';
-import { factsOf } from './facts/index.mjs';
+import { factsOf, isShortRequest } from './facts/index.mjs';
 import { closedEntry } from './facts/mail.mjs';
 import { gridLines, gridsOn, inGrids, MOST_LETTERS } from './map/index.mjs';
 import { aroundIt, inOrder, isAboutAmount, isAboutPlace, namedIn } from './map/order.mjs';
@@ -14,6 +14,7 @@ import { countedBack, goesFromBottom, isAboutLack, isAboutRow, lacking } from '.
 import { alike } from './spoken.mjs';
 import { called, letterFor, marked } from './steps.mjs';
 import { bare, isMarked } from './words.mjs';
+import { formatDomFacts } from './dom_check.mjs';
 
 const MOST_STEPS = 20;
 // A text with more words than this beside a name is something to read.
@@ -198,7 +199,7 @@ function stepsSoFar(past, fixes) {
 // What the page finds out itself about the job, as sentences for the model.
 export const checked = ({ written, controls, seen, past, pairs }, fixes) =>
   fixes.check && written
-    ? factsOf({ job: written, controls, seen, past, pairs, more: fixes.finds, further: fixes.more }).map(({ text }) => text)
+    ? factsOf({ job: written, controls, seen, past, pairs, more: fixes.finds, further: fixes.more, relational: Boolean(fixes.relational) }).map(({ text }) => text)
     : [];
 
 // Every name on the page, also those inside of its drawings and boxes.
@@ -215,7 +216,9 @@ export const asSeen = (written, names) =>
 // has written down what was said, and `spoken` says that it was heard and not typed. `seen`: see `remember` in job_facts.mjs.
 // `met` holds the names on the pages before this one, `pairs` what the model has said about similar words, and `note` a sentence
 // of the page about this step.
-export function moment({ job, written = '', spoken = true, past, controls, seen, pairs, met = [], larger = '', drawn = [], board = null, note = '' }, fixes) {
+export function moment({ job: rawJob, written = '', spoken = true, past, controls, seen, pairs, met = [], larger = '', drawn = [], board = null, note = '' }, fixes) {
+  const asSaid = fixes.shortRequest && spoken && !past.length && written ? moments.unpackHeardWritten(rawJob, written) : '';
+  const job = asSaid && isShortRequest(asSaid, written) ? moments.HEARD_SHORT(asSaid, written) : rawJob;
   // What a table shows in one of its cells isn't listed again.
   const withBoard = board ? [...controls, board] : controls;
   const [grids, told] = fixes.map ? [gridsOn(withBoard), inGrids(controls)] : [[], new Set()];
@@ -235,11 +238,14 @@ export function moment({ job, written = '', spoken = true, past, controls, seen,
       : [];
   const asOnPage = similar.length ? asSeen(written, names) : written;
   const facts = [
+    ...(fixes.dragZoom && controls.some((c) => !c.out && /^(?:slider|drawing|corners)/.test(c.kind ?? '')) ? [moments.dragZoomRule(fixes).trim()] : []),
+    ...(fixes.liveWatch && (past?.some((p) => p?.said === 'wait') || controls.some((c) => c.restless || (!c.out && (/^(?:drawing|corners)/.test(c.kind ?? '') || /(?:switched off|loading|waiting)|°[CF]/i.test(`${c.name ?? ''} ${c.now ?? ''}`))))) ? [moments.liveWatchRule(fixes)] : []),
     ...(fixes.begin ? [] : checked({ written, controls, seen, past, pairs }, fixes)),
     ...(fixes.closed && written ? closedEntry({ job: asOnPage, controls }) : []),
     ...similar.map(([name, there]) => moments.soundsAlike(name, there)),
     ...earlier.map(([name, there]) => moments.soundsAlike(name, there, true)),
     ...(fixes.marks ? tiles(controls) : []),
+    ...(fixes.domCheck && written ? formatDomFacts({ job: written, controls, past }) : []),
   ];
 
   return moments.nextStep({

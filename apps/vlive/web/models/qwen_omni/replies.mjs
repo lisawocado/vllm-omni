@@ -28,6 +28,10 @@ export const nothingCalled = (name, isClosed) =>
 // ---- a step that is held
 export const leadsAway = (link) => `not pressed yet: ${link} leads to another website, and the job ends there. Look on this page first`;
 export const deletesUnasked = (name, of) => `not pressed: ${quoted(name || of)}${name ? forWhom(of) : ''} deletes, and the job says nothing about deleting`;
+export const commitUnasked = (name, of) =>
+  `not pressed: ${quoted(name || of)}${name ? forWhom(of) : ''} sends, pays, books or submits, and the job did not ask for that. ${IF_NOTHING_LEFT}`;
+export const declinedBefore = (name, of) =>
+  `not pressed: the person already said no to ${quoted(name || of)}${name ? forWhom(of) : ''} earlier. ${IF_NOTHING_LEFT}`;
 export const checkedFirst = (reasons) => `not pressed yet, the page checked first: ${reasons.join(' ')}`;
 
 // ---- “done”, or an answer for the person
@@ -55,6 +59,10 @@ export const withOffers = (texts) => `. ${texts.join(' ').replace(/\.$/, '')}`;
 
 // ---- on another page
 export const isElsewhere = (letter, link) => `What the job asks for is done on another page: ${letter}. ${link} opens it.`;
+export const openTargetHint = (letter, link) =>
+  `${letter}. ${link} matches the job and has not been opened yet. Open it first if the full details or controls are on that page.`;
+export const openFirstToRead = (letter, link) =>
+  `not done yet: ${letter}. ${link} matches the job and has not been opened yet. Open it first to read the full text there`;
 export const goThereFirst = (letter, link) =>
   `not done yet: what the job asks for is done on another page, ${letter}. ${link} opens it, so click that first. ` +
   'If it can be done here all the same, take the same step again';
@@ -71,6 +79,12 @@ export const isMissing = (words) =>
 export const isStillOpen = (parts) =>
   `not done yet, ${parts.length > 1 ? 'these parts of the job are' : 'this part of the job is'} still open: ${parts.join('; ')}`;
 export const notSaved = (letter, button, since) => `not done yet: ${letter}. ${button} was ${since}`;
+export const pickSuggestion = (field, suggestions) =>
+  `not done yet: you typed into ${quoted(field)}, and suggestions are open (${suggestions}). Pick one before finishing`;
+export const applyChanges = (letter, button) =>
+  `not done yet: changes were made on the page, and ${letter}. ${button} has not been pressed yet to apply them`;
+export const missingFieldValue = (value, letter, field) =>
+  `not done yet: the job asks for ${quoted(value)}, and ${letter}. ${field} does not show it yet`;
 export const notTriedAgain = (step, answer) => `not done yet: ${step} was answered with ${quoted(answer)}, and it was not tried again since`;
 export const otherChosen = (wanted, dropdown, chosen) => `not done yet: the job says ${quoted(wanted)}, but ${dropdown} is on ${quoted(chosen)}`;
 

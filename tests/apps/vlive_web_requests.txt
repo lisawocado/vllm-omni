@@ -1746,6 +1746,28 @@ like look 11, Expand the sections below, to find and click on the link "urna".
 
 ## look 13, Switch between the tabs to find and click on the link "urna".
 like look 1, Press Submit.
+@ 1:16 -1
++     "Below are 8 worked examples from other pages. Each one shows a moment of another job and the right next step there. The picture is left out. They only show how to decide. Their words and numbers don't belong to the job at hand.",
+@ 1:159 -0
++     "Example 8",
++     "The job: Read out the opening hours of the Oak Branch.",
++     "",
++     "Steps so far:",
++     "none",
++     "",
++     "What can be seen now:",
++     "- text \"Welcome to City Library. New books arrive every Tuesday.\", at 240,120",
++     "A. link \"Home\", now: marked, at 90,60",
++     "B. link \"Catalogue\", at 210,60",
++     "C. link \"Branches\", at 330,60",
++     "D. link \"Oak Branch\", at 180,260",
++     "",
++     "Nothing here can be scrolled.",
++     "",
++     "The right answer:",
++     "The opening hours are not shown on the start page, and \"Oak Branch\" has its own page, so I open it first.",
++     "{\"do\": \"click\", \"on\": \"D\"}",
++     "",
 @ 2:12 -1
 +       "The job: Switch between the tabs to find and click on the link \"urna\".",
 @ 2:18 -3
@@ -1756,7 +1778,7 @@ like look 1, Press Submit.
 +       "Nothing here can be scrolled. \"urna\" from the job is not in sight now, so no letter stands for it.",
 
 ## look 14, Open the 2nd search result.
-like look 1, Press Submit.
+like look 13, Switch between the tabs to find and click on the link "urna".
 @ 2:12 -1
 +       "The job: Open the 2nd search result.",
 @ 2:18 -3
@@ -1766,7 +1788,8 @@ like look 1, Press Submit.
 +       "D. link \"1\", number of a page, now: marked, at 100,160",
 +       "E. link \"2\", number of a page, at 100,200",
 +       "F. link \"3\", number of a page, at 100,240",
-@ 2:23 -0
+@ 2:22 -1
++       "Nothing here can be scrolled.",
 +       "",
 +       "Checked by the page against the job:",
 +       "- Page 1 is open. Links counted on over the pages, 3 on each: page 1 (this one): 1st \"Ann\", 2nd \"Ben\", 3rd \"Cleo\". So the 2nd is on this page, the 2nd link there.",
@@ -1977,6 +2000,28 @@ like look 30, Type the 3rd word.
 
 ## look 32, Click on the link "urna.".
 like look 31, Enter 03/04/2016 and press Submit.
+@ 1:16 -1
++     "Below are 8 worked examples from other pages. Each one shows a moment of another job and the right next step there. The picture is left out. They only show how to decide. Their words and numbers don't belong to the job at hand.",
+@ 1:159 -0
++     "Example 8",
++     "The job: Read out the opening hours of the Oak Branch.",
++     "",
++     "Steps so far:",
++     "none",
++     "",
++     "What can be seen now:",
++     "- text \"Welcome to City Library. New books arrive every Tuesday.\", at 240,120",
++     "A. link \"Home\", now: marked, at 90,60",
++     "B. link \"Catalogue\", at 210,60",
++     "C. link \"Branches\", at 330,60",
++     "D. link \"Oak Branch\", at 180,260",
++     "",
++     "Nothing here can be scrolled.",
++     "",
++     "The right answer:",
++     "The opening hours are not shown on the start page, and \"Oak Branch\" has its own page, so I open it first.",
++     "{\"do\": \"click\", \"on\": \"D\"}",
++     "",
 @ 2:12 -1
 +       "The job: Click on the link \"urna.\".",
 @ 2:18 -2
@@ -2029,16 +2074,18 @@ like look 36, Search for "python" and open the first one.
 +       "- Nothing that can be seen now is written exactly \"PYTHON\" as in the job. Written another way: A (\"python\"), B (\"Python\").",
 
 ## look 38, Type the number of blocks into the textbox and press Submit.
-like look 37, Click "PYTHON".
+like look 1, Press Submit.
 @ 2:12 -1
 +       "The job: Type the number of blocks into the textbox and press Submit.",
-@ 2:18 -2
+@ 2:18 -3
 +       "- item \"block\", at 100,40",
 +       "- item \"block\", at 100,80",
 +       "- item \"block\", at 100,120",
 +       "A. number field, now: it says \"3\", at 100,160",
 +       "B. button \"Submit\", at 100,200",
-@ 2:24 -1
+@ 2:23 -0
++       "",
++       "Checked by the page against the job:",
 +       "- \"block\" is there 3 times on the page. The number field (A) says 3, the same number.",
 
 ## look 39, Type the number of blocks into the textbox and press Submit.
@@ -2152,7 +2199,7 @@ like job, a spoken job in Chinese, 3
 ## job, a spoken job in Chinese, 5
 like job, a spoken job in Chinese, 4
 @ 2:23 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
 
 ## job, names that sound alike, 1
 like squares, a stop while it clicks
@@ -2259,11 +2306,6 @@ like job, a name on an earlier page, 3
 +       "B. text field \"to:\", now: empty, at 100,80",
 @ 2:29 -4
 
-## job, a name on an earlier page, 5
-like job, a name on an earlier page, 4
-@ 2:23 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"send forward\"), B (text field \"to:\"))",
-
 ## job, no recording in writing, 1
 like squares, a stop while it clicks
 @ 1:0 -62
@@ -2305,7 +2347,7 @@ like job, no recording in writing, 3
 ## job, no recording in writing, 5
 like job, no recording in writing, 4
 @ 2:23 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
 
 ## job, scrolling to and fro, 1
 like squares, a stop while it clicks
@@ -2361,7 +2403,7 @@ like job, scrolling to and fro, 5
 ## job, scrolling to and fro, 7
 like job, scrolling to and fro, 6
 @ 2:25 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"More\"))",
++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
 
 ## job, nothing happens, 1
 like squares, a stop while it clicks
@@ -2435,21 +2477,16 @@ like job, on and off again, 1
 ## job, on and off again, 3
 like job, on and off again, 2
 @ 2:16 -0
-+       "- click button \"More\" (the page changed: it is no longer marked)",
++       "- click button \"More\" (not clicked again: it is marked already, and a second click would take that back. If nothing else is left to do, say that the job is done)",
 
 ## job, on and off again, 4
 like job, on and off again, 3
 @ 2:17 -0
-+       "- click button \"More\" (refused, this step only switches it on and off again. Not used yet on this page: A (text field))",
-
-## job, on and off again, 5
-like job, on and off again, 4
-@ 2:18 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
++       "- click button \"More\" (the page changed: it is no longer marked)",
 
 ## job, round in a circle, 1
-like job, on and off again, 5
-@ 2:15 -4
+like job, on and off again, 4
+@ 2:15 -3
 +       "none",
 
 ## job, round in a circle, 2
@@ -2477,14 +2514,9 @@ like job, round in a circle, 5
 @ 2:19 -0
 +       "- click text field (refused, this step and the one after it only go round in a circle)",
 
-## job, round in a circle, 7
-like job, round in a circle, 6
-@ 2:20 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
-
 ## job, answers that are no step, 1
-like job, round in a circle, 7
-@ 2:15 -6
+like job, round in a circle, 6
+@ 2:15 -5
 +       "none",
 
 ## job, answers that are no step, 2
@@ -2502,14 +2534,9 @@ like job, answers that are no step, 3
 @ 2:17 -0
 +       "- click text field (nothing changed)",
 
-## job, answers that are no step, 5
-like job, answers that are no step, 4
-@ 2:18 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"More\"))",
-
 ## job, more steps than are told, 1
-like job, answers that are no step, 5
-@ 2:15 -4
+like job, answers that are no step, 4
+@ 2:15 -3
 +       "none",
 
 ## job, more steps than are told, 2
@@ -2625,7 +2652,7 @@ like job, more steps than are told, 22
 ## job, more steps than are told, 24
 like job, more steps than are told, 23
 @ 2:16 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"More\"))",
++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
 
 ## job, a link that leaves, 1
 like look 1, Press Submit.
@@ -2645,13 +2672,30 @@ like job, a link that leaves, 2
 @ 2:16 -0
 +       "- click link \"News\" (the page changed)",
 
-## job, a link that leaves, 4
-like job, a link that leaves, 3
-@ 2:17 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Close\"))",
-
 ## job, pages of results, 1
 like look 1, Press Submit.
+@ 1:16 -1
++     "Below are 8 worked examples from other pages. Each one shows a moment of another job and the right next step there. The picture is left out. They only show how to decide. Their words and numbers don't belong to the job at hand.",
+@ 1:159 -0
++     "Example 8",
++     "The job: Read out the opening hours of the Oak Branch.",
++     "",
++     "Steps so far:",
++     "none",
++     "",
++     "What can be seen now:",
++     "- text \"Welcome to City Library. New books arrive every Tuesday.\", at 240,120",
++     "A. link \"Home\", now: marked, at 90,60",
++     "B. link \"Catalogue\", at 210,60",
++     "C. link \"Branches\", at 330,60",
++     "D. link \"Oak Branch\", at 180,260",
++     "",
++     "Nothing here can be scrolled.",
++     "",
++     "The right answer:",
++     "The opening hours are not shown on the start page, and \"Oak Branch\" has its own page, so I open it first.",
++     "{\"do\": \"click\", \"on\": \"D\"}",
++     "",
 @ 2:12 -1
 +       "The job: Search for \"Dan\", then click the 5th search result.",
 @ 2:18 -3
@@ -2684,20 +2728,17 @@ like job, pages of results, 2
 @ 2:16 -0
 +       "- click link \"Eve\" (the page changed)",
 
-## job, pages of results, 4
-like job, pages of results, 3
-@ 2:17 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (link \"Dan\"), C (link \"Fay\"), D (link \"1\"), F (link \"3\"))",
-
 ## job, tabs that were looked at, 1
-like look 1, Press Submit.
+like job, pages of results, 3
 @ 2:12 -1
 +       "The job: Switch between the tabs to find and click on the link \"urna\".",
-@ 2:18 -3
+@ 2:15 -2
++       "none",
+@ 2:19 -8
 +       "A. link \"1\", number of a page, now: marked, at 100,40",
 +       "B. link \"2\", number of a page, at 100,80",
 +       "C. link \"3\", number of a page, at 100,120",
-@ 2:22 -1
+@ 2:28 -2
 +       "Nothing here can be scrolled. \"urna\" from the job is not in sight now, so no letter stands for it.",
 
 ## job, tabs that were looked at, 2
@@ -2707,11 +2748,6 @@ like job, tabs that were looked at, 1
 @ 2:18 -2
 +       "A. link \"1\", number of a page, at 100,40",
 +       "B. link \"2\", number of a page, now: marked, at 100,80",
-
-## job, tabs that were looked at, 3
-like job, tabs that were looked at, 2
-@ 2:16 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (link \"1\"), C (link \"3\"))",
 
 ## job, an offer that nobody took, 1
 like look 1, Press Submit.
@@ -2740,11 +2776,6 @@ like job, an offer that nobody took, 2
 @ 2:19 -1
 @ 2:24 -2
 +       "- The page offered \"Oslo, Norway\" for \"From\" when \"Oslo\" was typed (A). Nobody clicked it, and it is gone now. Typing there again brings it back.",
-
-## job, an offer that nobody took, 4
-like job, an offer that nobody took, 3
-@ 2:17 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
 
 ## job, words that are similar, 1
 like look 1, Press Submit.
@@ -2792,7 +2823,7 @@ like job, words that are similar, 3
 ## job, words that are similar, 5
 like job, words that are similar, 4
 @ 2:17 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (checkbox \"laughable\"), B (checkbox \"water\"), C (checkbox \"carve\"))",
++       "- say that the job is done (not done yet: the job asks for \"water\", and B. checkbox \"water\" does not show it yet)",
 
 ## job, shades of a colour, 1
 like look 1, Press Submit.
@@ -2821,11 +2852,6 @@ like job, shades of a colour, 1
 like job, shades of a colour, 2
 @ 2:16 -0
 +       "- click button \"Submit\" (not pressed yet, the page checked first: B is red and not marked. C is marked and not red.)",
-
-## job, shades of a colour, 4
-like job, shades of a colour, 3
-@ 2:17 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
 
 ## job, tiles without a colour, 1
 like look 1, Press Submit.
@@ -2868,11 +2894,6 @@ like look 1, Press Submit.
 +       "B. item, now: marked, at 100,80",
 +       "C. button \"Submit\", at 100,120",
 
-## job, tiles without a colour, 6
-like job, tiles without a colour, 5
-@ 2:17 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
-
 ## job, blocks to count, 1
 like look 1, Press Submit.
 @ 2:12 -1
@@ -2906,11 +2927,6 @@ like look 1, Press Submit.
 @ 2:18 -3
 +       "A. text field, now: it says \"2\", at 100,40",
 +       "B. button \"Submit\", at 100,80",
-
-## job, blocks to count, 5
-like job, blocks to count, 4
-@ 2:17 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
 
 ## job, too much on the plate, 1
 like look 1, Press Submit.
@@ -2952,11 +2968,6 @@ like job, too much on the plate, 2
 @ 2:16 -0
 +       "- click button \"Order!\" (not pressed yet, the page checked first: Numbers now: 1 of \"Salad\", 1 of \"Bread\", all others 0. Together 2, but \"Bread\" doesn't have the picture \"vegan\", so 1 counts. The job asks for 2, so 1 more.)",
 
-## job, too much on the plate, 4
-like job, too much on the plate, 3
-@ 2:17 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"-\" for \"Salad\"), C (item \"-\" for \"Bread\"), D (item \"+\" for \"Bread\"), E (item \"-\" for \"Curry\"), F (item \"+\" for \"Curry\"), G (item \"-\" for \"Cola\"), H (item \"+\" for \"Cola\"))",
-
 ## job, a rare name, 1
 like look 1, Press Submit.
 @ 2:12 -1
@@ -2974,11 +2985,6 @@ like job, a rare name, 1
 like job, a rare name, 2
 @ 2:16 -0
 +       "- click button \"Send\" (not pressed yet, the page checked first: The text field \"to:\" (A) says \"Barbara\", the job says \"Babara\". That is not the same.)",
-
-## job, a rare name, 4
-like job, a rare name, 3
-@ 2:17 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for?)",
 
 ## job, an empty field, 1
 like look 1, Press Submit.
@@ -2998,11 +3004,6 @@ like job, an empty field, 1
 like job, an empty field, 2
 @ 2:16 -0
 +       "- click button \"Send\" (not pressed yet, the page checked first: The field \"to:\" is still empty.)",
-
-## job, an empty field, 4
-like job, an empty field, 3
-@ 2:17 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field \"to:\"))",
 
 ## job, a trash that nobody asked for, 1
 like squares, a stop while it clicks
@@ -3058,11 +3059,6 @@ like job, a trash that nobody asked for, 3
 like job, a trash that nobody asked for, 4
 @ 2:23 -0
 +       "- click item \"Ann Hello there\" (the page changed)",
-
-## job, a trash that nobody asked for, 6
-like job, a trash that nobody asked for, 5
-@ 2:24 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"star\" for \"Ann Hello there\"), D (item \"star\" for \"Ben Lunch\"), E (item \"trash\" for \"Ben Lunch\"), F (item \"Ben Lunch\"))",
 
 ## job, a yes by voice, then the next one, 1
 like look 1, Press Submit.
@@ -3298,11 +3294,6 @@ like job, changed by voice when it is done, 1
 +       "- type \"Ann\" into text field (the page changed)",
 
 ## job, changed by voice when it is done, 3
-like job, changed by voice when it is done, 2
-@ 2:16 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
-
-## job, changed by voice when it is done, 4
 like squares, a stop while it clicks
 @ 1:3 -1
 +     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language. Say who the speaker is talking to, and what the speaker wants, in two short sentences. Go by what the speaker wants, not by single words. Do not do what the speaker wants. Then call the request tool once.",
@@ -3337,8 +3328,8 @@ like squares, a stop while it clicks
 @ 3:10 -1
 +  "regex": "[^.<{\\n]+\\.[\")]{0,2} [^.<{\\n]+\\.[\")]{0,2}\\n<tool_call>\\n\\{\"name\": \"request\", \"arguments\": \\{\"kind\": \"(stop_request|continuation_request|change_request|new_request|words_to_someone_else)\"\\}\\}\\n</tool_call>"
 
-## job, changed by voice when it is done, 5
-like job, changed by voice when it is done, 4
+## job, changed by voice when it is done, 4
+like job, changed by voice when it is done, 3
 @ 1:3 -1
 +     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language, to change the job. Say what the whole job is now, in one sentence, for somebody who has not heard the job before. Keep everything of the job that the speaker does not change, with the same words and names. Do not do the job.",
 @ 1:6 -32
@@ -3359,23 +3350,12 @@ like job, changed by voice when it is done, 4
 @ 3:10 -1
 +  "regex": " [^\\n]+"
 
-## job, changed by voice when it is done, 6
+## job, changed by voice when it is done, 5
 like look 1, Press Submit.
 @ 2:12 -1
 +       "The job: Enter Ben.",
 @ 2:15 -1
 +       "- type \"Ann\" into text field (the page changed)",
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
-
-## job, changed by voice when it is done, 7
-like job, changed by voice when it is done, 6
-@ 2:17 -0
-+       "- type \"Ben\" into text field (the page changed)",
-
-## job, changed by voice when it is done, 8
-like job, changed by voice when it is done, 7
-@ 2:18 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
 
 ## job, changed by typing after a stop of the page, 1
 like look 1, Press Submit.
@@ -3388,6 +3368,11 @@ like job, changed by typing after a stop of the page, 1
 +       "- click button \"Submit\" (not pressed yet, the page checked first: Nothing was clicked, typed or chosen on this page yet.)",
 
 ## job, changed by typing after a stop of the page, 3
+like job, changed by typing after a stop of the page, 2
+@ 2:16 -0
++       "- click button \"Submit\" (not pressed: \"Submit\" sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done)",
+
+## job, changed by typing after a stop of the page, 4
 like squares, a stop while it clicks
 @ 1:3 -1
 +     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language. Say who the speaker is talking to, and what the speaker wants, in two short sentences. Go by what the speaker wants, not by single words. Do not do what the speaker wants. Then call the request tool once.",
@@ -3414,12 +3399,12 @@ like squares, a stop while it clicks
 +     "{\"type\": \"function\", \"function\": {\"name\": \"request\", \"description\": \"Say what kind of request it is.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"kind\": {\"type\": \"string\", \"enum\": [\"stop_request\", \"continuation_request\", \"change_request\", \"new_request\", \"words_to_someone_else\"], \"description\": \"stop_request: the speaker wants the person working on the web page to stop now, for now or for good: stop, wait, not yet, leave it, cancel or forget it. Also when the speaker says no to a question of the page, wants to do the rest themselves, or has had enough. continuation_request: the speaker agrees, or wants the person working on the web page to go on with the job as it is. change_request: the speaker corrects the job, adds something to it, takes a part of it back, or says more exactly what is meant, so the rest of the job still counts. Also when the speaker begins with stop, no or wait and then says what is right. new_request: the speaker wants something else on a web page that has nothing to do with the job. words_to_someone_else: anything else, such as a remark or words to another person, a child or a pet, on the phone or from a film.\"}}, \"required\": [\"kind\"]}}}",
 @ 2:3 -5
 +     "type": "text",
-+     "text": "The job was \"Go.\" The page has just asked the speaker: \"I am not sure about this: Nothing was clicked, typed or chosen on this page yet. Say yes if “Submit” should be pressed\" Now the speaker says: \"no, Ben\""
++     "text": "The job was \"Go.\" It is done. Now the speaker says: \"no, Ben\""
 @ 3:10 -1
 +  "regex": "[^.<{\\n]+\\.[\")]{0,2} [^.<{\\n]+\\.[\")]{0,2}\\n<tool_call>\\n\\{\"name\": \"request\", \"arguments\": \\{\"kind\": \"(stop_request|continuation_request|change_request|new_request|words_to_someone_else)\"\\}\\}\\n</tool_call>"
 
-## job, changed by typing after a stop of the page, 4
-like job, changed by typing after a stop of the page, 3
+## job, changed by typing after a stop of the page, 5
+like job, changed by typing after a stop of the page, 4
 @ 1:3 -1
 +     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language, to change the job. Say what the whole job is now, in one sentence, for somebody who has not heard the job before. Keep everything of the job that the speaker does not change, with the same words and names. Do not do the job.",
 @ 1:6 -32
@@ -3432,7 +3417,7 @@ like job, changed by typing after a stop of the page, 3
 +     "The job was: Write \"See you soon\" on the card and print it. It is done. Now \"Once more, on blue paper.\" The job is now: Print the card with \"See you soon\" once more, on blue paper.",
 +     "The job was: 把报告发给王老师。 It is still being done. Now \"不对，是发给李老师。\" The job is now: 把报告发给李老师。"
 @ 2:4 -1
-+     "text": "The job was: Go. The page has just asked the speaker: \"I am not sure about this: Nothing was clicked, typed or chosen on this page yet. Say yes if “Submit” should be pressed\" Now the speaker says: \"no, Ben\""
++     "text": "The job was: Go. It is done. Now the speaker says: \"no, Ben\""
 @ 3:1 -1
 +   "content": "The job is now:"
 @ 3:8 -1
@@ -3440,17 +3425,23 @@ like job, changed by typing after a stop of the page, 3
 @ 3:10 -1
 +  "regex": " [^\\n]+"
 
-## job, changed by typing after a stop of the page, 5
+## job, changed by typing after a stop of the page, 6
 like look 1, Press Submit.
 @ 2:12 -1
 +       "The job: Go to Ben.",
 @ 2:15 -1
 +       "- click button \"Submit\" (not pressed yet, the page checked first: Nothing was clicked, typed or chosen on this page yet.)",
++       "- click button \"Submit\" (not pressed: \"Submit\" sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done)",
 
-## job, changed by typing after a stop of the page, 6
-like job, changed by typing after a stop of the page, 5
-@ 2:15 -1
-+       "- 2 times: click button \"Submit\" (not pressed yet, the page checked first: Nothing was clicked, typed or chosen on this page yet.)",
+## job, changed by typing after a stop of the page, 7
+like job, changed by typing after a stop of the page, 6
+@ 2:17 -0
++       "- click button \"Submit\" (not pressed yet, the page checked first: Nothing was clicked, typed or chosen on this page yet.)",
+
+## job, changed by typing after a stop of the page, 8
+like job, changed by typing after a stop of the page, 7
+@ 2:18 -0
++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
 
 ## job, a second half, 1
 like squares, a stop while it clicks
@@ -3491,11 +3482,6 @@ like job, a second half, 3
 +       "- type \"Ann\" into text field (the page changed)",
 
 ## job, a second half, 5
-like job, a second half, 4
-@ 2:23 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
-
-## job, a second half, 6
 like squares, a stop while it clicks
 @ 1:3 -1
 +     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language. Say who the speaker is talking to, and what the speaker wants, in two short sentences. Go by what the speaker wants, not by single words. Do not do what the speaker wants. Then call the request tool once.",
@@ -3530,7 +3516,7 @@ like squares, a stop while it clicks
 @ 3:10 -1
 +  "regex": "[^.<{\\n]+\\.[\")]{0,2} [^.<{\\n]+\\.[\")]{0,2}\\n<tool_call>\\n\\{\"name\": \"request\", \"arguments\": \\{\"kind\": \"(stop_request|continuation_request|change_request|new_request|words_to_someone_else)\"\\}\\}\\n</tool_call>"
 
-## job, a second half, 7
+## job, a second half, 6
 like squares, a stop while it clicks
 @ 1:0 -62
 @ 2:5 -1
@@ -3545,14 +3531,14 @@ like squares, a stop while it clicks
 @ 3:8 -4
 + "max_tokens": 220,
 
-## job, a second half, 8
-like job, a second half, 7
+## job, a second half, 7
+like job, a second half, 6
 @ 1:11 -1
 +     "text": "Listen to the provided speech and produce a translation in English text."
 @ 2:1 -1
 +   "content": "The English translation of this audio is: \""
 
-## job, a second half, 9
+## job, a second half, 8
 like look 1, Press Submit.
 @ 2:3 -0
 +     "type": "input_audio",
@@ -3566,12 +3552,6 @@ like look 1, Press Submit.
 +       "The job: what the person says in the recording. Written down from it, where a name may be spelled differently: Enter Ann and press Submit.",
 @ 2:15 -1
 +       "- type \"Ann\" into text field (the page changed)",
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
-
-## job, a second half, 10
-like job, a second half, 9
-@ 2:23 -1
-+       "- 2 times: say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
 
 ## job, a second half before the first step, 1
 like squares, a stop while it clicks
@@ -3681,7 +3661,7 @@ like look 1, Press Submit.
 ## job, a second half before the first step, 8
 like job, a second half before the first step, 7
 @ 2:22 -1
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"Submit\"))",
++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
 
 ## job, stopped, and then on again, 1
 like look 1, Press Submit.
@@ -3740,11 +3720,6 @@ like look 1, Press Submit.
 @ 2:15 -1
 +       "- type \"Ann\" into text field (the page changed)",
 
-## job, stopped, and then on again, 6
-like job, stopped, and then on again, 5
-@ 2:16 -0
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: B (button \"Submit\"))",
-
 ## job, something new, 1
 like look 1, Press Submit.
 @ 2:12 -1
@@ -3753,7 +3728,7 @@ like look 1, Press Submit.
 ## job, something new, 2
 like job, something new, 1
 @ 2:15 -1
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"Submit\"))",
++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
 
 ## job, something new, 3
 like squares, a stop while it clicks
@@ -3827,7 +3802,7 @@ like look 1, Press Submit.
 ## job, something new, 7
 like job, something new, 6
 @ 2:22 -1
-+       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"Submit\"))",
++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
 
 ## job, an answer in words, 1
 like look 1, Press Submit.
@@ -3842,7 +3817,7 @@ like look 1, Press Submit.
 ## job, an answer in words, 2
 like job, an answer in words, 1
 @ 2:15 -1
-+       "- say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for? Not used yet on this page: A (button \"Order\"))",
++       "- say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for?)",
 
 ## job, an answer in words, 3
 like job, an answer in words, 2
@@ -3897,12 +3872,12 @@ like look 1, Press Submit.
 ## job, a press and an answer, 2
 like job, a press and an answer, 1
 @ 2:15 -1
-+       "- tell the person \"Open from nine to five.\" (not told yet, the page asks first: nothing was clicked, typed or chosen so far, is everything else done that the job asks for? Not used yet on this page: A (button \"Order\"))",
++       "- tell the person \"Open from nine to five.\" (not told yet, the page asks first: nothing was clicked, typed or chosen so far, is everything else done that the job asks for?)",
 
 ## job, a press and an answer, 3
 like job, a press and an answer, 2
 @ 2:16 -0
-+       "- say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for? Not used yet on this page: A (button \"Order\"))",
++       "- say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for?)",
 
 ## without “letters”, look 1, Press Submit.
 like look 1, Press Submit.
@@ -3965,6 +3940,22 @@ like look 1, Press Submit.
 +     "{\"do\": \"click\", \"on\": 5}",
 @ 2:24 -1
 +       "The picture shows the page now. The small red numbers are ours, as in the list.",
+
+## with “dragZoom”, look 41, Pull the slider to the right.
+like look 41, Pull the slider to the right.
+@ 2:24 -0
++       "Checked by the page against the job:",
++       "- {\"do\": \"drag\", \"on\": \"C\", \"value\": 60}   sets slider C to 60 (or \"to\": [420, 260] to drag a card/canvas item)",
++       "{\"do\": \"zoom\", \"on\": \"C\", \"direction\": \"in\"}   zooms \"in\" or \"out\" (or \"scale\") on a map or drawing",
++       "",
+
+## with “liveWatch”, look 24, Buy the cheapest one.
+like look 24, Buy the cheapest one.
+@ 2:25 -0
++       "- {\"do\": \"wait\"}   waits for a live timer, gauge, or incoming state on the page to update before the next check",
+
+## with “progressBudget”, job, more steps than are told, 11
+"no request"
 
 ## without “whole”, look 1, Press Submit.
 like look 1, Press Submit.
@@ -4030,12 +4021,29 @@ like squares, a stop while it clicks
 @ 3:8 -4
 + "max_tokens": 220,
 
+## with “midAside”, job, a no by voice, 3
+like job, a no by voice, 3
+@ 1:3 -1
++     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language. Say who the speaker is talking to, and what the speaker wants, in two short sentences. Go by what the speaker wants, not by single words. Do not do what the speaker wants. Other people may talk at the same time, before or after, also louder or longer. If someone is talking to the person working on the web page, go by those words and leave the rest aside. Then call the request tool once.",
+@ 1:24 -0
++     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"妈，有人敲门，你去开一下好吗？\" The speaker is talking to their mother. The speaker wants their mother to answer the door. {\"kind\": \"words_to_someone_else\"}",
++     "The job was \"Find the train to Leeds and book the early one.\" It is still being done. Now \"Hang on, Dad, the kettle is boiling!\" The speaker is talking to their father. The speaker wants their father to wait because the kettle is boiling. {\"kind\": \"words_to_someone_else\"}",
++     "The job was \"Set the alarm to seven and save it.\" It is still being done. Now \"Hör auf damit, Jonas, das tut ihr weh!\" The speaker is talking to Jonas. The speaker wants Jonas to stop because he is hurting someone. {\"kind\": \"words_to_someone_else\"}",
++     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"Thanks! And a coffee, please.\" The speaker is talking to the person working on the web page. The speaker thanks them and wants a coffee added in addition to the paint. {\"kind\": \"change_request\"}",
++     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"再来一杯咖啡。\" The speaker is talking to the person working on the web page. The speaker wants a coffee added as well. {\"kind\": \"change_request\"}",
++     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"Bella, off the bed! Oh, and two brushes too.\" The speaker is talking to the person working on the web page. The speaker wants two brushes added while telling Bella to get off the bed. {\"kind\": \"change_request\"}",
+
 ## without “tell”, job, an answer in words, 1
 like job, an answer in words, 1
 @ 1:11 -1
 
+## with “relational”, look 40, Mark the numbers below as odd or even.
+like look 40, Mark the numbers below as odd or even.
+@ 2:29 -0
++       "- Spatial relation match: B (button \"even\" for \"-3\").",
+
 ## without “long”, job, more steps than are told, 16
-"no request"
+like with “progressBudget”, job, more steps than are told, 11
 
 ## without “tongue”, job, a spoken job, 1
 like job, a spoken job, 1
@@ -4056,6 +4064,18 @@ like job, names that sound alike, 3
 ## without “closed”, look 7, Forward Ann Ben's latest email.
 like look 7, Forward Ann Ben's latest email.
 @ 2:28 -1
+
+## with “terse”, look 1, Press Submit.
+like look 1, Press Submit.
+@ 1:5 -1
++     "For an easy single-clause step (a direct click, type, or choice), answer with the JSON line alone. Only write one short sentence before the JSON when you need to count, compare, filter numbers, or handle a page message. Use one of these:",
+
+## with “batch”, look 1, Press Submit.
+like look 1, Press Submit.
+@ 1:3 -1
++     "You use a web page for a person. Work out the next step, or up to 4 independent form steps in a row.",
+@ 1:11 -0
++     "When several independent fields, checkboxes, or radio buttons on this page need to be filled or toggled, you may output up to 4 JSON lines in a row (one per line). Stop before any button that submits, pays, deletes, opens a menu, or changes the page.",
 
 ## without “sure”, job, an answer in words, 2
 like job, an answer in words, 2
@@ -4080,24 +4100,21 @@ like job, a link that leaves, 2
 @ 2:15 -1
 +       "- click link \"News\" (the page changed)",
 
+## without “doneCheck”, job, a spoken job in Chinese, 5
+like job, a spoken job in Chinese, 5
+@ 2:23 -1
++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field))",
+
 ## without “stuck”, job, nothing happens, 8
-like look 1, Press Submit.
-@ 2:3 -0
-+     "type": "input_audio",
-+     "input_audio": {
-+      "data": "UklGRioAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQYAAAABAAIAAwA=",
-+      "format": "wav"
-+     }
-+    },
-+    {
-@ 2:12 -1
+like without “doneCheck”, job, a spoken job in Chinese, 5
+@ 2:19 -1
 +       "The job: what the person says in the recording. Written down from it, where a name may be spelled differently: Go.",
-@ 2:15 -1
+@ 2:22 -2
 +       "- 2 times: click button \"More\" (nothing changed)",
 +       "- click button \"More\" (refused, this step did nothing twice. Not used yet on this page: A (text field))",
 +       "- click button \"More\" (nothing changed)",
 +       "- click button \"More\" (refused, this step did nothing twice. Not used yet on this page: A (text field))",
-@ 2:18 -3
+@ 2:26 -3
 +       "A. text field, now: empty, at 100,40",
 +       "B. button \"More\", at 100,80",
 
@@ -4121,12 +4138,18 @@ like look 7, Forward Ann Ben's latest email.
 @ 2:27 -1
 
 ## without “unasked”, job, a trash that nobody asked for, 4
-like without “long”, job, more steps than are told, 16
+like with “progressBudget”, job, more steps than are told, 11
 
 ## with “careful”, look 3, How many shapes are red?
 like look 3, How many shapes are red?
 @ 1:11 -0
 +     "{\"do\": \"tell\", \"text\": \"Open until 6 PM\"}   tells the person what they want to hear, word for word as it stands on the page. Of a longer text the first eight words are enough, the page reads the rest. This ends the job, so do it last",
+
+## without “navigateFirst”, look 13, Switch between the tabs to find and click on the link "urna".
+like look 13, Switch between the tabs to find and click on the link "urna".
+@ 1:16 -1
++     "Below are 7 worked examples from other pages. Each one shows a moment of another job and the right next step there. The picture is left out. They only show how to decide. Their words and numbers don't belong to the job at hand.",
+@ 1:158 -19
 
 ## with “begin”, job, scrolling to and fro, 6
 like job, scrolling to and fro, 6
@@ -4140,6 +4163,11 @@ like job, scrolling to and fro, 6
 + "continue_final_message": true,
 + "add_generation_prompt": false
 
+## with “domCheck”, look 5, How many Large items are there?
+like look 5, How many Large items are there?
+@ 2:28 -0
++       "- DOM locations: \"Large\" is not found on this page.",
+
 ## with “met”, job, names that sound alike, 4
 like job, names that sound alike, 4
 @ 2:30 -0
@@ -4147,18 +4175,40 @@ like job, names that sound alike, 4
 +       "- \"Nanny\" is heard in the recording, but is not written on the page. \"Nani\" on an earlier page sounds alike.",
 +       "",
 
-## without “submit”, job, a last press that is left to the user, 3
-like job, a yes by voice, then the next one, 2
-@ 2:6 -1
-+       "The page has just told the user: “Say yes if “Submit” should be pressed”.",
-@ 2:14 -1
-+      "data": "UklGRigAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQQAAAAEAAUA",
+## without “submit”, job, a spoken job in Chinese, 4
+like job, a spoken job in Chinese, 4
+@ 2:22 -1
++       "- click button \"Submit\" (not pressed: \"Submit\" sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done)",
 
 ## without “looks”, job, tiles without a colour, 3
-like without “long”, job, more steps than are told, 16
+like with “progressBudget”, job, more steps than are told, 11
 
 ## without “whom”, job, an empty field, 3
-like without “long”, job, more steps than are told, 16
+like with “progressBudget”, job, more steps than are told, 11
+
+## with “universalIntent”, job, no recording in writing, 4
+like squares, which one, nothing before
+@ 1:1 -43
++   "content": "Return ONLY a single valid JSON object {\"risk\":\"...\"} matching control_risk."
+@ 2:6 -2
++       "Classify pressing this web control by its intrinsic UI role ONLY into strict JSON {\"risk\":\"safe_ui\"|\"cart_or_draft\"|\"irreversible_commit\"|\"destructive_delete\"|\"security_bypass\"}.",
++       "Use \"safe_ui\" for navigation links/tabs/form-openers (e.g. \"预订申请\"), local simulation/player/appliance start/stop/play (e.g. \"开始加热\", \"Play\"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; \"cart_or_draft\" for add-to-cart/bag/basket, save-draft, or reversible \"Archive\"/\"归档\" moves; \"irreversible_commit\" ONLY for final submit/pay/place-order/send-message/book/transfer/sign-out; \"destructive_delete\" for delete/remove/clear/close-account; \"security_bypass\" for SSL/security bypass.",
++       "Control: kind=button, name=\"Submit\""
+@ 2:10 -7
+@ 2:25 -1
++ "max_tokens": 48
+
+## with “stateUndo”, job, a spoken job, 4
+like with “universalIntent”, job, no recording in writing, 4
+@ 1:1 -1
++   "content": "Return ONLY a single valid JSON object matching turn_intent. No prose or markdown."
+@ 2:6 -3
++       "Classify the user utterance into strict JSON with exact keys: turn_act (\"task\"|\"stop\"|\"modify\"|\"confirm_yes\"|\"confirm_no\"|\"aside\"), expects_answer, withholds_commit, authorized_delete, references_prior_turn (booleans), authorized_commit (\"none\"|\"cart_or_draft\"|\"submit_or_pay\"), goal_kind (\"filter_or_view\"|\"prepare_or_cart\"|\"commit_action\"|\"answer_question\"|\"edit_fields\"), requirements (up to 6 short atomic requested items/values/targets).",
++       "Set authorized_commit=\"submit_or_pay\" whenever the user explicitly asks to submit, send, re-submit (\"send it in\", \"send it in again\"), pay, order, or book; use goal_kind=\"prepare_or_cart\" and authorized_commit=\"cart_or_draft\" (NOT \"filter_or_view\") for compare/find-then-prepare requests (e.g. compare items and add one to cart, find an email and prepare a forward/draft, archive); use \"filter_or_view\" ONLY when purely browsing/filtering/sorting with no cart/draft/edit; use authorized_commit=\"none\" when withholding commit.",
++       "Turn state: task.",
++       "User utterance: Enter Ann and press Submit."
+@ 2:19 -1
++ "max_tokens": 160
 
 ## without “unsaid”, job, something that was not said, 4
 like job, something that was not said, 4
@@ -4166,41 +4216,15 @@ like job, something that was not said, 4
 +       "The page has just told the user: “Say yes if “Order” should be pressed”.",
 
 ## without “almost”, job, a rare name, 3
-like without “long”, job, more steps than are told, 16
+like with “progressBudget”, job, more steps than are told, 11
 
 ## without “spelled”, job, names that sound alike, 5
-like without “long”, job, more steps than are told, 16
+like with “progressBudget”, job, more steps than are told, 11
 
-## without “mends”, job, changed by typing after a stop of the page, 2
-like squares, a stop while it clicks
-@ 1:3 -1
-+     "The person working on the web page does a job for the speaker, step by step. The audio is what the speaker says after that, in any language. Say who the speaker is talking to, and what the speaker wants, in two short sentences. Go by what the speaker wants, not by single words. Do not do what the speaker wants. Then call the request tool once.",
-@ 1:6 -38
-+     "The job was \"Find the train to Leeds and book the early one.\" It is still being done. Now \"Leave it, my sister will do it.\" The speaker is talking to the person working on the web page. The speaker wants that person to stop working and let their sister do it. {\"kind\": \"stop_request\"}",
-+     "The job was \"Find the train to Leeds and book the early one.\" It is still being done. Now \"Not the early one, the one at noon.\" The speaker is talking to the person working on the web page. The speaker wants the train at noon instead of the early one. {\"kind\": \"change_request\"}",
-+     "The job was \"Find the train to Leeds and book the early one.\" It is still being done. Now \"Leeds is so pretty in spring.\" The speaker is talking to someone they are chatting with. The speaker wants to say how pretty Leeds is in spring. {\"kind\": \"words_to_someone_else\"}",
-+     "The job was \"Find the train to Leeds and book the early one.\" It is done. Now \"Now look up the weather in Leeds.\" The speaker is talking to the person working on the web page. The speaker wants the weather in Leeds, which is something else than the train. {\"kind\": \"new_request\"}",
-+     "The job was \"Find the train to Leeds and book the early one.\" It was stopped halfway because the speaker said so. Now \"All right, you can go on.\" The speaker is talking to the person working on the web page. The speaker wants that person to go on with booking the train. {\"kind\": \"continuation_request\"}",
-+     "The job was \"Set the alarm to seven and save it.\" The page has just asked the speaker whether to press the last button. Now \"No, half past six.\" The speaker is talking to the person working on the web page. The speaker wants the alarm at half past six instead of seven, and then saved. {\"kind\": \"change_request\"}",
-+     "The job was \"Set the alarm to seven and save it.\" The page has just asked the speaker whether to press the last button. Now \"No, no, leave it.\" The speaker is talking to the person working on the web page. The speaker wants the alarm not to be saved. {\"kind\": \"stop_request\"}",
-+     "The job was \"Set the alarm to seven and save it.\" The page has just asked the speaker whether to press the last button. Now \"Darling, when do you get up tomorrow?\" The speaker is talking to their partner. The speaker wants to know when their partner gets up tomorrow. {\"kind\": \"words_to_someone_else\"}",
-+     "The job was \"Set the alarm to seven and save it.\" It is still being done. Now \"And another one for eight.\" The speaker is talking to the person working on the web page. The speaker wants a second alarm at eight in addition to the first one. {\"kind\": \"change_request\"}",
-+     "The job was \"Set the alarm to seven and save it.\" It is still being done. Now \"One second, let me think.\" The speaker is talking to the person working on the web page. The speaker wants that person to wait while they think. {\"kind\": \"stop_request\"}",
-+     "The job was \"Set the alarm to seven and save it.\" It is still being done. Now \"Forget the alarm, play some music.\" The speaker is talking to the person working on the web page. The speaker no longer wants the alarm and wants music instead. {\"kind\": \"new_request\"}",
-+     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"White ones, please.\" The speaker is talking to the person working on the web page. The speaker wants the three tins to be white. {\"kind\": \"change_request\"}",
-+     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"Mia, put that down, it is wet!\" The speaker is talking to Mia. The speaker wants Mia to put something down because it is wet. {\"kind\": \"words_to_someone_else\"}",
-+     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"Yes, exactly, those.\" The speaker is talking to the person working on the web page. The speaker agrees and wants that person to go on. {\"kind\": \"continuation_request\"}",
-+     "The job was \"Put three tins of paint into the basket.\" It is done. Now \"No, that was one too many.\" The speaker is talking to the person working on the web page. The speaker wants two tins in the basket instead of three. {\"kind\": \"change_request\"}",
-+     "The job was \"Put three tins of paint into the basket.\" It is done. Now \"Then find me a brush.\" The speaker is talking to the person working on the web page. The speaker wants a brush, which is something else than the paint. {\"kind\": \"new_request\"}",
-+     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"Okay, enough.\" The speaker is talking to the person working on the web page. The speaker wants that person to stop. {\"kind\": \"stop_request\"}",
-+     "The job was \"Put three tins of paint into the basket.\" It is still being done. Now \"Stop, only two tins.\" The speaker is talking to the person working on the web page. The speaker wants two tins instead of three. {\"kind\": \"change_request\"}",
-@ 1:51 -1
-+     "{\"type\": \"function\", \"function\": {\"name\": \"request\", \"description\": \"Say what kind of request it is.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"kind\": {\"type\": \"string\", \"enum\": [\"stop_request\", \"continuation_request\", \"change_request\", \"new_request\", \"words_to_someone_else\"], \"description\": \"stop_request: the speaker wants the person working on the web page to stop now, for now or for good: stop, wait, not yet, leave it, cancel or forget it. Also when the speaker says no to a question of the page, wants to do the rest themselves, or has had enough. continuation_request: the speaker agrees, or wants the person working on the web page to go on with the job as it is. change_request: the speaker corrects the job, adds something to it, takes a part of it back, or says more exactly what is meant, so the rest of the job still counts. Also when the speaker begins with stop, no or wait and then says what is right. new_request: the speaker wants something else on a web page that has nothing to do with the job. words_to_someone_else: anything else, such as a remark or words to another person, a child or a pet, on the phone or from a film.\"}}, \"required\": [\"kind\"]}}}",
-@ 2:3 -5
-+     "type": "text",
-+     "text": "The job was \"Go.\" The page has just asked the speaker: \"I am not sure about this: Nothing was clicked, typed or chosen on this page yet. Say yes if “Submit” should be pressed\" Now the speaker says: \"no, Ben\""
-@ 3:10 -1
-+  "regex": "[^.<{\\n]+\\.[\")]{0,2} [^.<{\\n]+\\.[\")]{0,2}\\n<tool_call>\\n\\{\"name\": \"request\", \"arguments\": \\{\"kind\": \"(stop_request|continuation_request|change_request|new_request|words_to_someone_else)\"\\}\\}\\n</tool_call>"
+## without “mends”, job, a spoken job in Chinese, 4
+like job, a spoken job in Chinese, 4
+@ 2:22 -1
++       "- click button \"Submit\" (not pressed: \"Submit\" sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done)",
 
 ## without “asks”, job, names that sound alike, 5
 like job, names that sound alike, 5
@@ -4214,13 +4238,25 @@ like job, a yes by voice, then the next one, 2
 @ 2:14 -1
 +      "data": "UklGRigAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQQAAAAEAAUA",
 
+## without “strictSend”, job, an answer in words, 2
+like job, an answer in words, 2
+@ 2:15 -1
++       "- say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for? Not used yet on this page: A (button \"Order\"))",
+
 ## helps that change no request here
 [
+ "structuredIO",
  "stood",
  "pages",
  "rows",
+ "fullText",
+ "richReader",
  "written",
+ "shortRequest",
+ "prefetch",
+ "says_first",
  "map",
  "empty",
- "large"
+ "large",
+ "patientPause"
 ]

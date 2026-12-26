@@ -78,9 +78,11 @@ export const halting = {
   maxTokens: 200,
   begins: () => BEGINS,
   // "The speaker is talking to Walter. The speaker wants Walter to stop." is no stop for the page, but "the computer" is.
-  read(text) {
-    if (!new RegExp(`^${halting.answers}$`).test(text ?? '')) return { kind: 'unclear' };
+  read(text, parse = parseCall) {
+    if (parse === parseCall && !new RegExp(`^${halting.answers}$`).test(text ?? '')) return { kind: 'unclear' };
     const isForThePage = text.trimStart().startsWith(TO_THE_CLICKER) || /^ ?(the|a) computer\./.test(text);
-    return { kind: parseCall(text, 'request').kind === 'stop_request' && isForThePage ? 'stop' : 'go_on' };
+    const { kind } = parse(text, 'request');
+    if (!KINDS.includes(kind)) return { kind: 'unclear' };
+    return { kind: kind === 'stop_request' && isForThePage ? 'stop' : 'go_on' };
   },
 };

@@ -42,8 +42,8 @@ export const changing = {
     '<tool_call>\\n\\{"name": "change", "arguments": \\{"heard": "[^"\\\\\\n]{0,200}", "field": ("nothing"|"(Name|City)", ' +
     '"value": "[^"\\\\\\n]{1,60}"|"Size", "value": "(Small|Medium|Large)")\\}\\}\\n</tool_call>',
   maxTokens: 200,
-  read(text) {
-    const { heard, field = 'nothing', value } = parseCall(text, 'change');
+  read(text, parse = parseCall) {
+    const { heard, field = 'nothing', value } = parse(text, 'change');
     // Sometimes the model names the field and then says "nothing" as its new content. Over noise it can also repeat one
     // of the examples instead of what it heard, so nothing is taken from those.
     const none = [field, value].includes('nothing') || typeof value !== 'string' || CHANGE_EXAMPLES.some(([said]) => said === heard);

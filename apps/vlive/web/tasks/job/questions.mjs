@@ -6,10 +6,14 @@
 import { whichParts } from '../../models/index.mjs';
 import { isEachDone, isMade, isMissing, isSecond, isUnmade, linkIn, openIn, partsIn, whereDone, whichIsTrue } from './careful/index.mjs';
 import { pairing, pairsIn } from './facts/pairs.mjs';
+import { navHintFor, shouldAskWhere } from './navigate.mjs';
+
+export { navHintFor };
 
 const MOST_TOKENS = 220;
 const MOST_WHEN_ASKED = 300;
 const text = (words) => ({ type: 'text', text: words });
+const picture = (url) => ({ type: 'image_url', image_url: { url } });
 
 // Whether all of the open page was looked through since the last other step, and where the job is done wasn't asked since then.
 const beforeScrolls = ({ past }) => past.findLastIndex(({ said }) => !said.startsWith('scroll '));
@@ -33,11 +37,17 @@ export async function pairWords(ctx, job, signal) {
 // Has the model say on which page the job is done.
 export async function findPage(ctx, job, signal) {
   const { controls } = ctx.screen;
-  if (!job.typed && !job.written) return;
+  const line = job.typed || job.written;
+  if (!line) return;
   job.isAway = false;
+  if (ctx.fixes.navigateFirst && !shouldAskWhere(line, controls, job.past)) {
+    job.elsewhere = null;
+    return;
+  }
   const question = whereDone(ctx.inWriting(job), controls);
   if (!question) return;
-  const answer = await ctx.put({ silent: true, before: [text(question)], maxTokens: MOST_TOKENS }, signal);
+  const shot = ctx.fixes.navigateFirst && ctx.screen.shown ? [picture(ctx.screen.shown())] : [];
+  const answer = await ctx.put({ silent: true, before: [...shot, text(question)], maxTokens: MOST_TOKENS }, signal);
   if (signal.aborted) return;
   Object.assign(job, { elsewhere: linkIn(answer, controls) ?? null, askedAt: job.past.length, ...(job.past.length && { askedAfter: beforeScrolls(job) }) });
   ctx.note('where', { page: job.elsewhere?.name ?? '', text: answer });

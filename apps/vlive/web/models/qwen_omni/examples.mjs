@@ -142,6 +142,29 @@ The right answer:
 Fruit in the basket, added up: 2 apples and 1 pear are 3 in all, as many as the job asks for, so I press Pay.
 {"do": "click", "on": "E"}`;
 
+// Made up as well: the answer stands on another page, so the first step opens that page instead of answering from the start page.
+const OTHER_PAGE_EXAMPLE = `The job: Read out the opening hours of the Oak Branch.
+
+Steps so far:
+none
+
+What can be seen now:
+- text "Welcome to City Library. New books arrive every Tuesday.", at 240,120
+A. link "Home", now: marked, at 90,60
+B. link "Catalogue", at 210,60
+C. link "Branches", at 330,60
+D. link "Oak Branch", at 180,260
+
+Nothing here can be scrolled.
+
+The right answer:
+The opening hours are not shown on the start page, and "Oak Branch" has its own page, so I open it first.
+{"do": "click", "on": "D"}`;
+
+const hasUnmarkedNavLinks = (controls) =>
+  Array.isArray(controls) &&
+  controls.filter(({ n, kind, leads, opens, isBack, leaves, now }) => n && (kind === 'link' || leads || opens) && !isBack && !leaves && !/\bmarked\b/.test(now ?? '')).length >= 2;
+
 // Without the switch `letters` everything has a number.
 const numbered = (example) =>
   example
@@ -149,8 +172,9 @@ const numbered = (example) =>
     .replace(/"on": "([A-Z])"/g, (_, letter) => `"on": ${letter.charCodeAt(0) - 64}`);
 
 // `more` holds further ones, for what only some pages have.
-export function examples({ letters, whole, inall, count }, more = []) {
-  const shown = [GENERATE, SPINNER, SCROLLING, GREATEST, count && COUNTING, whole && FURTHER_DOWN, inall && ADDED_UP, ...more].filter(Boolean);
+export function examples({ letters, whole, inall, count, navigateFirst }, more = [], controls = []) {
+  const nav = navigateFirst && hasUnmarkedNavLinks(controls) ? [OTHER_PAGE_EXAMPLE] : [];
+  const shown = [GENERATE, SPINNER, SCROLLING, GREATEST, count && COUNTING, whole && FURTHER_DOWN, inall && ADDED_UP, ...more, ...nav].filter(Boolean);
   const written = shown.map((example, index) => `Example ${index + 1}\n${letters ? example : numbered(example)}`);
   return (
     `\n\nBelow are ${shown.length} worked examples from other pages. Each one shows a moment of another job and the right next step there. ` +
