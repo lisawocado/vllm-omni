@@ -92,7 +92,7 @@ Real Chromium suites (`4-check/browser-tests.sh` and MV3 extension/reader suites
 | **Composed `required-13` (`pick.mjs --preset required-13`)** | Extension, reader & page shard 1/4 (`job`, `tab`, `reader`, `site`, `page` 1/4) | **121 / 121 PASS** (65/65 + 56/56, 0 fail) |
 | **Composed `all-14` (`pick.mjs --preset all-14`)** | Full 4-shard `4-check/browser-tests.sh` (`287/287`) + live MV3 `#topology-spec` check | **287 / 287 PASS** (+ 1/1 MV3 graph, 0 fail) |
 | **Composed `all-17` (`pick.mjs --preset all-17`)** | Full 4-shard `4-check/browser-tests.sh` (`287/287`) + `redteam_items_15_17.mjs --chromium` DOM suite | **287 / 287 PASS** (+ 5/5 DOM/red-team, 0 fail) |
-| **Composed `all-19` (`pick.mjs --preset all-19`)** | Full 4-shard `4-check/browser-tests.sh` (`287/287`: `page` 222 + `reader` 22 + `tab` 21 + `site` 14 + `job` 8) + `redteam_items_18_19.mjs --chromium` | **287 / 287 PASS** (+ 4/4 intl checkout & PTT UI, 0 fail) |
+| **Composed `all-19` (`pick.mjs --preset all-19`)** | Full 4-shard `4-check/browser-tests.sh` (`287/287`: `page` 222 + `reader` 22 + `tab` 21 + `site` 14 + `job` 8) + `redteam_items_18_19.mjs --chromium` + `verify_frontends_mv3.mjs` (all 5 tasks `squares`, `form`, `computer`, `practice`, `job` + unpacked Chrome MV3 `mmgcldiolbafjmclfhbpjefihfignino` `background.mjs`/`sidePanel`/`?topology=`/`?fixes=`) | **287 / 287 PASS** (+ 4/4 intl/PTT + **5/5** frontends & MV3, 0 fail) |
 
 *(Full live 30B GPU logs, traces, and WAVs are in `_live_gpu/LIVE-RESULTS.md`.)*
 

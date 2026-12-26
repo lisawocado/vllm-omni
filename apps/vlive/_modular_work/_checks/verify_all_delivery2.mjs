@@ -33,6 +33,9 @@ export const DELIVERY2_ITEMS = [
   { num: 17, dir: '17-fast-asr-escalation', title: 'Fast /v1/audio/transcriptions ASR & conditional planner escalation' },
   { num: 18, dir: '18-human-audio-resilience', title: 'Push-to-Talk, zero-dep 3s voiceprint speaker/whisper gate & patient pause', switchHint: 'patientPause' },
   { num: 19, dir: '19-universal-language-intent', title: 'Zero-regex TurnIntent/ControlRisk schemas & structural DOM commit guard' },
+  { num: 20, dir: '20-multi-tab', title: 'Opt-in +multiTab multi-tab & cross-site navigation with zero-regex safety', switchHint: 'multiTab', optionalUntilPresent: true },
+  { num: 21, dir: '21-fast-first-step', title: 'Race-free Turn-1 fork-join barrier, deduped ASR & Step-1 conciseAction', switchHint: 'fastFirst', optionalUntilPresent: true },
+  { num: 22, dir: '22-live-watch', title: '16x16 canvas luma visual watch, fast sub-polls & bounded watch ceiling', switchHint: 'canvasWatch', optionalUntilPresent: true },
 ];
 
 const { flags } = parseArgs(process.argv.slice(2));
@@ -42,7 +45,9 @@ const onlySet = flags.only
   ? new Set(String(flags.only).split(',').map((s) => Number(s.trim())))
   : null;
 
-const selected = DELIVERY2_ITEMS.filter((it) => !onlySet || onlySet.has(it.num));
+const selected = DELIVERY2_ITEMS.filter(
+  (it) => (!it.optionalUntilPresent || existsSync(path.join(d2Root, it.dir)) || onlySet?.has(it.num)) && (!onlySet || onlySet.has(it.num)),
+);
 const results = [];
 
 for (const item of selected) {

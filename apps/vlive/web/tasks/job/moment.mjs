@@ -256,7 +256,7 @@ export function moment({ job: rawJob, written = '', spoken = true, past, control
     below,
     above,
     around: around({ controls, job: asOnPage }, fixes),
-    facts,
+    facts: fixes.multiTab && moments.hasMultiTabCue(written, past) ? [...facts, moments.MULTI_TAB_RULE] : facts,
     isWritten: Boolean(written),
     note,
     larger,

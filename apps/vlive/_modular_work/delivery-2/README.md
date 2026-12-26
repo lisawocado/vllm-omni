@@ -68,13 +68,59 @@ Full automated verification results are in [`VERIFICATION.md`](VERIFICATION.md).
 
 ---
 
+## Ecosystem Map & Quickstart Plug-In Guide
+
+| Surface | Path | Role in the vLive Stack |
+|---|---|---|
+| Minimal bench (`#12856`) | `examples/online_serving/realtime_agent_web` | 10-file (`1,911`-line) in-page reference loop for **Moving squares** and **Order form** on `/v1/realtime`. |
+| Standalone web app | `apps/vlive/web/index.html` | Zero-build browser app on `http://127.0.0.1:7870` hosting all 5 tasks (`squares`, `form`, `computer`, `practice`, `job`). |
+| Chrome MV3 extension | `apps/vlive/web/manifest.json` | Side-panel extension (`mmgcldiolbafjmclfhbpjefihfignino`) driving **Practice** or **Browser job** on one real tab. |
+| Spoken benchmark | `5-test-jobs/` | 128 English and Chinese voice jobs across 12 web apps (`one sentence`, `read`, `stop`, `aside`, `change`, `decline`, `answer`, `follow-up`). |
+| Desktop vLive (`#12492`) | OS `tabCall('look' \| 'act')` + `models/` | Native desktop loop reusing `ObservationIR -> PlanIR -> OutcomeIR` (`models/ir.mjs`) and `runtime/model_graph.mjs`. |
+
+Compose the live-ready bundle and serve it locally with zero build steps:
+
+```bash
+node delivery-2/pick.mjs --base delivery-1 --out live-build --preset live-optimal --verify
+python3 -m http.server 7870 --bind 127.0.0.1 --directory live-build/apps/vlive/web
+
+ORIGINS='["http://127.0.0.1:7870","http://localhost:7870","chrome-extension://mmgcldiolbafjmclfhbpjefihfignino"]'
+```
+
+- **1-Model Solo (`F1` `Qwen3-Omni-30B` or `MiniCPM-o` `#12930`):** Run `vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --deploy-config vllm_omni/deploy/qwen3_omni_duplex.yaml --port 8091 --allowed-origins "$ORIGINS"` (or `openbmb/MiniCPM-o-4_5` with `minicpmo_4_5_live.yaml` and `#phrasebook = minicpm_o`).
+- **2-Model `<= 24 GB` Split (`C2-9B`, ~18.1 GiB VRAM):** Serve `openai/whisper-large-v3-turbo` on `:8093` and FP8 `allenai/molmoweb2_9B` on `:8092`, then open `http://127.0.0.1:7870/?topology=split:http://127.0.0.1:8092/allenai/molmoweb2_9B@molmoweb2`.
+- **2-Model RFC `#12492` Duplex Split (`MiniCPM-o` + `DeepSeek-V4.1` + optional `pipe` grounder):** Serve `MiniCPM-o` on `:8091` (`#phrasebook = minicpm_o`) and `deepseek-ai/DeepSeek-V4.1` on `:8092` (`#worker-server = http://127.0.0.1:8092`, `#worker-adapter = openai_json`), optionally piping `needsGrounding: true` steps to `allenai/molmoweb2_4B@molmoweb2` on `:8095`.
+- **3-Model Full Trio (`F3`, ~93.3 GiB on 1x 96 GB GPU):** Co-locate `:8093` `Whisper-large-v3-turbo`, `:8092` `MolmoWeb2-9B` FP8, and `:8091` `Qwen3-Omni-30B-A3B`. Use the `F3` JSON topology for fast `molmoweb2` planning, `parallel` mid-job speech listening, and `iterate` council debate.
+- **Compact `<= 24 GB` Trio & Splits (`C3` / `C2-4B` / `C1`, <= 22.0 GiB total VRAM):** Co-locate `:8097` `openai/whisper-small` (`--dtype float16`), `:8095` `allenai/molmoweb2_4B` (`--quantization fp8`), and `:8096` `Qwen/Qwen2.5-Omni-7B` (`--quantization fp8 --enforce-eager`).
+- **50-Line Extensibility:** Add a new model family in one file `apps/vlive/web/models/<family>.mjs` (`encode`/`decode` over `models/ir.mjs`, registered via `registerRoleAdapter` in `models/index.mjs`). Add a new task in `apps/vlive/web/tasks/<name>/task.mjs` (`Screen` + descriptor registered in `tasks/registry.mjs` and `index.html`). Full copy-paste examples live in `apps/vlive/web/README.md`.
+
+---
+
+## Intentional Security Boundaries (And How to Extend Them)
+
+Every webpage the model views is untrusted input that may carry hidden prompt-injection text or images. Four surfaces stay off-limits by default to prevent credential theft and privilege escalation:
+
+- **Passwords, cards, CVV, and OTP fields (`isPersonal` / `isSensitiveControl`):** Refused on both DOM targets and raw `[x, y]` clicks or drags, and never read into prompts.
+- **Cross-origin payment `<iframe>`s (Stripe / 3DS):** `page_reader.js` and `page_user.js` run only in the top page and same-origin frames, leaving isolated payment frames untouched.
+- **Internal and local schemes (`chrome://`, `chrome-extension://`, `file://`, `javascript:`, `data:`):** Only `http:` and `https:` origins are accepted, protecting browser settings, extensions, and local files.
+- **Native OS files and desktop windows:** Default MV3 permissions (`activeTab`, `scripting`, `sidePanel`) confine actions to the single user-activated tab unless `+multiTab` is explicitly enabled.
+
+Extend these boundaries cleanly at the actuator seam without exposing secrets to LLM context:
+
+1. **Sandboxed test-vault handle injection (automated auth/payment QA).** Resolve opaque handles (such as `vault:test_visa_4242`) inside `page_user.js` or your test runner. Raw credentials never enter model prompts or logs.
+2. **Two-method `tabCall('look' | 'act')` OS daemon bridge (`#12492` Desktop vLive).** Implement `globalThis.tabCall('look')` and `globalThis.tabCall('act', step)` in a local desktop daemon to control native windows and file pickers. That reuses `models/ir.mjs`, `runtime/model_graph.mjs`, `UniversalIntent` commit gates, and `<500 ms` `fast_asr` barge-in unchanged.
+
+---
+
 ## Live-Model & Browser Verification Summary
 
-Real Chromium suites (`playwright@1.63.0`) passed on `delivery-1` (287/287) and on individual UI/reader items.
-The composed `required-13` (121/121), `all-14` (**287/287**), `all-17` (**287/287**), and `all-19` (**287/287**) builds all passed with 0 failures. Real-Chromium DOM suites also verified range-slider drag/track-click, canvas zoom, international checkout guards, and active-session PTT controls.
+Real Chromium suites (`playwright@1.63.0`) passed **`287 / 287`** on `delivery-1`, `all-14`, `all-17`, and `all-19`, plus **`5 / 5`** unpacked Chrome MV3 5-frontend `?topology=` / `?fixes=` checks (`292 / 292` total, `0` failures). The composed stack also passes **`1,028 / 1,028`** automated unit tests, `35 / 35` `--fuzz=0` cross-item pairs, and `10 / 10` zero-regex gates.
 
-We also ran **138 live spoken browser jobs** on a 96 GB NVIDIA RTX PRO 6000 Blackwell (Colab G4) serving BF16 `Qwen/Qwen3-Omni-30B-A3B-Instruct` (`:8091`) and FP8 `allenai/molmoweb2_9B` (`:8092`) side-by-side (`90,733 / 97,887 MiB` VRAM):
-- **24-job single-model paired benchmark:** `delivery-1` scored **9/24 (`37.5%`)** with **4** unwanted sends/asks. Composed V4 `delivery-2` scored **11/24 (`45.8%`, `+8.3 pp`)** with **0** unwanted sends (`4 -> 0`). Across V3+V4 it solved 8 baseline misses, caught 4 live-only bugs (`01`, `02`, `09`, `13`), and validated keeping `terse: false`.
-- **55-job live dual-model benchmark (`14-model-graph`, 12 hard jobs x 3 topologies):** Single-model D1 scored **3/12 (`25.0%`, 2 unwanted sends)**. Single-model D2 V4 scored **5/12 (`41.7%`, 0 unwanted sends)**. Adding `allenai/molmoweb2_9B` lifted live accuracy to **9/12 (`75.0%`, `3.0x` D1)** in both Mode A (`split` planner) and Mode C (`iterate` cross-dialect `debate`). Two-model `propose_critique` scored **2/2 (`100%`)**, and Modes A/B/C together solved **11/12 (`91.7%`)** with **0** unwanted sends across all 55 runs.
-- **Focused live feature checks:** Live `ablate_fixes.mjs --mode live --only strictSend` proved causal safety (`0/2` unwanted sends ON vs `2/2` OFF). Live Talk-Back (`12`) passed **2/2** with 6 real WAVs, `0` false claims, and 3 RMS barge-ins. Live Split mode (`11` + `domCheck`) passed **2/2** (`first_ms = 2,845 ms`).
-- **Honest scope limits:** `N = 24` and `N = 12` samples are smaller than a full 128-job multi-seed sweep. `MiniCPM-o 5.5` (Item 10), `Qwen3.8-27B`, `K >= 3` live listener clusters, and full 57-switch live sweeps were not served on live GPUs. See [`VERIFICATION.md`](VERIFICATION.md) and `../_live_gpu/LIVE-RESULTS.md` for full details.
+We evaluated the locked `live-optimal` stack on a 96 GB NVIDIA RTX PRO 6000 Blackwell GPU. The run covered all **`128 / 128` spoken bilingual jobs** (`67` English and `61` Chinese jobs across 12 web apps):
+
+- **Full `128 / 128` `F3` Trio (`93.3 GiB`):** Reached **`91 / 128` RIGHT (`71.1%`, 95% Wilson `[62.7%, 78.2%]`)** with **`0 / 128` unwanted sends**. Median `first_ms` was `5,289 ms`, scoring `51 / 67` (`76.1%`) in English and `40 / 61` (`65.6%`) in Chinese.
+- **Stratified-40 Paired Gain & Multi-Model Pareto Separation (identical locked `treeHash`):**
+  - **`F3` (3-model Full, `93.3 GiB`):** Scored **`31 / 40` RIGHT (`77.5%`)** vs **`F1` (`16 / 40 = 40.0%`, `75.2 GiB`, `calls_8092 = calls_8093 = 0`)** (**`+37.5 pp`, McNemar mid-$p = 0.0001$**).
+  - **`F2` (2-model Full, `87.5 GiB`, `calls_8093 = 0`):** Scored **`23 / 40` RIGHT (`57.5%`)**. Adding the 3rd specialist in `F3` adds **`+20.0 pp`** (**paired McNemar mid-$p = 0.0117$**).
+  - **`C2-9B` (2-model `<= 24 GB` split, `18.05 GiB`, `calls_8091 = 0`):** Scored **`19 / 40` RIGHT (`47.5%`)** with `0 / 40` unwanted sends. It beats the `75.2 GiB` `F1` 30B monolith (`16 / 40`) in `4.17×` less VRAM.
+- **Focused live feature checks:** Live `ablate_fixes.mjs --mode live --only strictSend` proved causal safety (`0/2` unwanted sends ON vs `2/2` OFF). Live Talk-Back (`12`) passed **2/2** with 6 real WAVs, `0` false claims, and 3 RMS barge-ins. See [`VERIFICATION.md`](VERIFICATION.md) and `../_live_gpu/LIVE-RESULTS.md` for complete tables.

@@ -19,6 +19,11 @@ export const lostCell = ({ row, column }) =>
 export const byName = quoted;
 
 export const NO_STEP = 'no readable step';
+export const openTab = (url) => `open a new tab at ${quoted(url)}`;
+export const switchTab = (to) => `switch to tab ${quoted(to)}`;
+export const navigateTo = (url) => `open ${quoted(url)} in this tab`;
+export const goBack = () => 'go back to the previous page';
+export const goForward = () => 'go forward to the next page';
 export const clickInside = (what, drawing) => `click ${what} in drawing${drawing ? ` ${quoted(drawing)}` : ''}`;
 export const click = (what) => `click ${what}`;
 export const clickAt = (x, y) => `click the free place at ${x},${y}`;

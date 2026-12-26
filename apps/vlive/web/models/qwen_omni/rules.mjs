@@ -20,6 +20,27 @@ const MARKS = {
     'The numbers are ours and not part of the page: a number in the job never means one of them, so where the job asks for the 3rd of something, count on the page itself.',
 };
 
+export const MULTI_TAB_RULE =
+  'Multi-tab & cross-site actions (use only when the job asks for another tab, site, or history step): ' +
+  '{"do": "open_tab", "url": "https://..."} opens a new tab; ' +
+  '{"do": "switch_tab", "to": "next"} switches to "next", "previous", or a tab title/domain; ' +
+  '{"do": "navigate", "url": "https://..."} opens that http(s) URL here; ' +
+  '{"do": "back"} or {"do": "forward"} moves in tab history.';
+
+const MULTI_TAB_WORDS = ['new tab', 'another tab', 'next tab', 'previous tab', 'prev tab', 'other tab', 'first tab', 'second tab', 'third tab', 'last tab', 'switch tab', 'switch to', 'open a tab', 'navigate', 'go to', 'website', 'http://', 'https://', 'www.', 'go back', 'previous page', 'go forward', 'next page', '标签', '网站', '网址', '后退', '上一页', '前进'];
+export const hasMultiTabCue = (written = '', past = []) => {
+  const low = String(written ?? '').toLowerCase();
+  if (MULTI_TAB_WORDS.some((w) => low.includes(w))) return true;
+  return Array.isArray(past) && past.some((p) => ['open a new tab', 'switch to tab', ' in this tab', 'go back to', 'go forward to'].some((s) => String(p?.said ?? '').includes(s)));
+};
+
+export const ACTION_FIRST_PROMPTS = {
+  verifier: 'Verify the proposed browser action. Reply with JSON: {"verdict":"approve"|"revise"|"reject","issues":["..."],"suggestedPlan":null}.',
+  listener: 'Classify user utterance as JSON: {"action":"new"|"change"|"stop"|"continue"|"aside","transcript":"...","language":"en"}.',
+  actionFirst: 'Choose the next browser step as pure action-first JSON (emit "op" and target fields first; omit "rationale" unless needed): {"op":"click"|"type"|"scroll"|"key"|"wait"|"tell"|"done","targetId":1,"targetLabel":"","text":"","needsGrounding":false}.',
+  standard: 'Choose the next browser step as pure JSON: {"op":"click"|"type"|"scroll"|"key"|"wait"|"tell"|"done","targetId":1,"targetLabel":"","text":"","needsGrounding":false,"rationale":""}.',
+};
+
 const LIST = {
   whole:
     'You get a list of everything that can be seen now, from top to bottom, and then of what is on the page but out of sight, further down or up. ' +

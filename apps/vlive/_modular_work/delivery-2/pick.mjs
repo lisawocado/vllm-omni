@@ -27,7 +27,7 @@ const GOLDEN_SNAPSHOT_REL = 'tests/apps/vlive_web_requests.txt';
 const GOLDEN_GENERATOR_REL = 'tests/apps/vlive_web_requests.mjs';
 const JOB_TASK_REL = 'apps/vlive/web/tasks/job/task.mjs';
 
-export const ITEMS = [
+const CORE_ITEMS = [
   { num: 1, id: '01', slug: 'no-unwanted-send', dir: '01-no-unwanted-send', summary: 'Strict commit/send confirmation guard across job edits' },
   { num: 2, id: '02', slug: 'go-to-right-page', dir: '02-go-to-right-page', summary: 'IDF-weighted navigation-first control selection' },
   { num: 3, id: '03', slug: 'done-timing', dir: '03-done-timing', summary: 'Requested-value & option post-condition guard before done' },
@@ -49,12 +49,25 @@ export const ITEMS = [
   { num: 19, id: '19', slug: 'universal-language-intent', dir: '19-universal-language-intent', summary: 'Script-boundary code-switching intent, slang confirm/abort & structural DOM commit guard' },
 ];
 
+const OPTIONAL_ITEMS = [
+  { num: 20, id: '20', slug: 'multi-tab', dir: '20-multi-tab', summary: 'Opt-in Chrome MV3 multi-tab & cross-origin navigation with zero-regex URL/intent seatbelts' },
+  { num: 21, id: '21', slug: 'fast-first-step', dir: '21-fast-first-step', summary: 'Turn-1 Promise.all fork-join audio/look deduplication & Step-1 conciseAction' },
+  { num: 22, id: '22', slug: 'live-watch', dir: '22-live-watch', summary: '16x16 canvas luma visual live-watch polling with hard watch ceiling' },
+].filter((it) => existsSync(path.join(DEFAULT_D2_DIR, it.dir, 'change.patch')));
+
+export const ITEMS = [...CORE_ITEMS, ...OPTIONAL_ITEMS];
+
 export const LIVE_OPTIMAL_FIXES = '+relational,+dragZoom,+structuredIO,+universalIntent,+stateUndo,+liveWatch,+progressBudget,+large,+richReader,+map,+prefetch,+midAside';
+
+const ALL_19_NUMS = CORE_ITEMS.map((it) => it.num);
 
 export const PRESETS = {
   all: ITEMS.map((it) => it.num),
-  'all-19': ITEMS.map((it) => it.num),
-  'live-optimal': ITEMS.map((it) => it.num),
+  ...(ITEMS.some((it) => it.num === 22) && { 'all-22': ITEMS.filter((it) => it.num <= 22).map((it) => it.num) }),
+  ...(ITEMS.some((it) => it.num === 21) && { 'all-21': ITEMS.filter((it) => it.num <= 21).map((it) => it.num) }),
+  ...(ITEMS.some((it) => it.num === 20) && { 'all-20': ITEMS.filter((it) => it.num <= 20).map((it) => it.num) }),
+  'all-19': ALL_19_NUMS,
+  'live-optimal': ALL_19_NUMS,
   'all-17': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
   'all-14': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
   'required-13': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],

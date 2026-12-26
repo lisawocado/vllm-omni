@@ -4087,8 +4087,17 @@ like job, scrolling to and fro, 6
 @ 2:24 -1
 +       "- scroll down in the page (the page changed)",
 
+## with “multiTab”, job, changed by typing after a stop of the page, 6
+like job, changed by typing after a stop of the page, 6
+@ 2:25 -0
++       "Checked by the page against the job:",
++       "- Multi-tab & cross-site actions (use only when the job asks for another tab, site, or history step): {\"do\": \"open_tab\", \"url\": \"https://...\"} opens a new tab; {\"do\": \"switch_tab\", \"to\": \"next\"} switches to \"next\", \"previous\", or a tab title/domain; {\"do\": \"navigate\", \"url\": \"https://...\"} opens that http(s) URL here; {\"do\": \"back\"} or {\"do\": \"forward\"} moves in tab history.",
++       "",
+
 ## without “scrolled”, job, scrolling to and fro, 6
-like without “twice”, job, scrolling to and fro, 6
+like job, scrolling to and fro, 6
+@ 2:24 -1
++       "- scroll down in the page (the page changed)",
 
 ## without “named”, job, answers that are no step, 3
 like job, answers that are no step, 3

@@ -385,6 +385,7 @@ export const job = {
     // ---- 5. Completion, loop & off-site navigation guards
     sure: true, // the first “done” is asked about, with what wasn't used yet
     twice: true, // a step that did nothing twice, or switched something on and off again, is refused once
+    multiTab: false, // opt-in multi-tab and cross-site navigation (open_tab, switch_tab, navigate, back, forward)
     scrolled: true, // a scroll that has been to the end of the page already, with only scrolls since, is refused
     named: true, // the name of a thing counts like its letter, and the model hears it if nothing is called that
     stays: true, // the first press of a link that `leaves` the website is held back once

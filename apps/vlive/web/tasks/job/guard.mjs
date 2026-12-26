@@ -396,6 +396,10 @@ export async function heldStep(ctx, job, step, said, signal) {
   if (fixes.twice && !isToggled && reply.isInVain(lately, said, fixes)) {
     return fixes.stuck && step.do !== 'wait' && reply.isStuck(lately, said) ? { ends: STUCK } : { result: reply.refused(step, about, fixes) };
   }
+  if (reply.isSurfaceStep(step) || (fixes.multiTab && step.do === 'click')) {
+    const heldSurface = reply.guardSurfaceOrCrossSiteStep(ctx, job, step, aimed(controls, step));
+    if (heldSurface !== undefined) return heldSurface;
+  }
   if (typeof step.on === 'string') {
     return { result: reply.notListed(step.on, controls) + (fixes.careful ? careful.stoodOn([step.on], job.past, controls) : '') };
   }

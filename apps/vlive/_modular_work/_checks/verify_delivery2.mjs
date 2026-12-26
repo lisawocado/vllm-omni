@@ -982,6 +982,133 @@ export async function runDelivery2Gate(delivery1Dir, itemPath, opts = {}) {
         { rel: 'page_reader.js', strict: false },
       ],
     };
+
+    // 4g2. Item 20 specific check: opt-in `+multiTab` (`fixes.multiTab === false` default), MV3 `activeTab` default privacy,
+    //      `SURFACE_OPS` (`open_tab`, `switch_tab`, `navigate`, `back`, `forward`) switch-gated in `steps.read`, and dangerous-scheme block.
+    if (String(opts.item) === '20') {
+      const m20Issues = [];
+      if (itemFixes.fixes.get('multiTab') !== false) {
+        m20Issues.push(`Expected job.fixes.multiTab default false, found ${itemFixes.fixes.get('multiTab')}`);
+      }
+      const manifestAbs = path.join(webDir, 'manifest.json');
+      if (existsSync(manifestAbs)) {
+        const mf = JSON.parse(readFileSync(manifestAbs, 'utf8'));
+        if (Array.isArray(mf.permissions) && mf.permissions.includes('tabs')) {
+          m20Issues.push('manifest.json puts "tabs" in mandatory permissions (must use optional_permissions or keep default activeTab privacy)');
+        }
+        if (Array.isArray(mf.host_permissions) && mf.host_permissions.length > 0) {
+          m20Issues.push('manifest.json puts mandatory host_permissions (must use optional_host_permissions or activeTab)');
+        }
+      }
+      if (m20Issues.length === 0) {
+        const probe20 = `
+          import assert from 'node:assert/strict';
+          import path from 'node:path';
+          import { pathToFileURL } from 'node:url';
+          const workDir = process.argv[1];
+          const steps = await import(pathToFileURL(path.join(workDir, 'apps/vlive/web/tasks/job/steps.mjs')).href);
+          const taskMod = await import(pathToFileURL(path.join(workDir, 'apps/vlive/web/tasks/job/task.mjs')).href);
+          const controls = [{ n: 1, tag: 'A', kind: 'button', name: 'Search', x: 100, y: 80, w: 60, h: 24 }];
+          const fixesOff = { ...taskMod.job.fixes, multiTab: false };
+          const fixesOn = { ...taskMod.job.fixes, multiTab: true };
+
+          // 1. Gated OFF when multiTab is false
+          for (const raw of [
+            '{"do":"open_tab","url":"https://example.com"}',
+            '{"do":"switch_tab","to":"next","target":"next","surfaceId":"next"}',
+            '{"do":"navigate","url":"https://example.com/flights"}',
+            '{"do":"back"}',
+            '{"do":"forward"}',
+          ]) {
+            const off = steps.read(raw, controls, fixesOff);
+            assert.ok(!off || !['open_tab', 'switch_tab', 'navigate', 'back', 'forward'].includes(off.do), 'surface op must be gated off when multiTab=false: ' + raw);
+          }
+
+          // 2. Parsed cleanly when multiTab is true
+          const openStep = steps.read('{"do":"open_tab","url":"https://example.com/flights"}', controls, fixesOn);
+          assert.ok(openStep && openStep.do === 'open_tab', 'open_tab must parse when multiTab=true');
+          const switchStep = steps.read('{"do":"switch_tab","to":"next","target":"next","surfaceId":"next"}', controls, fixesOn);
+          assert.ok(switchStep && switchStep.do === 'switch_tab', 'switch_tab must parse when multiTab=true');
+          const backStep = steps.read('{"do":"back"}', controls, fixesOn);
+          assert.ok(backStep && backStep.do === 'back', 'back must parse when multiTab=true');
+          const fwdStep = steps.read('{"do":"forward"}', controls, fixesOn);
+          assert.ok(fwdStep && fwdStep.do === 'forward', 'forward must parse when multiTab=true');
+
+          // 3. Dangerous schemes rejected even when multiTab is true
+          for (const bad of ['chrome://settings', 'chrome-extension://abc/index.html', 'file:///etc/passwd', 'javascript:alert(1)', 'data:text/html,hi']) {
+            const s1 = steps.read(JSON.stringify({ do: 'open_tab', url: bad }), controls, fixesOn);
+            const s2 = steps.read(JSON.stringify({ do: 'navigate', url: bad }), controls, fixesOn);
+            assert.ok(!s1 || s1.do !== 'open_tab', 'open_tab must reject dangerous scheme: ' + bad);
+            assert.ok(!s2 || s2.do !== 'navigate', 'navigate must reject dangerous scheme: ' + bad);
+          }
+        `;
+        const pRes = await runCmd(process.execPath, ['--input-type=module', '-e', probe20, workDir], { cwd: workDir, timeout: 15_000 });
+        if (pRes.code !== 0) {
+          m20Issues.push(`Runtime probe failed: ${(pRes.stderr || pRes.stdout).trim().split('\n').slice(0, 4).join(' | ')}`);
+        }
+      }
+      if (m20Issues.length) {
+        rep.fail('D2-M20', 'Item 20 opt-in +multiTab surface ops, MV3 privacy & scheme safety', `${m20Issues.length} issue(s)`, m20Issues);
+      } else {
+        rep.pass(
+          'D2-M20',
+          'Item 20 opt-in +multiTab surface ops, MV3 privacy & scheme safety',
+          'fixes.multiTab=false default + MV3 activeTab privacy + open_tab/switch_tab/navigate/back/forward + scheme block verified',
+        );
+      }
+
+      // Dynamic D2-ZERO-REGEX on all newly added web .mjs/.js files in Item 20
+      const d1WebSet = new Set(walkFiles(path.join(d1, 'apps/vlive/web')));
+      const newWeb20 = walkFiles(webDir).filter((f) => !d1WebSet.has(f) && (f.endsWith('.mjs') || f.endsWith('.js')));
+      ZERO_REGEX_BY_ITEM['20'] = newWeb20.map((rel) => ({ rel, strict: true }));
+    }
+
+    // 4g3. Item 21 specific check: opt-in `+fastFirst` (`fixes.fastFirst === false` default), 0 golden diff, and zero-regex new modules.
+    if (String(opts.item) === '21') {
+      const m21Issues = [];
+      if (itemFixes.fixes.get('fastFirst') !== false) {
+        m21Issues.push(`Expected job.fixes.fastFirst default false, found ${itemFixes.fixes.get('fastFirst')}`);
+      }
+      const d1Golden = readFileSync(path.join(d1, 'tests/apps/vlive_web_requests.txt'), 'utf8');
+      const itemGolden = readFileSync(path.join(workDir, 'tests/apps/vlive_web_requests.txt'), 'utf8');
+      const stripNoReqTail = (txt) => txt.split('## helps that change no request here')[0];
+      if (stripNoReqTail(d1Golden) !== stripNoReqTail(itemGolden)) {
+        m21Issues.push('tests/apps/vlive_web_requests.txt request sections were modified (Item 21 must preserve default golden requests when fastFirst=false)');
+      }
+      if (m21Issues.length) {
+        rep.fail('D2-M21', 'Item 21 race-free Turn-1 fork-join barrier & conciseAction', `${m21Issues.length} issue(s)`, m21Issues);
+      } else {
+        rep.pass('D2-M21', 'Item 21 race-free Turn-1 fork-join barrier & conciseAction', 'fixes.fastFirst=false default + 0 golden request diffs verified');
+      }
+      const d1WebSet = new Set(walkFiles(path.join(d1, 'apps/vlive/web')));
+      const newWeb21 = walkFiles(webDir).filter((f) => !d1WebSet.has(f) && (f.endsWith('.mjs') || f.endsWith('.js')));
+      ZERO_REGEX_BY_ITEM['21'] = newWeb21.map((rel) => ({ rel, strict: true }));
+    }
+
+    // 4g4. Item 22 specific check: visual canvas luma watch + hard watch ceiling (`fixes.canvasWatch === false` / `fixes.liveWatch === false`, 0 golden diff, zero-regex new modules).
+    if (String(opts.item) === '22') {
+      const m22Issues = [];
+      if (itemFixes.fixes.has('canvasWatch') && itemFixes.fixes.get('canvasWatch') !== false) {
+        m22Issues.push(`Expected job.fixes.canvasWatch default false, found ${itemFixes.fixes.get('canvasWatch')}`);
+      }
+      if (itemFixes.fixes.has('liveWatch') && itemFixes.fixes.get('liveWatch') !== false) {
+        m22Issues.push(`Expected job.fixes.liveWatch default false, found ${itemFixes.fixes.get('liveWatch')}`);
+      }
+      const d1Golden = readFileSync(path.join(d1, 'tests/apps/vlive_web_requests.txt'), 'utf8');
+      const itemGolden = readFileSync(path.join(workDir, 'tests/apps/vlive_web_requests.txt'), 'utf8');
+      const stripNoReqTail = (txt) => txt.split('## helps that change no request here')[0];
+      if (stripNoReqTail(d1Golden) !== stripNoReqTail(itemGolden)) {
+        m22Issues.push('tests/apps/vlive_web_requests.txt request sections were modified (Item 22 must preserve default golden requests)');
+      }
+      if (m22Issues.length) {
+        rep.fail('D2-M22', 'Item 22 16x16 canvas luma visual watch & hard watch ceiling', `${m22Issues.length} issue(s)`, m22Issues);
+      } else {
+        rep.pass('D2-M22', 'Item 22 16x16 canvas luma visual watch & hard watch ceiling', 'default-OFF switch hygiene + 0 golden request diffs verified');
+      }
+      const d1WebSet = new Set(walkFiles(path.join(d1, 'apps/vlive/web')));
+      const newWeb22 = walkFiles(webDir).filter((f) => !d1WebSet.has(f) && (f.endsWith('.mjs') || f.endsWith('.js')));
+      ZERO_REGEX_BY_ITEM['22'] = newWeb22.map((rel) => ({ rel, strict: true }));
+    }
     if (ZERO_REGEX_BY_ITEM[String(opts.item)]) {
       const zrViolations = [];
       for (const targetSpec of ZERO_REGEX_BY_ITEM[String(opts.item)]) {

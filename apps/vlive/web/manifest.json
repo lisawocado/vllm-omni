@@ -6,6 +6,8 @@
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnm/hdxcxfd3PlvdABF9AYMFsUxeUJ0SnQpZ3WKU+mbeFXNXst6PwYxVRtllms20d9Nim3z1zrr1DKzLsUCh7ExqN6SriWiKOXrlNZqHJm4izkFaeD/QLn1+USKXJNpXXS4mKQ27PPC14aNq7yB5hjeJ2aZkINvwsQeGtoFdlERPLCAVWZDyt8rfE9ruxTS7itChdBk78pdosLCpOA9VGlsjicPE8C7LrT/xZ0nphXTi0RGAoyrR5DiPcyp4FTPil8lVlZy6//eny/S4AJAkDHoXybRfDRi26Ro1XlL8/XqOPN19vipFB487alMpNwLLMqKyPmUoOWHGQkf504CDjYQIDAQAB",
   "minimum_chrome_version": "121",
   "permissions": ["activeTab", "scripting", "sidePanel"],
+  "optional_permissions": ["tabs"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
   "action": { "default_title": "Let vLive use this tab" },
   "background": { "service_worker": "background.mjs", "type": "module" },
   "content_security_policy": {

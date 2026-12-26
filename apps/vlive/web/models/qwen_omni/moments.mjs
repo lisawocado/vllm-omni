@@ -38,6 +38,7 @@ export const scrollArea = (letter, x, y) => `Scroll area ${letter} (at ${x},${y}
 export const namedArea = (name, letter) => `The ${name}${letter ? `, ${letter},` : ''}`;
 export const goesOnBelow = (area, down, isAbove) => `${area} goes on below, ${down} more to the end${isAbove ? ', and above' : ''}.`;
 export const endsHere = (area, isAbove) => `${area} ${isAbove ? 'ends here, it only goes on above' : 'is all in sight'}.`;
+export { ACTION_FIRST_PROMPTS, hasMultiTabCue, MULTI_TAB_RULE } from './rules.mjs';
 export const NO_SCROLL = 'Nothing here can be scrolled.';
 export const FREE_PLACE = 'This is a drawing. A click on a free place of it is also a step, with the place in the same numbers as "at" above: {"do": "click", "at": [x, y]}';
 const signOf = (hasLetters) => (hasLetters ? 'letter' : 'number');

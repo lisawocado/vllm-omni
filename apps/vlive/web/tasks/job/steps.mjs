@@ -65,6 +65,25 @@ function parseOne(step, why, fixes, controls) {
       return known && step.text !== undefined ? { do: 'type', on, text: String(step.text), ...place, why } : null;
     case 'scroll':
       return { do: 'scroll', ...(Number.isInteger(on) && { on }), dy: Number(step.dy) || 100, why };
+    case 'open_tab':
+    case 'navigate': {
+      const fx = Array.isArray(fixes) ? (controls ?? {}) : (fixes ?? {});
+      const url = String(step.url ?? step.to ?? step.text ?? '').trim();
+      const ok = url.startsWith('/')
+        ? !url.startsWith('//')
+        : (() => { try { const p = new URL(url); return (p.protocol === 'http:' || p.protocol === 'https:') && Boolean(p.hostname); } catch { return false; } })();
+      return fx.multiTab && ok ? { do: step.do, url, why } : null;
+    }
+    case 'switch_tab': {
+      const fx = Array.isArray(fixes) ? (controls ?? {}) : (fixes ?? {});
+      const to = String(step.to ?? step.surfaceId ?? step.direction ?? step.text ?? 'next').trim();
+      return fx.multiTab && to ? { do: 'switch_tab', to, why } : null;
+    }
+    case 'back':
+    case 'forward': {
+      const fx = Array.isArray(fixes) ? (controls ?? {}) : (fixes ?? {});
+      return fx.multiTab ? { do: step.do, why } : null;
+    }
     case 'key':
       return { do: 'key', key: String(step.key), why };
     case 'done':
@@ -179,6 +198,16 @@ export function told(step, controls, fixes) {
   const meant = isLost && doing.lostCell(step);
   const what = target ? (covers ? doing.covering(target.kind, covers) : called(target)) : meant || nameless(step.on, fixes);
   switch (step.do) {
+    case 'open_tab':
+      return doing.openTab(step.url ?? step.to ?? '');
+    case 'switch_tab':
+      return doing.switchTab(step.to ?? step.surfaceId ?? step.direction ?? 'next');
+    case 'navigate':
+      return doing.navigateTo(step.url ?? step.to ?? '');
+    case 'back':
+      return doing.goBack();
+    case 'forward':
+      return doing.goForward();
     case 'click':
       return step.on || meant ? doing.click(what) : doing.clickAt(Math.round(step.x), Math.round(step.y));
     case 'type':

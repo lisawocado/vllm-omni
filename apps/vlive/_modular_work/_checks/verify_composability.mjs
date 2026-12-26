@@ -46,6 +46,9 @@ export const ITEMS = [
   { num: 17, dir: '17-fast-asr-escalation' },
   { num: 18, dir: '18-human-audio-resilience' },
   { num: 19, dir: '19-universal-language-intent' },
+  { num: 20, dir: '20-multi-tab', optionalUntilPresent: true },
+  { num: 21, dir: '21-fast-first-step', optionalUntilPresent: true },
+  { num: 22, dir: '22-live-watch', optionalUntilPresent: true },
 ];
 const ITEM_BY_NUM = new Map(ITEMS.map((it) => [it.num, it]));
 
@@ -309,12 +312,23 @@ export async function runComposabilityGate({
   const recordHotspots = (files) => {
     for (const f of files) hotspotCounts.set(f, (hotspotCounts.get(f) ?? 0) + 1);
   };
+  const ACTIVE_ITEMS = ITEMS.filter((it) => !it.optionalUntilPresent || existsSync(path.join(baseD2, it.dir)) || deltaSet?.has(it.num));
+  const maxActiveNum = Math.max(...ACTIVE_ITEMS.map((it) => it.num));
+  const dynPresetName = `all-${ACTIVE_ITEMS.length}`;
+  const ACTIVE_PRESETS = maxActiveNum >= 20
+    ? [
+        ...PRESETS,
+        ...(PRESETS.some((p) => p.name === dynPresetName)
+          ? []
+          : [{ name: dynPresetName, nums: ACTIVE_ITEMS.map((it) => it.num) }]),
+      ]
+    : PRESETS;
 
   try {
-    // 0. Patch hygiene across all 13 change.patch files (0 leaked /Users/, /home/, /tmp/ machine paths)
+    // 0. Patch hygiene across all active change.patch files (0 leaked /Users/, /home/, /tmp/ machine paths)
     const HARDCODED_RE = /(?:\/Users\/[A-Za-z0-9_.-]+|\/home\/[A-Za-z0-9_.-]+|\/tmp\/[A-Za-z0-9_.-]+|[A-Za-z]:\\\\Users\\\\)/;
     const patchPathLeaks = [];
-    for (const it of ITEMS) {
+    for (const it of ACTIVE_ITEMS) {
       const pf = path.join(baseD2, it.dir, 'change.patch');
       if (!existsSync(pf)) continue;
       const lines = readFileSync(pf, 'utf8').split('\n');
@@ -326,14 +340,14 @@ export async function runComposabilityGate({
         }
       }
     }
-    const nItems = ITEMS.length;
+    const nItems = ACTIVE_ITEMS.length;
     if (patchPathLeaks.length) {
       rep.fail('COMP-HYGIENE', `Zero leaked machine paths across all ${nItems} patches`, `${patchPathLeaks.length} patch file(s) contain hardcoded paths`, patchPathLeaks);
     } else {
       rep.pass('COMP-HYGIENE', `Zero leaked machine paths across all ${nItems} patches`, `0 hardcoded machine paths across all ${nItems} change.patch files`);
     }
     // 1. Single patches (scoped to deltaSet when --delta is specified)
-    const targetSingles = deltaSet ? ITEMS.filter((it) => deltaSet.has(it.num)) : ITEMS;
+    const targetSingles = deltaSet ? ACTIVE_ITEMS.filter((it) => deltaSet.has(it.num)) : ACTIVE_ITEMS;
     const singleResults = await mapPool(targetSingles, concurrency, async (it) => {
       const dest = path.join(rootTmp, `single-${it.num}`);
       const r = await composeItems({ d1Dir: baseD1, d2Dir: baseD2, nums: [it.num], destDir: dest, usePicker, pickerPath, skipGolden: true });
@@ -353,9 +367,11 @@ export async function runComposabilityGate({
     }
 
     // 2. Pairwise combinations (scoped to pairs touching deltaSet when --delta is specified)
+    const activeNums = ACTIVE_ITEMS.map((it) => it.num);
     const pairs = [];
-    for (let i = 1; i <= ITEMS.length; i += 1) {
-      for (let j = i + 1; j <= ITEMS.length; j += 1) {
+    for (let ai = 0; ai < activeNums.length; ai += 1) {
+      for (let aj = ai + 1; aj < activeNums.length; aj += 1) {
+        const [i, j] = [activeNums[ai], activeNums[aj]];
         if (!deltaSet || deltaSet.has(i) || deltaSet.has(j)) pairs.push([i, j]);
       }
     }
@@ -389,7 +405,7 @@ export async function runComposabilityGate({
     }
 
     // 3. Multi-item presets (scoped to presets touching deltaSet when --delta is specified)
-    const targetPresets = deltaSet ? PRESETS.filter((p) => p.nums.some((n) => deltaSet.has(n))) : PRESETS;
+    const targetPresets = deltaSet ? ACTIVE_PRESETS.filter((p) => p.nums.some((n) => deltaSet.has(n))) : ACTIVE_PRESETS;
     const presetResults = [];
     for (const preset of targetPresets) {
       const dest = path.join(rootTmp, `preset-${preset.name}`);
@@ -420,7 +436,7 @@ export async function runComposabilityGate({
     }
 
     // 4. Full stack (1..nItems) — also record ALL step-by-step conflict points if sequential patch fails!
-    const allNums = ITEMS.map((it) => it.num);
+    const allNums = ACTIVE_ITEMS.map((it) => it.num);
     const all13Dir = path.join(rootTmp, `all-${nItems}`);
     const all13Res = await composeItems({ d1Dir: baseD1, d2Dir: baseD2, nums: allNums, destDir: all13Dir, usePicker, pickerPath });
 
@@ -430,7 +446,7 @@ export async function runComposabilityGate({
       const diagDir = path.join(rootTmp, `diag-${nItems}`);
       cpSync(baseD1, diagDir, { recursive: true });
       const appliedInStack = [];
-      for (const it of ITEMS) {
+      for (const it of ACTIVE_ITEMS) {
         const pf = path.join(baseD2, it.dir, 'change.patch');
         const dry = await runCmd('patch', ['-p1', '--fuzz=0', '--batch', '--forward', '--dry-run', '-i', pf], { cwd: diagDir });
         if (dry.code === 0) {
@@ -491,6 +507,17 @@ export async function runComposabilityGate({
           { abs: path.join(all13Dir, 'apps/vlive/web/page_reader.js'), label: 'page_reader.js', strict: false },
           { abs: path.join(all13Dir, 'apps/vlive/web/page_user.js'), label: 'page_user.js', strict: false },
         ];
+        for (const extraDir of ['20-multi-tab', '21-fast-first-step', '22-live-watch']) {
+          const extraPatch = path.join(baseD2, extraDir, 'change.patch');
+          if (!existsSync(extraPatch)) continue;
+          const pTxt = readFileSync(extraPatch, 'utf8');
+          for (const m of pTxt.matchAll(/^---\s+\/dev\/null\n\+\+\+\s+b\/apps\/vlive\/web\/([^\n]+\.(?:mjs|js))$/gm)) {
+            const rel = m[1].trim();
+            if (!zrTargets.some((t) => t.label === rel)) {
+              zrTargets.push({ abs: path.join(all13Dir, 'apps/vlive/web', rel), label: rel, strict: true });
+            }
+          }
+        }
         const zrIssues = [];
         for (const t of zrTargets) {
           if (!existsSync(t.abs)) continue;
@@ -504,7 +531,7 @@ export async function runComposabilityGate({
         if (zrIssues.length) {
           rep.fail('D2-ZERO-REGEX', 'Zero-regex structured contract static check across active stack', `${zrIssues.length} forbidden regex/routing pattern(s)`, zrIssues.slice(0, 25));
         } else {
-          rep.pass('D2-ZERO-REGEX', 'Zero-regex structured contract static check across active stack', '0 forbidden RegExp literals, new RegExp(), jobMatches, or structured_outputs.regex across all 10 checked targets');
+          rep.pass('D2-ZERO-REGEX', 'Zero-regex structured contract static check across active stack', `0 forbidden RegExp literals, new RegExp(), jobMatches, or structured_outputs.regex across all ${zrTargets.length} checked targets`);
         }
       }
 

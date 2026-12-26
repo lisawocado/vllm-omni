@@ -13,6 +13,7 @@ export const { CUT_OFF, NOT_KNOWN, NOT_THERE, NOT_TOLD, NOTHING_DONE, UNREADABLE
 const MOST_UNUSED = 8;
 const MOST_IN_VAIN = 5;
 const MANY = 30;
+export { guardSurfaceOrCrossSiteStep, isSurfaceStep } from './multi_tab.mjs';
 
 // A field that something was typed into, or that holds a text, has been used.
 const isFilled = (one, past) =>
