@@ -69,8 +69,12 @@ def forward_molmo_sync(payload: dict) -> tuple[int, bytes]:
                 if payload.get("messages") and payload["messages"][-1].get("role") == "assistant":
                     prefix = payload["messages"][-1].get("content", "")
                     payload["messages"] = payload["messages"][:-1]
-                    if payload["messages"] and isinstance(payload["messages"][-1].get("content"), str):
-                        payload["messages"][-1]["content"] += f"\nBegin your answer after: {prefix}"
+                    if payload["messages"]:
+                        prev_c = payload["messages"][-1].get("content")
+                        if isinstance(prev_c, str):
+                            payload["messages"][-1]["content"] += f"\nBegin your answer after: {prefix}"
+                        elif isinstance(prev_c, list):
+                            prev_c.append({"type": "text", "text": f"\nBegin your answer after: {prefix}"})
                 continue
             return e.code, err_body
 

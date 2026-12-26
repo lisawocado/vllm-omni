@@ -3,7 +3,7 @@
 
 // Authentic allenai/molmoweb2_9B (allenai/molmoweb 9c1b1c0) & Molmo <point/> mimicry adapter (zero RegExp).
 // Supports typed `<select>` dropdown option selection (`control.options` / `OutcomeIR.options`), `MODIFIER_SELECT_ALL`, and range slider hints.
-import { asIntent, asPlan, asSpeech, asVerify, isSensitiveControl, normalizePointToView, PERSONAL_REFUSAL, resolvePointToControl, VIEW_BOX } from './ir.mjs';
+import { asIntent, asPlan, asSpeech, asVerify, cleanSpokenJobLine, isSensitiveControl, normalizePointToView, PERSONAL_REFUSAL, resolvePointToControl, VIEW_BOX } from './ir.mjs';
 
 const NEXT_TURN = 'Here is the next screenshot. Think about what to do next.';
 const [CLICK_ACTS, MOVE_ACTS] = [new Set(['click', 'left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'tap']), new Set(['mouse_move', 'move', 'hover', 'cursor_move'])];
@@ -52,8 +52,8 @@ function diffSpan(prev, next) {
   return [a.slice(p, ea).join('').trim().slice(0, 48), b.slice(p, eb).join('').trim().slice(0, 48)];
 }
 function formatOrderChange(prev, next) {
-  const [was, now] = diffSpan(prev, next);
-  return was && now && was !== now ? `USER CORRECTION (change "${was}" -> "${now}" before finishing): ${next}` : `Updated user request: ${next}`;
+  const [p0, n0] = [cleanSpokenJobLine(prev), cleanSpokenJobLine(next)], [was, now] = diffSpan(p0, n0);
+  return was && now && was !== now ? `USER CORRECTION — DO NOT FOLLOW "${was}", CHANGE "${was}" -> "${now}" BEFORE FINISHING: ${n0}` : `Updated user request: ${n0}`;
 }
 function sharesOrderContext(prev, next, asLow) {
   if (asLow.includes('asks for now') || asLow.includes('what they changed')) return true;
@@ -291,7 +291,7 @@ function encode(role, ir = {}, ctx = {}) {
       : role === 'speaker' ? `Say in one short natural sentence (${ir.language || 'en'}): ${ir.text ?? ''}` : `Classify user intent (new, change, stop, continue, aside): ${ir.transcript ?? ir.jobText ?? ''}`;
     return { model, messages: [{ role: 'user', content: [...imgParts, ...extraParts, { type: 'text', text }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 160 };
   }
-  const rawTarget = (ir.targetQuery || ir.jobText || '').trim(), lowTarget = rawTarget.toLowerCase();
+  const rawTarget = cleanSpokenJobLine(ir.targetQuery || ir.jobText || ''), lowTarget = rawTarget.toLowerCase();
   const order = role === 'grounder' && !LEAD_VERBS.some((v) => lowTarget.startsWith(v)) ? `Click ${rawTarget}` : rawTarget;
   const peers = (ir.proposals ?? []).length ? `\nHint: Peer ideas: ${ir.proposals.map(formatPeerPlan).join(' | ')}` : '', notes = (ir.critiques ?? []).length ? `\nHint: ${ir.critiques.flatMap((c) => c.issues).join('; ')}` : '';
   const verbatim = String(ctx?.formattedMoment ?? '').includes('these words do not stand on the page') || (ir.past ?? []).some((s) => String(s?.result ?? '').includes('these words do not stand on the page')) ? '\nHint: Reply with ONLY the exact requested words from the page, no extra intro or completion summary.' : '';

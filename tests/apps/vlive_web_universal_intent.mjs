@@ -698,4 +698,34 @@ test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader e
   };
   assert.equal(await heldStep(potteryCtx, potteryJob, { do: 'click', on: 1 }, 'click button "加入清单: 水彩画"', new AbortController().signal), null, 'Mid-job cartSteps continuity must allow 加入清单 even if turnIntent drifted to filter_or_view');
   assert.equal(await heldStep(potteryCtx, potteryJob, { do: 'click', on: 2 }, 'click button "移除: 晨间瑜伽"', new AbortController().signal), null, 'Colon-suffixed self-added list item must be removable once without asking');
+
+  // 9. clinic.late_message (#416): rejecting confirmation with talk:change holds immediate 0-edit re-click on irreversible_commit once, then allows after page edit
+  Object.assign(lateJob, {
+    changed: true, changeFromAsk: true, warnedPostChangeFor: -1,
+    past: [{ said: 'type "路上堵车" into text field "内容"', result: 'the page changed', held: false }],
+    since: 1, hadCommitAsk: false, commitAskBase: undefined,
+  });
+  const prematureResend = await heldStep(lateCtx, lateJob, { do: 'click', on: 1 }, 'click button "发送消息"', new AbortController().signal);
+  assert.ok((prematureResend?.result ?? '').includes("apply the user's change on the page before pressing"), '0-edit post-change commit must be held once');
+  lateJob.past.push({ said: 'type "何建平医生，康复科" into dropdown "发给"', result: 'the page changed: it has now chosen: 何建平医生，康复科', held: false });
+  const editedResend = await heldStep(lateCtx, lateJob, { do: 'click', on: 1 }, 'click button "发送消息"', new AbortController().signal);
+  assert.ok((editedResend?.asks?.words ?? '').includes('Say yes if “发送消息” should be pressed'), 'Post-change commit after page edit must ask confirmation');
+
+  // 10. travel.book_the_yard: free-place label toggle ping-pong ("早餐" is on now -> "早餐" is off now) allows 1st undo then refuses 3rd click
+  const freeSaid = 'click the free place at 73,258';
+  const yardJob = {
+    typed: '帮我申请预订竹林别院，六月十三号入住，住两晚，两个大人，填好以后帮我提交。',
+    written: '帮我申请预订竹林别院，六月十三号入住，住两晚，两个大人，填好以后帮我提交。',
+    inEnglish: '',
+    turnIntent: {
+      turn_act: 'task', expects_answer: false, authorized_commit: 'submit_or_pay', withholds_commit: false,
+      authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_action', requirements: ['竹林别院', '6月13日'],
+    },
+    past: [{ said: freeSaid, result: 'the page changed: "早餐" is on now', held: false }],
+    since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [],
+  };
+  assert.equal(await heldStep(lateCtx, yardJob, { do: 'click', spot: true, x: 73, y: 258 }, freeSaid, new AbortController().signal), null, '1st free-place corrective undo must be allowed');
+  yardJob.past.push({ said: freeSaid, result: 'the page changed: "早餐" is off now', held: false });
+  const thirdFree = await heldStep(lateCtx, yardJob, { do: 'click', spot: true, x: 73, y: 258 }, freeSaid, new AbortController().signal);
+  assert.ok((thirdFree?.result ?? '').startsWith('refused, this step switched something on and off again'), '3rd identical free-place toggle must be refused so council escalates');
 });

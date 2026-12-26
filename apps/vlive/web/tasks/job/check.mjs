@@ -294,6 +294,16 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
   const turnIntent = (fixes.universalIntent || fixes.stateUndo) ? await ensureTurnIntent(ctx, job, signal) : null;
   if (signal.aborted) return null;
   bindStateUndo(job.past, Boolean(fixes.stateUndo), turnIntent);
+  if (fixes.stateUndo && step.do === 'click' && (step.spot || String(said ?? '').startsWith('click the free place at '))) {
+    const [a, b] = job.past.slice(job.since ?? 0).filter((p) => !p.held).slice(-2);
+    const isOnRes = (r = '') => r.endsWith(' is on now') || r.endsWith(' is marked now');
+    const isOffRes = (r = '') => r.endsWith(' is off now') || r.endsWith(' is no longer marked');
+    if (a && b && a.said === said && b.said === said && ((isOnRes(a.result) && isOffRes(b.result)) || (isOffRes(a.result) && isOnRes(b.result)))) {
+      const baseRef = 'refused, this step switched something on and off again';
+      const repeats = job.past.slice(job.past.findLastIndex((p) => !p.held) + 1).filter((p) => String(p.result ?? '').startsWith(baseRef)).length;
+      return { result: repeats ? `${baseRef} (${repeats + 1})` : baseRef };
+    }
+  }
   if (fixes.stateUndo && step.do === 'click' && cameInstead) {
     const came = cameInstead(step, controls, job.past.slice(job.since), job.typed || job.written);
     if (came?.stateUndoHold) {
@@ -365,6 +375,11 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
       return { result: rep.notAskedCommit ? rep.notAskedCommit(u.control) : `not pressed: “${u.control.name || u.control.of || u.control.kind}” sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done` };
     }
     return { ends: FINISHED, isDone: true };
+  }
+  const changedSince = job.past.slice(job.since ?? 0).some((p) => !p.held && !String(p.said ?? '').startsWith('scroll ') && !String(p.said ?? '').startsWith('wait') && !String(p.result ?? '').startsWith('nothing') && !String(p.result ?? '').startsWith('refused'));
+  if (job.changed && job.changeFromAsk && !changedSince && u?.risk === 'irreversible_commit' && job.warnedPostChangeFor !== job.since) {
+    job.warnedPostChangeFor = job.since;
+    return { result: `not pressed yet: apply the user's change on the page before pressing “${u.control.name || u.control.of || u.control.kind}”` };
   }
   const commitDone = Boolean(job.commitConsumed) || (job.commitAskBase !== undefined ? (job.pressed?.length ?? 0) > job.commitAskBase : (job.pressed?.length ?? 0) > (job.commitBase ?? 0));
   if (fixes.stateUndo && commitDone && (u?.risk === 'irreversible_commit' || (Boolean(job.hadCommitAsk) && u?.risk === 'cart_or_draft' && !u?.turnIntent?.expects_answer))) {

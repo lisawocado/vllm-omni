@@ -292,10 +292,10 @@ diff -ruN a/apps/vlive/web/models/ir.mjs b/apps/vlive/web/models/ir.mjs
 +  ...ir, irKind: 'intent', urgent: ir.urgent ?? (ir.action === 'stop' || ir.action === 'agree_no'),
 +});
 +
-+function cleanSpokenJobLine(raw) {
++export function cleanSpokenJobLine(raw) {
 +  const s = String(raw ?? '').trim(), low = s.toLowerCase();
 +  const writtenMarker = 'where a name may be spelled differently:', wi = low.indexOf(writtenMarker);
-+  if (low.startsWith('what the person says in the recording') && wi !== -1) return s.slice(wi + writtenMarker.length).trim();
++  if (wi !== -1) return s.slice(wi + writtenMarker.length).trim();
 +  if (low.startsWith('what the person asks for in the recording:')) {
 +    const enMarker = '(in english: "', ei = low.indexOf(enMarker);
 +    if (ei !== -1) {
@@ -603,7 +603,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +
 +// Authentic allenai/molmoweb2_9B (allenai/molmoweb 9c1b1c0) & Molmo <point/> mimicry adapter (zero RegExp).
 +// Supports typed `<select>` dropdown option selection (`control.options` / `OutcomeIR.options`), `MODIFIER_SELECT_ALL`, and range slider hints.
-+import { asIntent, asPlan, asSpeech, asVerify, isSensitiveControl, normalizePointToView, PERSONAL_REFUSAL, resolvePointToControl, VIEW_BOX } from './ir.mjs';
++import { asIntent, asPlan, asSpeech, asVerify, cleanSpokenJobLine, isSensitiveControl, normalizePointToView, PERSONAL_REFUSAL, resolvePointToControl, VIEW_BOX } from './ir.mjs';
 +
 +const NEXT_TURN = 'Here is the next screenshot. Think about what to do next.';
 +const [CLICK_ACTS, MOVE_ACTS] = [new Set(['click', 'left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'tap']), new Set(['mouse_move', 'move', 'hover', 'cursor_move'])];
@@ -652,8 +652,8 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  return [a.slice(p, ea).join('').trim().slice(0, 48), b.slice(p, eb).join('').trim().slice(0, 48)];
 +}
 +function formatOrderChange(prev, next) {
-+  const [was, now] = diffSpan(prev, next);
-+  return was && now && was !== now ? `USER CORRECTION (change "${was}" -> "${now}" before finishing): ${next}` : `Updated user request: ${next}`;
++  const [p0, n0] = [cleanSpokenJobLine(prev), cleanSpokenJobLine(next)], [was, now] = diffSpan(p0, n0);
++  return was && now && was !== now ? `USER CORRECTION — DO NOT FOLLOW "${was}", CHANGE "${was}" -> "${now}" BEFORE FINISHING: ${n0}` : `Updated user request: ${n0}`;
 +}
 +function sharesOrderContext(prev, next, asLow) {
 +  if (asLow.includes('asks for now') || asLow.includes('what they changed')) return true;
@@ -891,7 +891,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +      : role === 'speaker' ? `Say in one short natural sentence (${ir.language || 'en'}): ${ir.text ?? ''}` : `Classify user intent (new, change, stop, continue, aside): ${ir.transcript ?? ir.jobText ?? ''}`;
 +    return { model, messages: [{ role: 'user', content: [...imgParts, ...extraParts, { type: 'text', text }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 160 };
 +  }
-+  const rawTarget = (ir.targetQuery || ir.jobText || '').trim(), lowTarget = rawTarget.toLowerCase();
++  const rawTarget = cleanSpokenJobLine(ir.targetQuery || ir.jobText || ''), lowTarget = rawTarget.toLowerCase();
 +  const order = role === 'grounder' && !LEAD_VERBS.some((v) => lowTarget.startsWith(v)) ? `Click ${rawTarget}` : rawTarget;
 +  const peers = (ir.proposals ?? []).length ? `\nHint: Peer ideas: ${ir.proposals.map(formatPeerPlan).join(' | ')}` : '', notes = (ir.critiques ?? []).length ? `\nHint: ${ir.critiques.flatMap((c) => c.issues).join('; ')}` : '';
 +  const verbatim = String(ctx?.formattedMoment ?? '').includes('these words do not stand on the page') || (ir.past ?? []).some((s) => String(s?.result ?? '').includes('these words do not stand on the page')) ? '\nHint: Reply with ONLY the exact requested words from the page, no extra intro or completion summary.' : '';
@@ -1402,7 +1402,7 @@ diff -ruN a/apps/vlive/web/tasks/job/website.mjs b/apps/vlive/web/tasks/job/webs
 diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_graph.mjs
 --- a/tests/apps/vlive_web_model_graph.mjs
 +++ b/tests/apps/vlive_web_model_graph.mjs
-@@ -0,0 +1,891 @@
+@@ -0,0 +1,909 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +import assert from 'node:assert/strict';
@@ -1582,7 +1582,7 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +  );
 +  assert.equal(teaChanged.messages[1].content, '茉莉奶绿要两杯，都是中杯，冰去掉，糖要三分，放到购物车里。', 'Turn 0 order must stay immutable for KV prefix cache');
 +  const teaLiveText = teaChanged.messages.at(-1).content.find((p) => p.type === 'text').text;
-+  assert.match(teaLiveText, /USER CORRECTION \(change "都是中杯" -> "都是大杯" before finishing\): 茉莉奶绿要两杯，都是大杯，冰去掉，糖要三分，放到购物车里。/);
++  assert.match(teaLiveText, /USER CORRECTION — DO NOT FOLLOW "都是中杯", CHANGE "都是中杯" -> "都是大杯" BEFORE FINISHING: 茉莉奶绿要两杯，都是大杯，冰去掉，糖要三分，放到购物车里。/);
 +  const teaFollowUp = encodeRole(
 +    'molmoweb2',
 +    'planner',
@@ -1598,7 +1598,25 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +    {},
 +  );
 +  assert.equal(teaFollowUp.messages[1].content, '茉莉奶绿要两杯，都是中杯，冰去掉，糖要三分，放到购物车里。');
-+  assert.match(teaFollowUp.messages.at(-1).content.find((p) => p.type === 'text').text, /change "都是中杯" -> "都是大杯"/);
++  assert.match(teaFollowUp.messages.at(-1).content.find((p) => p.type === 'text').text, /CHANGE "都是中杯" -> "都是大杯"/);
++  // Direct raw spoken-wrapper encode (HEARD_AND_WRITTEN -> HEARD_AND_CHANGED without createObservationIR) must strip wrapper before diffSpan
++  encodeRole('molmoweb2', 'planner', {
++    jobText: 'what the person says in the recording. Written down from it, where a name may be spelled differently: Find the article about the arctic fox and add it to my reading list with the label school.',
++    controls: authControls,
++    screenshotUrl: 'data:fox0',
++    past: [],
++  }, {});
++  const bearChanged = encodeRole('molmoweb2', 'planner', {
++    jobText: 'what the person says in the recording, first the job and then what they changed. The job as it is now, where a name may be spelled differently: Find the article about the polar bear and add it to my reading list with the label school.',
++    controls: authControls,
++    screenshotUrl: 'data:fox1',
++    past: [{ said: 'click button "Search"', result: 'the page changed', held: false }],
++  }, {});
++  assert.equal(bearChanged.messages[1].content, 'Find the article about the arctic fox and add it to my reading list with the label school.');
++  assert.match(
++    bearChanged.messages.at(-1).content.find((p) => p.type === 'text').text,
++    /USER CORRECTION — DO NOT FOLLOW "arctic fox", CHANGE "arctic fox" -> "polar bear" BEFORE FINISHING: Find the article about the polar bear and add it to my reading list with the label school\./,
++  );
 +  const teaAfterCommit = encodeRole(
 +    'molmoweb2',
 +    'planner',
@@ -1948,10 +1966,10 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +  const martinTurn1 = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Martin', controls: kvPage1Controls, screenshotUrl: 'data:t1' }), { formattedMoment: 'The job: Send my reading list to Martin\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
 +  const juliaChangeTurn = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Julia', controls: kvPage1Controls, screenshotUrl: 'data:t2' }), { formattedMoment: 'The job: Send my reading list to Julia\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
 +  assert.equal(juliaChangeTurn.messages[1].content, martinTurn1.messages[1].content, 'Turn 0 user order must never be retroactively rewritten on mid-job change');
-+  assert.match(juliaChangeTurn.messages.at(-1).content[1].text, /USER CORRECTION \(change "Martin" -> "Julia" before finishing\): Send my reading list to Julia/, 'mid-job change must surface chronologically on the turn where changed');
++  assert.match(juliaChangeTurn.messages.at(-1).content[1].text, /USER CORRECTION — DO NOT FOLLOW "Martin", CHANGE "Martin" -> "Julia" BEFORE FINISHING: Send my reading list to Julia/, 'mid-job change must surface chronologically on the turn where changed');
 +  const juliaAfterStep = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Julia', controls: kvPage1Controls, screenshotUrl: 'data:t3' }), { formattedMoment: 'The job: Send my reading list to Julia\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n- Switch recipient. So: type "Julia" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
 +  assert.equal(juliaAfterStep.messages[1].content, 'Send my reading list to Martin');
-+  assert.match(juliaAfterStep.messages[3].content, /USER CORRECTION \(change "Martin" -> "Julia" before finishing\): Send my reading list to Julia/, 'USER CORRECTION stays frozen at its exact historical turn');
++  assert.match(juliaAfterStep.messages[3].content, /USER CORRECTION — DO NOT FOLLOW "Martin", CHANGE "Martin" -> "Julia" BEFORE FINISHING: Send my reading list to Julia/, 'USER CORRECTION stays frozen at its exact historical turn');
 +
 +  assert.equal(adapterCapabilities('molmoweb2').actionFirst, false);
 +  assert.equal(adapterCapabilities('openai_json').actionFirst, true);

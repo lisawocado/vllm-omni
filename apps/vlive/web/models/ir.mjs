@@ -23,10 +23,10 @@ export const asIntent = (ir = {}) => ({
   ...ir, irKind: 'intent', urgent: ir.urgent ?? (ir.action === 'stop' || ir.action === 'agree_no'),
 });
 
-function cleanSpokenJobLine(raw) {
+export function cleanSpokenJobLine(raw) {
   const s = String(raw ?? '').trim(), low = s.toLowerCase();
   const writtenMarker = 'where a name may be spelled differently:', wi = low.indexOf(writtenMarker);
-  if (low.startsWith('what the person says in the recording') && wi !== -1) return s.slice(wi + writtenMarker.length).trim();
+  if (wi !== -1) return s.slice(wi + writtenMarker.length).trim();
   if (low.startsWith('what the person asks for in the recording:')) {
     const enMarker = '(in english: "', ei = low.indexOf(enMarker);
     if (ei !== -1) {

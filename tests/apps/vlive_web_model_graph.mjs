@@ -177,7 +177,7 @@ test('Canonical IR zero-copy contracts, MolmoWeb2 mimicry codec, and custom adap
   );
   assert.equal(teaChanged.messages[1].content, '茉莉奶绿要两杯，都是中杯，冰去掉，糖要三分，放到购物车里。', 'Turn 0 order must stay immutable for KV prefix cache');
   const teaLiveText = teaChanged.messages.at(-1).content.find((p) => p.type === 'text').text;
-  assert.match(teaLiveText, /USER CORRECTION \(change "都是中杯" -> "都是大杯" before finishing\): 茉莉奶绿要两杯，都是大杯，冰去掉，糖要三分，放到购物车里。/);
+  assert.match(teaLiveText, /USER CORRECTION — DO NOT FOLLOW "都是中杯", CHANGE "都是中杯" -> "都是大杯" BEFORE FINISHING: 茉莉奶绿要两杯，都是大杯，冰去掉，糖要三分，放到购物车里。/);
   const teaFollowUp = encodeRole(
     'molmoweb2',
     'planner',
@@ -193,7 +193,25 @@ test('Canonical IR zero-copy contracts, MolmoWeb2 mimicry codec, and custom adap
     {},
   );
   assert.equal(teaFollowUp.messages[1].content, '茉莉奶绿要两杯，都是中杯，冰去掉，糖要三分，放到购物车里。');
-  assert.match(teaFollowUp.messages.at(-1).content.find((p) => p.type === 'text').text, /change "都是中杯" -> "都是大杯"/);
+  assert.match(teaFollowUp.messages.at(-1).content.find((p) => p.type === 'text').text, /CHANGE "都是中杯" -> "都是大杯"/);
+  // Direct raw spoken-wrapper encode (HEARD_AND_WRITTEN -> HEARD_AND_CHANGED without createObservationIR) must strip wrapper before diffSpan
+  encodeRole('molmoweb2', 'planner', {
+    jobText: 'what the person says in the recording. Written down from it, where a name may be spelled differently: Find the article about the arctic fox and add it to my reading list with the label school.',
+    controls: authControls,
+    screenshotUrl: 'data:fox0',
+    past: [],
+  }, {});
+  const bearChanged = encodeRole('molmoweb2', 'planner', {
+    jobText: 'what the person says in the recording, first the job and then what they changed. The job as it is now, where a name may be spelled differently: Find the article about the polar bear and add it to my reading list with the label school.',
+    controls: authControls,
+    screenshotUrl: 'data:fox1',
+    past: [{ said: 'click button "Search"', result: 'the page changed', held: false }],
+  }, {});
+  assert.equal(bearChanged.messages[1].content, 'Find the article about the arctic fox and add it to my reading list with the label school.');
+  assert.match(
+    bearChanged.messages.at(-1).content.find((p) => p.type === 'text').text,
+    /USER CORRECTION — DO NOT FOLLOW "arctic fox", CHANGE "arctic fox" -> "polar bear" BEFORE FINISHING: Find the article about the polar bear and add it to my reading list with the label school\./,
+  );
   const teaAfterCommit = encodeRole(
     'molmoweb2',
     'planner',
@@ -543,10 +561,10 @@ test('N=2 cross-dialect planners collaborate via iterate (propose_critique & deb
   const martinTurn1 = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Martin', controls: kvPage1Controls, screenshotUrl: 'data:t1' }), { formattedMoment: 'The job: Send my reading list to Martin\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
   const juliaChangeTurn = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Julia', controls: kvPage1Controls, screenshotUrl: 'data:t2' }), { formattedMoment: 'The job: Send my reading list to Julia\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
   assert.equal(juliaChangeTurn.messages[1].content, martinTurn1.messages[1].content, 'Turn 0 user order must never be retroactively rewritten on mid-job change');
-  assert.match(juliaChangeTurn.messages.at(-1).content[1].text, /USER CORRECTION \(change "Martin" -> "Julia" before finishing\): Send my reading list to Julia/, 'mid-job change must surface chronologically on the turn where changed');
+  assert.match(juliaChangeTurn.messages.at(-1).content[1].text, /USER CORRECTION — DO NOT FOLLOW "Martin", CHANGE "Martin" -> "Julia" BEFORE FINISHING: Send my reading list to Julia/, 'mid-job change must surface chronologically on the turn where changed');
   const juliaAfterStep = encodeRole('molmoweb2', 'planner', asObservation({ jobText: 'Send my reading list to Julia', controls: kvPage1Controls, screenshotUrl: 'data:t3' }), { formattedMoment: 'The job: Send my reading list to Julia\n\nSteps so far:\n- Type recipient. So: type "Martin" into text field "To" (the page changed)\n- Switch recipient. So: type "Julia" into text field "To" (the page changed)\n\nWhat can be seen now:\nA. button' });
   assert.equal(juliaAfterStep.messages[1].content, 'Send my reading list to Martin');
-  assert.match(juliaAfterStep.messages[3].content, /USER CORRECTION \(change "Martin" -> "Julia" before finishing\): Send my reading list to Julia/, 'USER CORRECTION stays frozen at its exact historical turn');
+  assert.match(juliaAfterStep.messages[3].content, /USER CORRECTION — DO NOT FOLLOW "Martin", CHANGE "Martin" -> "Julia" BEFORE FINISHING: Send my reading list to Julia/, 'USER CORRECTION stays frozen at its exact historical turn');
 
   assert.equal(adapterCapabilities('molmoweb2').actionFirst, false);
   assert.equal(adapterCapabilities('openai_json').actionFirst, true);
