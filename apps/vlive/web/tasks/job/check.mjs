@@ -244,6 +244,28 @@ export async function inspectUniversalDone(ctx, job, controls, signal) {
   return { turnIntent, pendingCart };
 }
 
+export function groundedMultiTell(text, controls = []) {
+  const raw = String(text ?? '').trim();
+  if (!raw || raw.endsWith('..') || raw.endsWith('…') || !Array.isArray(controls)) return '';
+  const [normText, cands, hits] = [bare(raw), [], []];
+  if (!normText) return '';
+  for (const ctrl of controls) {
+    if (!ctrl || ctrl.kind === 'page') continue;
+    for (const part of [ctrl.full ?? ctrl.name, ctrl.value]) {
+      const pStr = String(part ?? '').trim();
+      if (!pStr || pStr.endsWith('..') || pStr.endsWith('…')) continue;
+      const b = bare(pStr);
+      if (!b || cands.includes(b)) continue;
+      const isUnspaced = [...b].some((c) => c.codePointAt(0) >= 0x0e00);
+      if (isUnspaced ? (b.replaceAll(' ', '').length >= 2 && normText.includes(b)) : (b.length >= 4 && ` ${normText} `.includes(` ${b} `))) cands.push(b);
+    }
+  }
+  for (const b of cands.sort((a, z) => z.length - a.length)) {
+    if (!hits.some((s) => s.includes(b))) hits.push(b);
+  }
+  return hits.length >= 2 && hits.reduce((n, s) => n + s.replaceAll(' ', '').length, 0) >= 6 ? raw : '';
+}
+
 export async function runUniversalDone(ctx, job, rep, signal) {
   const { fixes, screen: { controls } } = ctx;
   const u = fixes.universalIntent ? await inspectUniversalDone(ctx, job, controls, signal) : null;

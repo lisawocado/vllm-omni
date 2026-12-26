@@ -1229,7 +1229,13 @@ globalThis.vlive ??= (() => {
       if (letters < 0) break;
       kept.add(one);
     }
-    for (const one of kept) if (attrOf(one.element, 'aria-pressed')) one.toggle = true;
+    const hasClosedDlg = document.querySelectorAll('dialog:not([open])').length > 0;
+    for (const one of kept) {
+      if (attrOf(one.element, 'aria-pressed')) one.toggle = true;
+      if (one.element?.nodeType === 1 && closest.call(one.element, 'nav, [role=navigation]')) one.inNav = true;
+      if (one.element?.nodeType === 1 && closest.call(one.element, 'dialog, [role=dialog], [role=alertdialog]')) one.inDialog = true;
+      else if (hasClosedDlg) one.hasClosedDialog = true;
+    }
     return ['', 'below', 'above'].flatMap((side) => things.filter((one) => one.out === side && kept.has(one) && !isDecorativeSvg(one)));
   }
 

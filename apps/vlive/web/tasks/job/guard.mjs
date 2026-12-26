@@ -302,11 +302,13 @@ function guardTell(ctx, job, step, about) {
     early: isEarly && reply.isRestDone(about, fixes),
   };
   const why = Object.keys(reasons).find((one) => reasons[one] && !job.told.includes(one));
-  if (why) {
-    job.told = [...job.told, why];
-    return { result: reasons[why] };
+  const multiWords = !words && fixes.universalIntent ? check.groundedMultiTell(step.text, controls) : '';
+  const realWhy = multiWords ? Object.keys(reasons).find((one) => one !== 'nowhere' && reasons[one] && !job.told.includes(one)) : why;
+  if (realWhy) {
+    job.told = [...job.told, realWhy];
+    return { result: reasons[realWhy] };
   }
-  return { ends: words || inOwnWords(step.text), isDone: true };
+  return { ends: words || multiWords || inOwnWords(step.text), isDone: true };
 }
 //
 // (end of guardTell)

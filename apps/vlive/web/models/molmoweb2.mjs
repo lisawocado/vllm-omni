@@ -255,7 +255,7 @@ function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallback
 }
 
 function resolveSession(order, hist, asLow = '') {
-  const sig0 = hist.length ? `${hist[0].said ?? ''}\0${hist[0].result ?? ''}` : '', fresh = () => ({ turn0Order: order, activeOrder: order, lastNote: '', notes: new Map(), slot: [] });
+  const sig0 = hist.length ? `${hist[0].said ?? ''}\0${hist[0].result ?? ''}` : '', fresh = () => ({ turn0Order: order, activeOrder: order, lastNote: '', lastNoteAt: -2, notes: new Map(), slot: [] });
   const save = (k, v) => { if (k) { if (TURN_MEM.size >= 16 && !TURN_MEM.has(k)) TURN_MEM.delete(TURN_MEM.keys().next().value); TURN_MEM.set(k, v); } return v; };
   if (!hist.length) { activeSession = save(order, fresh()); return activeSession; }
   let s = order ? TURN_MEM.get(order) : null;
@@ -266,7 +266,7 @@ function resolveSession(order, hist, asLow = '') {
     if (match) s = save(order, match);
   }
   if (!s) s = save(order, fresh());
-  if (order && order !== s.activeOrder) { s.notes.set(hist.length, formatOrderChange(s.activeOrder, order)); s.lastNote = formatOrderChange(s.turn0Order, order); s.activeOrder = order; }
+  if (order && order !== s.activeOrder) { s.notes.set(hist.length, formatOrderChange(s.activeOrder, order)); s.lastNote = formatOrderChange(s.turn0Order, order); s.lastNoteAt = hist.length; s.activeOrder = order; }
   activeSession = s; return s;
 }
 
@@ -293,16 +293,16 @@ function encode(role, ir = {}, ctx = {}) {
   }
   const rawTarget = (ir.targetQuery || ir.jobText || '').trim(), lowTarget = rawTarget.toLowerCase();
   const order = role === 'grounder' && !LEAD_VERBS.some((v) => lowTarget.startsWith(v)) ? `Click ${rawTarget}` : rawTarget;
-  const peers = (ir.proposals ?? []).length ? `\nHint: Peer ideas: ${ir.proposals.map(formatPeerPlan).join(' | ')}` : '';
-  const notes = (ir.critiques ?? []).length ? `\nHint: ${ir.critiques.flatMap((c) => c.issues).join('; ')}` : '';
-  const [hint, hist] = [`${peers}${notes}`, role === 'planner' ? extractHistory(ir, ctx) : []];
+  const peers = (ir.proposals ?? []).length ? `\nHint: Peer ideas: ${ir.proposals.map(formatPeerPlan).join(' | ')}` : '', notes = (ir.critiques ?? []).length ? `\nHint: ${ir.critiques.flatMap((c) => c.issues).join('; ')}` : '';
+  const verbatim = String(ctx?.formattedMoment ?? '').includes('these words do not stand on the page') || (ir.past ?? []).some((s) => String(s?.result ?? '').includes('these words do not stand on the page')) ? '\nHint: Reply with ONLY the exact requested words from the page, no extra intro or completion summary.' : '';
+  const [hint, hist] = [`${peers}${notes}${verbatim}`, role === 'planner' ? extractHistory(ir, ctx) : []];
   if (!hist.length) {
     if (role === 'planner') resolveSession(order, []);
     return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 600 };
   }
   const asLow = String(ir.asSaid ?? '').toLowerCase(), sess = resolveSession(order, hist, asLow), steps = freezeTurns(sess, ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
   const noteAt = (k) => (sess.notes.has(k) ? `\n${sess.notes.get(k)}` : '');
-  const tailNote = noteAt(hist.length) || (sess.lastNote ? `\n${sess.lastNote}` : (asLow.includes('asks for now') || asLow.includes('what they changed') ? `\nUpdated user request: ${order}` : ''));
+  const tailNote = noteAt(hist.length) || (sess.lastNote && hist.length <= sess.lastNoteAt + 1 ? `\n${sess.lastNote}` : (!sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : ''));
   const turns = steps.map((st, idx) => ({ user: idx === 0 ? sess.turn0Order : `${steps[idx - 1].did}${noteAt(idx)}\n${NEXT_TURN}`, answer: st.answer }));
   const trimmed = turns.length > 61 ? [turns[0], ...turns.slice(-60)] : turns;
   return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 600, messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${tailNote}${hint}\n${NEXT_TURN}` }] }] };

@@ -194,6 +194,23 @@ test('Canonical IR zero-copy contracts, MolmoWeb2 mimicry codec, and custom adap
   );
   assert.equal(teaFollowUp.messages[1].content, '茉莉奶绿要两杯，都是中杯，冰去掉，糖要三分，放到购物车里。');
   assert.match(teaFollowUp.messages.at(-1).content.find((p) => p.type === 'text').text, /change "都是中杯" -> "都是大杯"/);
+  const teaAfterCommit = encodeRole(
+    'molmoweb2',
+    'planner',
+    createObservationIR({
+      jobText: '茉莉奶绿要两杯，都是大杯，冰去掉，糖要三分，放到购物车里。',
+      asSaid: 'The job was "...". What they changed: 大杯',
+      controls: authControls,
+      screenshotUrl: 'data:img3',
+      past: [
+        { said: 'click button "去冰"', result: 'the page changed', held: false },
+        { said: 'click button "+"', result: 'the page changed', held: false },
+        { said: 'click button "大杯"', result: 'the page changed', held: false },
+      ],
+    }),
+    {},
+  );
+  assert.doesNotMatch(teaAfterCommit.messages.at(-1).content.find((p) => p.type === 'text').text, /USER CORRECTION|Updated user request/, 'post-commit turn k+2 must not re-inject USER CORRECTION on thank-you screens');
   assert.equal(
     decodeRole('molmoweb2', 'verifier', 'Clicking Branches is logical.\nReply APPROVE.', authObs).verdict,
     'approve',
@@ -580,6 +597,8 @@ test('N=2 cross-dialect planners collaborate via iterate (propose_critique & deb
   assert.match(JSON.stringify(afterGotoReq.messages), /URL navigation \(goto\) is unavailable here/, 'next turn must inform molmoweb2 that top-level name="goto" is unavailable');
   assert.match(afterGotoReq.messages.at(-1).content.at(-1).text, /"Zoom in"/, 'no_goto turn must surface visible page controls');
   assert.doesNotMatch(afterGotoReq.messages[2].content, /"goto"/, 'assistant history must replay wait instead of self-priming goto');
+  const heldVerbatimReq = encodeRole('molmoweb2', 'planner', heldTellObs, { formattedMoment: heldTellMoment });
+  assert.match(heldVerbatimReq.messages.at(-1).content.at(-1).text, /Reply with ONLY the exact requested words from the page/, 'held tell must prompt exact page words without intro/summary');
 
   let audioListenerCompleted = false;
   const deferredRoomStop = async () => ({ irKind: 'intent', action: 'stop', urgent: false, confidence: 0.65, transcript: 'Honey, wait!' });

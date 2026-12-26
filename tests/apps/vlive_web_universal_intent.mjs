@@ -580,4 +580,42 @@ test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader e
   };
   await heldStep(turnOffCtx, turnOffJob, { do: 'click', on: 19 }, 'click checkbox "自动播放下一节"', new AbortController().signal);
   assert.ok(turnOffJob.doneChecked?.includes('关闭自动播放下一节::opt:19:自动播放下一节') && turnOffJob.doneChecked?.includes('关闭自动播放下一节::opt:15:自动播放下一节'), 'Turning OFF a marked switch must pre-mark doneChecked across popup index shifts');
+
+  // 4. Multi-control grounded tell (library.read_family_books): >= 2 distinct visible control labels bypass nowhere hold and inOwnWords prefix
+  const bookQ = '周六的亲子读书会接下来要读哪几本书？帮我把书单从头到尾念一遍。';
+  recordTurnIntent(bookQ, {
+    turn_act: 'task', expects_answer: true, authorized_commit: 'none', withholds_commit: false,
+    authorized_delete: false, references_prior_turn: false, goal_kind: 'answer_question', requirements: ['亲子读书会', '书单'],
+  });
+  const bookControls = [
+    { kind: 'page', name: '读书会 | 小满镇图书馆' },
+    { n: 1, id: 1, kind: 'text', name: '开店的狐狸' },
+    { n: 2, id: 2, kind: 'text', name: '纸袋做玩偶' },
+    { n: 3, id: 3, kind: 'text', name: '窗前的鸟' },
+    { n: 4, id: 4, kind: 'text', name: '星空入门' },
+  ];
+  const bookCtx = {
+    screen: { layout: 2, controls: bookControls },
+    fixes: { ...job.fixes, universalIntent: true },
+    note() {}, put: async () => '{}', asSeen: (x) => x, namesOn: () => [],
+  };
+  const bookJob = { typed: bookQ, written: bookQ, inEnglish: '', acted: true, told: [], past: [], since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [] };
+  const multiAns = '周六亲子读书会的下一期书单是：1. 开店的狐狸；2. 纸袋做玩偶；3. 窗前的鸟；4. 星空入门。';
+  const toldMulti = await heldStep(bookCtx, bookJob, { do: 'tell', text: multiAns }, `tell "${multiAns}"`, new AbortController().signal);
+  assert.deepEqual(toldMulti, { ends: multiAns, isDone: true }, 'Multi-control grounded tell must finish directly without NOT_THERE hold or inOwnWords prefix');
+
+  const ungroundedJob = { typed: bookQ, written: bookQ, inEnglish: '', acted: true, told: [], past: [], since: 0, seen: {}, met: new Set(), entries: new Set(), pressed: [] };
+  const toldHallucinated = await heldStep(bookCtx, ungroundedJob, { do: 'tell', text: '本周闭馆装修，暂停读书会。' }, 'tell "本周闭馆装修"', new AbortController().signal);
+  assert.ok((toldHallucinated?.result ?? '').includes('do not stand on the page'), 'Ungrounded tell must still be held by NOT_THERE');
+
+  // 5. commerce.family_flight: seat letters/acronyms (A B C, CC, PDF) inside Chinese utterances must NOT trigger code-switched English overwrite
+  assert.equal(normalizeCodeSwitchedWritten('座位选十二排的A B C，先不要付钱', 'Check the tickets with seats in row 12 ABC'), '座位选十二排的A B C，先不要付钱');
+  assert.equal(normalizeCodeSwitchedWritten('字幕开CC，导出PDF', 'Turn on CC and export PDF'), '字幕开CC，导出PDF');
+  assert.equal(normalizeCodeSwitchedWritten('帮我把那个 blue slippers remove 掉', 'Remove the blue slippers'), 'Remove the blue slippers');
+  assert.ok(buildControlRiskRequest({ kind: 'button', name: '1 成人' }, '远山机票').after[0].text.includes('"1 成人"'));
+  assert.equal(structuralControlRisk({ kind: 'button', name: '回收站', inNav: true }), 'safe_ui', 'HTML5 <nav> landmark buttons must resolve to safe_ui structurally');
+  assert.equal(structuralControlRisk({ kind: 'button', name: 'Sign out', inNav: true }), null, 'Sign out button inside <nav> must NOT fast-path to safe_ui');
+  assert.equal(structuralControlRisk({ kind: 'button', name: '退出登录', inNav: true }), null, '退出 button inside <nav> must NOT fast-path to safe_ui');
+  assert.ok(buildControlRiskRequest({ kind: 'button', name: '清空回收站', hasClosedDialog: true }, '文件').after[0].text.includes('in_dialog=false, page_has_closed_dialog=true'));
+  assert.ok(buildControlRiskRequest({ kind: 'button', name: '彻底删除', inDialog: true }, '文件').after[0].text.includes('in_dialog=true'));
 });

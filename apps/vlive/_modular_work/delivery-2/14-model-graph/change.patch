@@ -841,7 +841,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +}
 +
 +function resolveSession(order, hist, asLow = '') {
-+  const sig0 = hist.length ? `${hist[0].said ?? ''}\0${hist[0].result ?? ''}` : '', fresh = () => ({ turn0Order: order, activeOrder: order, lastNote: '', notes: new Map(), slot: [] });
++  const sig0 = hist.length ? `${hist[0].said ?? ''}\0${hist[0].result ?? ''}` : '', fresh = () => ({ turn0Order: order, activeOrder: order, lastNote: '', lastNoteAt: -2, notes: new Map(), slot: [] });
 +  const save = (k, v) => { if (k) { if (TURN_MEM.size >= 16 && !TURN_MEM.has(k)) TURN_MEM.delete(TURN_MEM.keys().next().value); TURN_MEM.set(k, v); } return v; };
 +  if (!hist.length) { activeSession = save(order, fresh()); return activeSession; }
 +  let s = order ? TURN_MEM.get(order) : null;
@@ -852,7 +852,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +    if (match) s = save(order, match);
 +  }
 +  if (!s) s = save(order, fresh());
-+  if (order && order !== s.activeOrder) { s.notes.set(hist.length, formatOrderChange(s.activeOrder, order)); s.lastNote = formatOrderChange(s.turn0Order, order); s.activeOrder = order; }
++  if (order && order !== s.activeOrder) { s.notes.set(hist.length, formatOrderChange(s.activeOrder, order)); s.lastNote = formatOrderChange(s.turn0Order, order); s.lastNoteAt = hist.length; s.activeOrder = order; }
 +  activeSession = s; return s;
 +}
 +
@@ -888,7 +888,7 @@ diff -ruN a/apps/vlive/web/models/molmoweb2.mjs b/apps/vlive/web/models/molmoweb
 +  }
 +  const asLow = String(ir.asSaid ?? '').toLowerCase(), sess = resolveSession(order, hist, asLow), steps = freezeTurns(sess, ir.jobText || '', hist, ir.controls ?? [], ir.view ?? VIEW_BOX);
 +  const noteAt = (k) => (sess.notes.has(k) ? `\n${sess.notes.get(k)}` : '');
-+  const tailNote = noteAt(hist.length) || (sess.lastNote ? `\n${sess.lastNote}` : (asLow.includes('asks for now') || asLow.includes('what they changed') ? `\nUpdated user request: ${order}` : ''));
++  const tailNote = noteAt(hist.length) || (sess.lastNote && hist.length <= sess.lastNoteAt + 1 ? `\n${sess.lastNote}` : (!sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : ''));
 +  const turns = steps.map((st, idx) => ({ user: idx === 0 ? sess.turn0Order : `${steps[idx - 1].did}${noteAt(idx)}\n${NEXT_TURN}`, answer: st.answer }));
 +  const trimmed = turns.length > 61 ? [turns[0], ...turns.slice(-60)] : turns;
 +  return { model, temperature: 0, max_tokens: ctx.maxTokens ?? 600, messages: [{ role: 'system', content: 'molmoweb' }, ...trimmed.flatMap((t) => [{ role: 'user', content: t.user }, { role: 'assistant', content: t.answer }]), { role: 'user', content: [...imgParts, { type: 'text', text: `\n${steps.at(-1).did}${tailNote}${hint}\n${NEXT_TURN}` }] }] };
@@ -1388,7 +1388,7 @@ diff -ruN a/apps/vlive/web/tasks/job/website.mjs b/apps/vlive/web/tasks/job/webs
 diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_graph.mjs
 --- a/tests/apps/vlive_web_model_graph.mjs
 +++ b/tests/apps/vlive_web_model_graph.mjs
-@@ -0,0 +1,850 @@
+@@ -0,0 +1,867 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +import assert from 'node:assert/strict';
@@ -1585,6 +1585,23 @@ diff -ruN a/tests/apps/vlive_web_model_graph.mjs b/tests/apps/vlive_web_model_gr
 +  );
 +  assert.equal(teaFollowUp.messages[1].content, '茉莉奶绿要两杯，都是中杯，冰去掉，糖要三分，放到购物车里。');
 +  assert.match(teaFollowUp.messages.at(-1).content.find((p) => p.type === 'text').text, /change "都是中杯" -> "都是大杯"/);
++  const teaAfterCommit = encodeRole(
++    'molmoweb2',
++    'planner',
++    createObservationIR({
++      jobText: '茉莉奶绿要两杯，都是大杯，冰去掉，糖要三分，放到购物车里。',
++      asSaid: 'The job was "...". What they changed: 大杯',
++      controls: authControls,
++      screenshotUrl: 'data:img3',
++      past: [
++        { said: 'click button "去冰"', result: 'the page changed', held: false },
++        { said: 'click button "+"', result: 'the page changed', held: false },
++        { said: 'click button "大杯"', result: 'the page changed', held: false },
++      ],
++    }),
++    {},
++  );
++  assert.doesNotMatch(teaAfterCommit.messages.at(-1).content.find((p) => p.type === 'text').text, /USER CORRECTION|Updated user request/, 'post-commit turn k+2 must not re-inject USER CORRECTION on thank-you screens');
 +  assert.equal(
 +    decodeRole('molmoweb2', 'verifier', 'Clicking Branches is logical.\nReply APPROVE.', authObs).verdict,
 +    'approve',
