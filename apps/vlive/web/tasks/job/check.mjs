@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+// The check before the last press of a whole browser job. Whatever the page knows itself is compared by code. The model is
+// asked only about what the picture alone shows, one small thing at a time, and never whether the job is done right.
+import { colourOf, editDistance } from '../../lib/text.mjs';
+import { BLOCKS_QUESTION, COLOUR_QUESTION, reply } from '../../models/index.mjs';
+import { factsOf } from './facts/index.mjs';
+import { spelledOtherwise, wrongMail } from './facts/mail.mjs';
+import { tilesOf, wantedIn } from './moment.mjs';
+import { bare, BIG, contentOf, DELETES, DELETING, FINISHES, isMarked, LEAVES } from './words.mjs';
+
+// A longer text is something to read, such as the subject of an e-mail.
+const SHORT_NAME = 3;
+// In a longer word two letters can differ.
+const SHORT_WORD = 5;
+const SHORT_IN_CHINESE = 8;
+// Without these a job with “all” and a colour can be about anything, such as mails with a blue label.
+const TILES = /\b(shades?|colou?rs?|tiles?|squares?|boxes)\b/i;
+const COLOUR_WORD = /\b(red|orange|yellow|green|cyan|blue|purple|pink|grey|gray)\b/i;
+const NUMBER_WANTED = /\b(?:number of|how many|count)(?: (?:all|the|small|big|large))* (\p{L}+)/iu;
+const NOT_ALL = /\b(small|big|large|that|which|with)\b/i;
+const ENTER = /(^|\+)(numpad)?(enter|return)$/i;
+const ONLY_A_PRESS =
+  /^(click|press|hit|push|tap|on|the|a|button|link|named|labeled|called|then|and|please|submit|when|done|to|it|in|of|dialog|box|window|popup|page|form|file|changes|settings|continue|my|this|now|for|me|us)$/;
+const FILLED_IN = /field|dropdown|list|checkbox|radio|slider/;
+const DELETE_KEY = /(^|\+)(delete|del|backspace)$/i;
+const SPACE = /(^|\+)( |space|spacebar)$/i;
+
+// Each tile is cut out and asked for by itself. Without the four names the model also says “maroon” or “sky”.
+const FOUR_COLOURS = ['red', 'yellow', 'green', 'blue'];
+// The page counts the boxes that the model finds, nobody asks the model for a number.
+const PAGE_WIDTH = 896;
+
+const nameOf = ({ tag, n }) => String(tag ?? n);
+const picture = (url) => ({ type: 'image_url', image_url: { url } });
+const about = (url, text, maxTokens) => ({ silent: true, before: [picture(url), { type: 'text', text }], maxTokens });
+
+// A page that can judge a press better than by its name says so in `asks`.
+const isBigThing = ({ kind, name, of, now, asks }) => {
+  // Chinese has no spaces between the words.
+  const isShort = bare(name).split(' ').length <= SHORT_NAME && bare(name).replace(/[^\p{Script=Han}]/gu, '').length <= SHORT_IN_CHINESE;
+  const mayPress = /^(button|link|drawn|shape)/.test(kind) || (/^(item|picture)$/.test(kind) && isShort);
+  // A drawn thing has no name of its own, only what it covers.
+  return asks ?? (mayPress && BIG.test(name || of || (/^(drawn|shape)/.test(kind) ? now : '') || ''));
+};
+const holds = ({ kind, x, y, w, h }, step) => kind !== 'scroll area' && Math.abs(step.x - x) <= w / 2 && Math.abs(step.y - y) <= h / 2;
+const hasCursor = ({ now, isFocused }) => isFocused || /has the cursor/.test(now ?? '');
+const isTyping = (controls) => controls.some((one) => /field/.test(one.kind) && hasCursor(one));
+
+// The things that a step goes to. A click on a place goes to whatever is there.
+export function targetsOf(step, controls) {
+  if (step.on !== undefined) return controls.filter(({ n }) => n === step.on);
+  return step.do === 'click' ? controls.filter((one) => holds(one, step)) : [];
+}
+
+// A key, or the end of a line in a field with a single one, can press a button of the page.
+export function canPress(step, controls) {
+  if (step.do === 'type') return /[\r\n]/.test(step.text) && targetsOf(step, controls).some(({ lines }) => !lines);
+  if (step.do !== 'key') return false;
+  return ENTER.test(step.key);
+}
+
+// The thing that sends, pays or deletes something with this step, if there is one. The person is asked every time, whatever
+// the check says.
+export function whatIsBig(step, controls) {
+  if (canPress(step, controls)) {
+    const here = targetsOf(step, controls)[0] ?? controls.find(hasCursor);
+    // A field can know what Enter does in it, such as start a search.
+    // Together with another key it often sends what stands in the field.
+    if (here?.enter && !/\+/.test(step.key ?? '')) return here.enter === 'asks' ? here : undefined;
+    if (here && (isBigThing(here) || here.asks === false)) return isBigThing(here) ? here : undefined;
+    const other = controls.find(isBigThing);
+    // On a page where nearly every button asks, the first of them has nothing to do with the key.
+    return other?.asks ? { kind: 'this page' } : other;
+  }
+  if (step.do === 'key' && SPACE.test(step.key)) {
+    const here = controls.find(hasCursor);
+    return (here ? [here] : controls).find(isBigThing);
+  }
+  // Outside a field this key deletes whatever is chosen on the page.
+  if (step.do === 'key' && DELETE_KEY.test(step.key) && !isTyping(controls)) {
+    const chosen = controls.filter(isMarked);
+    return chosen.length === 1 ? chosen[0] : { kind: chosen.length ? `${chosen.length} marked things` : 'this page' };
+  }
+  const targets = targetsOf(step, controls);
+  if (step.do === 'click') return targets.find(isBigThing);
+  return step.do === 'type' && (BIG.test(step.text) || LEAVES.test(step.text)) ? targets.find(({ kind }) => /^(dropdown|list)$/.test(kind)) : undefined;
+}
+
+// Whether something would be deleted that the job says nothing about. Beside a closed mail there is nothing but such a button.
+export const isUnasked = ({ name, of }, written) => {
+  const button = name || of || '';
+  return Boolean(written) && DELETES.test(button) && !DELETING.test(written) && !bare(written).includes(bare(button));
+};
+
+// Whether a step is the press that ends the job: a button with such a name, or the last one that the job names.
+export function finishes(step, controls, written) {
+  if (step.do !== 'click') return false;
+  const last = bare(wantedIn(written, false).at(-1));
+  return targetsOf(step, controls).some(
+    ({ kind, name }) => kind === 'button' && (FINISHES.test(name) || (Boolean(last) && bare(name) === last)),
+  );
+}
+
+// Whether the job asks for anything beside the presses that it names. `press` is the name of the button in question, and `of`
+// what it belongs to.
+function asksForMore(written, press, of) {
+  const rest = wantedIn(written, false).reduce((text, name) => text.replace(name, ' '), written);
+  const words = ` ${bare(rest)} `
+    .replace(` ${bare(press)} `, ' ')
+    .replace(` ${bare(of)} `, ' ')
+    .trim()
+    .split(' ');
+  return words.some((word) => word && !ONLY_A_PRESS.test(word));
+}
+
+// Whether the last press comes before anything was done for it. A button such as “Book for $280” or “Send” can be the whole
+// job, unless something on the page can still be filled in.
+function isTooEarly({ written, controls, past, press, of, asks }) {
+  const isWork = ({ said, result, held }) => !held && !/^(scroll|wait)/.test(said) && !/^nothing was done/.test(result);
+  // A page can ask about every button that it doesn't know. Most of them end nothing.
+  if (asks && !BIG.test(press) && !FINISHES.test(press)) return false;
+  if (DELETES.test(press) || past.some(isWork)) return false;
+  if (!FINISHES.test(press) && !controls.some(({ n, kind }) => n && FILLED_IN.test(kind))) return false;
+  return !written || asksForMore(written, press, of);
+}
+
+// A maroon tile is a red one, but a pink one is pink.
+function familyOf(colour) {
+  const { name, hue } = colourOf(colour);
+  const word = name.split(' ').at(-1);
+  return COLOUR_WORD.test(word) ? word : hue;
+}
+
+// Coloured tiles: the marked ones against all of the colour that the job names.
+async function tiles({ written, controls, cutOut, ask }) {
+  const wanted = /\b(all|every|each|shades?)\b/i.test(written) && written.match(COLOUR_WORD)?.[1].toLowerCase().replace('gray', 'grey');
+  const known = tilesOf(controls);
+  const all = known.length ? known : controls.filter(({ n, kind, name, of }) => n && kind === 'item' && !name && !of);
+  if (!wanted || all.length < 2) return [];
+  let colours = known.map(({ colour }) => familyOf(colour));
+  if (!known.length) {
+    if (!ask || !TILES.test(written) || !FOUR_COLOURS.includes(wanted)) return [];
+    const said = await Promise.all(all.map((tile) => ask(about(cutOut(tile), COLOUR_QUESTION, 8))));
+    colours = said.map((word) => bare(word).split(' ').at(-1));
+    // An answer that is no colour says nothing about the page.
+    if (colours.some((colour) => !FOUR_COLOURS.includes(colour))) return [reply.COLOURS_UNKNOWN];
+  }
+  const fits = (index) => colours[index] === wanted;
+  const missing = all.filter((tile, index) => fits(index) && !isMarked(tile));
+  const extra = all.filter((tile, index) => !fits(index) && isMarked(tile));
+  return [
+    missing.length && reply.notMarkedYet(missing.map(nameOf), wanted),
+    extra.length && reply.markedWrongly(extra.map(nameOf), wanted),
+  ].filter(Boolean);
+}
+
+const singular = (word) => bare(word).replace(/(?<=[^s])s$/, '');
+
+export function boxesIn(answer) {
+  const list = answer.match(/\[[\s\S]*\]/)?.[0];
+  try {
+    return JSON.parse(list).filter((one) => Array.isArray(one.bbox_2d ?? one)).length;
+  } catch {
+    // Without its end the list is cut off, and the number is not known.
+    return null;
+  }
+}
+
+// A number that was typed against the things that it counts.
+async function amount({ written, controls, wholePage, ask }) {
+  const things = written.match(NUMBER_WANTED)?.[1];
+  const typed = controls.filter(({ kind, value }) => /^(text|number) field$/.test(kind) && /^\d+$/.test(value ?? ''));
+  if (!things || typed.length !== 1) return [];
+  const one = singular(things);
+  const number = Number(typed[0].value);
+  // Things without a letter: nobody can click them, so they are there to be counted.
+  const listed = controls.filter(({ n, kind, name }) => !n && kind === 'item' && ` ${bare(name)} `.includes(` ${one} `)).length;
+  // The list names all of them, not only “the small blocks” or “the birds that are blue”.
+  if (listed && NOT_ALL.test(written)) return [];
+  let there = listed;
+  if (!listed) {
+    if (!ask || one !== 'block') return [];
+    there = boxesIn(await ask(about(wholePage(PAGE_WIDTH), BLOCKS_QUESTION, 1500)));
+    if (there === null) return [reply.notCounted(bare(things))];
+  }
+  if (there === number) return [];
+  return [reply.otherNumber(number, there, one, bare(things), listed > 0)];
+}
+
+const apart = editDistance;
+
+// A small model likes to repair a rare name: “Babara” became “Barbara”, and the mail went to nobody.
+function almostWritten({ job, controls }) {
+  const words = [...new Set(job.match(/\p{L}{4,}/gu) ?? [])];
+  // “movie” is no mistake for “movies”.
+  const isThere = (text) => words.some((word) => [text, `${text}s`].some((one) => one.toLowerCase() === word.toLowerCase()));
+  const isLike = (text) => (word) => {
+    const steps = apart(text.toLowerCase(), word.toLowerCase());
+    return word[0].toLowerCase() === text[0].toLowerCase() && steps > 0 && steps <= (word.length > SHORT_WORD ? 2 : 1);
+  };
+  return controls
+    .filter(({ kind, n }) => n && kind === 'text field')
+    .map((field) => ({ field, text: contentOf(field).trim() }))
+    .filter(({ text }) => /^\p{L}{4,}$/u.test(text) && !isThere(text))
+    .flatMap(({ field, text }) => {
+      const word = words.find(isLike(text));
+      return word ? [reply.almostWritten(field.name, nameOf(field), text, word)] : [];
+    });
+}
+
+// What speaks against the last press, the one of the button `press`. Empty when nothing does. `mail` is the job with its names
+// as the pages write them, `exact` the job as it was typed, and `heard` holds the names of the earlier pages when the job was only heard. `ask` puts a question
+// to the model, without it only what the page knows itself is compared.
+export async function check(about) {
+  const {
+    written,
+    controls,
+    past,
+    seen,
+    pairs,
+    more,
+    further,
+    mail,
+    exact,
+    heard,
+    entries,
+    press = '',
+    of = '',
+    asks,
+    cutOut,
+    wholePage,
+    ask,
+  } = about;
+  if (isTooEarly({ written, controls, past, press, of, asks })) return [reply.NOTHING_YET];
+  if (!written) return [];
+  const facts = factsOf({ job: written, controls, seen, past, pairs, more, further }).filter(({ differs }) => differs);
+  return [
+    ...(mail ? wrongMail({ job: mail, controls, past, entries, press }) : []),
+    ...(heard ? spelledOtherwise({ controls, past, press, names: heard }) : []),
+    ...(exact ? almostWritten({ job: exact, controls }) : []),
+    ...facts.map(({ text }) => text),
+    ...(await tiles({ written, controls, cutOut, ask })),
+    ...(await amount({ written, controls, wholePage, ask })),
+  ];
+}

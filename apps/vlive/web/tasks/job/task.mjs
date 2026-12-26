@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+// Whole jobs on a web page, said in one sentence. Something outside this page has the tab and offers it as `tabCall`:
+//   open(fixes)   gets the names of the helps below that are on
+//   look()        `{ picture, scale, part, controls }`: the picture of the tab as an address, how many of its points are one
+//                 point of the page, the part of the page that the job is about, and everything that is on it
+//   act(step)     carries out one step, `{ result, over }`
+//                 Only the dictation has the steps “dictate”, which types where the cursor is, and “unsay”, which takes it back
+//   close()
+// A thing on the page has a number `n` and a letter `tag` if it can be used, a `kind`, a `name`, its state in `now` and
+// `value`, what it belongs to in `of`, and its middle and size as x, y, w and h in points of the page. A driver can also say:
+//   id, restless  the same thing keeps its `id`, and `restless` is one that changes by itself, such as a clock
+//   asks          whether a press on it needs the yes of the user. Without it job_check.mjs goes by the name
+//   enter         “shows” or “asks”: the same for the Enter key in this field
+//   isFocused     the keys go to this one
+//   opens, place  it opens more, and which one it is of several that look alike
+//   leaves        a press on it leads to another website, where the job ends
+//   out, holds    it is out of sight “above” or “below”, and what a box still has out of sight
+//   full          the whole text where `name` was cut off
+//   drawn         on the thing of the kind “page”: every name on it, also of what isn't on the list
+//   isClosed      on the page too: something on it is still closed
+import { withDictation } from '../../runtime/dictation.mjs';
+import * as jobLoop from './loop.mjs';
+import { isCell } from './map/index.mjs';
+
+const VIEW = { width: 640, height: 480 };
+// As large as the server makes a picture of 640 x 480 for a live session.
+const SHOWN = { width: 448, height: 336 };
+// A picture of a large page grows up to WIDEST of these steps, about a million points.
+const STEP = { width: 128, height: 96 };
+const WIDEST = 9;
+// A small page isn't blown up more than this.
+const MOST_SCALE = 3;
+// The side of a picture is a multiple of this for the model.
+const PATCH = 32;
+const TILE = 224;
+const CLOSE = 768;
+const EDGE = 0.18;
+// The longer side of a drawing that is looked at by itself. At this size the small model found 48 of 48 things, at a third 33.
+const DRAWING = 1024;
+const GREY = 'rgb(60, 64, 72)';
+const call = (method, ...args) => globalThis.tabCall(method, ...args);
+
+function canvasOf({ width, height }, draw) {
+  const canvas = Object.assign(document.createElement('canvas'), { width, height });
+  const context = canvas.getContext('2d');
+  context.imageSmoothingQuality = 'high';
+  draw(context);
+  return canvas.toDataURL('image/png');
+}
+
+// How light a picture is in each of its small squares, to see whether another one shows about the same.
+const LOOK = 64;
+function lookOf(draw) {
+  const canvas = Object.assign(document.createElement('canvas'), { width: LOOK, height: LOOK });
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  draw(context);
+  const { data } = context.getImageData(0, 0, LOOK, LOOK);
+  return Array.from({ length: LOOK * LOOK }, (_, index) => Math.round((data[4 * index] + data[4 * index + 1] + data[4 * index + 2]) / 3));
+}
+
+export class JobScreen {
+  prompt = '';
+  layout = 0;
+  moving = false;
+  message = '';
+  controls = [];
+  // The cells of the tables, which have no letter (job_map.mjs).
+  cells = [];
+  #image = null;
+  #view = null;
+  #isOpen = false;
+
+  constructor({ onMoved = () => {} } = {}) {
+    this.onMoved = onMoved;
+  }
+
+  async attach() {
+    this.#isOpen = true;
+    // Some helps are in the way the page is read.
+    await call(
+      'open',
+      Object.keys(job.fixes).filter((name) => job.fixes[name]),
+    );
+    await this.look();
+  }
+
+  // The session ends whatever the tab says to this.
+  detach() {
+    this.#isOpen = false;
+    Promise.resolve()
+      .then(() => call('close'))
+      .catch(() => {});
+  }
+
+  heard() {
+    this.prompt = '';
+  }
+
+  async look() {
+    const { picture, scale, part, controls } = await call('look');
+    this.#image = await createImageBitmap(await (await fetch(picture)).blob());
+    const size = Math.min(VIEW.width / part.width, VIEW.height / part.height, MOST_SCALE);
+    this.#view = { part, scale, size, left: (VIEW.width - part.width * size) / 2, top: (VIEW.height - part.height * size) / 2 };
+    const things = controls.map((one) => ({ ...one, ...this.#shownAt(one) }));
+    this.controls = things.filter((one) => !isCell(one));
+    this.cells = things.filter(isCell);
+    this.layout += 1;
+    this.onMoved();
+  }
+
+  // Places on the page as places in the view.
+  #shownAt({ x, y, w, h }) {
+    const { part, size, left, top } = this.#view;
+    const place = { x: (x - part.x) * size + left, y: (y - part.y) * size + top, w: w * size, h: h * size };
+    return Object.fromEntries(Object.entries(place).map(([name, value]) => [name, Math.round(value)]));
+  }
+
+  // Carries out one step. A step to a free place has its place in the view.
+  async take({ why, goal, spot, ...step }) {
+    if (step.x === undefined) return call('act', step);
+    const { part, size, left, top } = this.#view;
+    return call('act', { ...step, x: (step.x - left) / size + part.x, y: (step.y - top) / size + part.y });
+  }
+
+  // Dictated words go to the cursor in the tab. No words only ask where that is.
+  async dictate(words) {
+    return this.#written(await this.take({ do: 'dictate', text: words }));
+  }
+
+  async unsay() {
+    return this.#written(await this.take({ do: 'unsay' }));
+  }
+
+  // After a stop the tab is left alone.
+  async #written({ result }) {
+    if (this.#isOpen) await this.look();
+    const [, refused] = result.match(/^nothing was done: (.*)/s) ?? [];
+    return refused ? { refused } : { into: this.controls.find(({ isFocused }) => isFocused)?.name || 'the text box' };
+  }
+
+  // The picture that the model gets with the list.
+  shown() {
+    const { size } = this.#view;
+    if (job.fixes.large && size < 1) {
+      const steps = Math.min(WIDEST, Math.ceil(VIEW.width / size / STEP.width));
+      return canvasOf({ width: steps * STEP.width, height: steps * STEP.height }, (context) => {
+        context.scale((steps * STEP.width) / VIEW.width, (steps * STEP.height) / VIEW.height);
+        this.draw(context);
+      });
+    }
+    const view = document.createElement('canvas');
+    Object.assign(view, VIEW);
+    this.draw(view.getContext('2d'));
+    return canvasOf(SHOWN, (context) => context.drawImage(view, 0, 0, SHOWN.width, SHOWN.height));
+  }
+
+  // One thing by itself, with as much around it as it is large.
+  cutOut({ x, y, w, h }) {
+    const { part, scale, size, left, top } = this.#view;
+    const side = (2 * Math.max(w, h) * scale) / size;
+    const [middleX, middleY] = [((x - left) / size + part.x) * scale, ((y - top) / size + part.y) * scale];
+    return canvasOf({ width: TILE, height: TILE }, (context) =>
+      context.drawImage(this.#image, middleX - side / 2, middleY - side / 2, side, side, 0, 0, TILE, TILE),
+    );
+  }
+
+  // One small thing of a drawing in its own shape, from one corner to the other, with a narrow edge and much larger.
+  closeUp(from, to) {
+    const { part, scale, size, left, top } = this.#view;
+    const [wide, high] = [to.x - from.x, to.y - from.y];
+    const edge = EDGE * Math.max(wide, high);
+    const inImage = (length) => (length * scale) / size;
+    const [startX, startY] = [inImage(from.x - edge - left) + part.x * scale, inImage(from.y - edge - top) + part.y * scale];
+    const [width, height] = [wide + 2 * edge, high + 2 * edge];
+    const larger = CLOSE / Math.max(width, height);
+    const shown = { width: Math.round(width * larger), height: Math.round(height * larger) };
+    return canvasOf(shown, (context) => context.drawImage(this.#image, startX, startY, inImage(width), inImage(height), 0, 0, shown.width, shown.height));
+  }
+
+  // One drawing alone, larger, and where a place in this picture is in the view. Places are parts of its width and height.
+  drawing({ x, y, w, h }) {
+    const { part, scale, size, left, top } = this.#view;
+    const [fromX, fromY] = [Math.max(left, x - w / 2), Math.max(top, y - h / 2)];
+    const [toX, toY] = [Math.min(VIEW.width - left, x + w / 2), Math.min(VIEW.height - top, y + h / 2)];
+    const [width, height] = [toX - fromX, toY - fromY];
+    const larger = DRAWING / Math.max(width, height);
+    const [wide, high] = [width, height].map((side) => Math.max(1, Math.round((side * larger) / PATCH)) * PATCH);
+    const inPicture = (place, edge, start) => ((place - edge) / size + start) * scale;
+    const source = [inPicture(fromX, left, part.x), inPicture(fromY, top, part.y), (width / size) * scale, (height / size) * scale];
+    return {
+      url: canvasOf({ width: wide, height: high }, (context) => context.drawImage(this.#image, ...source, 0, 0, wide, high)),
+      placeOf: ([across, down]) => ({ x: fromX + across * width, y: fromY + down * height }),
+      look: lookOf((context) => context.drawImage(this.#image, ...source, 0, 0, LOOK, LOOK)),
+    };
+  }
+
+  // The page alone, without the grey around it.
+  wholePage(width) {
+    const { part } = this.#view;
+    const size = { width, height: Math.max(1, Math.round((width * part.height) / part.width / PATCH)) * PATCH };
+    return canvasOf(size, (context) => context.drawImage(this.#image, ...this.#source, 0, 0, size.width, size.height));
+  }
+
+  get #source() {
+    const { part, scale } = this.#view;
+    return [part.x, part.y, part.width, part.height].map((side) => side * scale);
+  }
+
+  click() {
+    this.message = 'Click in the tab itself.';
+    return null;
+  }
+
+  draw(context) {
+    context.fillStyle = GREY;
+    context.fillRect(0, 0, VIEW.width, VIEW.height);
+    if (!this.#image) return;
+    const { part, size, left, top } = this.#view;
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(this.#image, ...this.#source, left, top, part.width * size, part.height * size);
+  }
+}
+
+export const job = {
+  Screen: JobScreen,
+  loop: jobLoop,
+  dictation: { loop: withDictation(jobLoop) },
+  size: VIEW,
+  target: 'target',
+  hint: 'Press Start and say what to do on the web page, the whole job in one sentence.',
+  label: 'The web page as the model sees it, with a letter for everything that can be used',
+  outcomes: {},
+  typed: true, // a job can also be typed
+  // Every help by itself. Each line can be switched off.
+  // Key order is preserved verbatim for `vlive_web_requests.txt` delta parity, with spaced section headers for patch isolation.
+  fixes: {
+    // ---- 1. Page list & reader representation (proven on practice jobs)
+    letters: true, // letters instead of numbers, because a number can be a part of the job
+    whole: true, // also what is out of sight, and one step reaches it
+    stood: true, // what a drawn point covers
+    pages: true, // which number is a page of results, and which sign leads to the next one
+    rows: true, // which one of several links under each other
+    inall: true, // “3 items” are 3 in all
+    count: true, // a worked example that counts one by one
+    colour: true, // colours in words
+    point: true, // a click on a free place of a drawing
+    opens: true, // the entry of a menu that opens another one
+    //
+    // (end of page list & reader representation)
+
+    // ---- 2. Written job intake & baseline fact checks
+    written: true, // the model writes down once what it has heard, for the checks of the page
+    shown: true, // and reads it again beside the recording
+    //
+    // (end of written job intake)
+
+    // ---- 3. Core page facts & mid-job talk
+    check: true, // what the page finds out itself about the job, as a note under the list
+    finds: true, // more such notes: the cheapest one, the Nth word, what is counted
+    talk: true, // what is said during a job can stop it, change it, let it go on, be a new one, or be for somebody else
+    //
+    // (end of core page facts & mid-job talk)
+
+    // ---- 4. Read-back, step budget & spoken language
+    tell: true, // a job can end with an answer in words: “read me the first paragraph”
+    long: true, // up to 30 steps instead of 15
+    tongue: true, // the model reads a job in the language in which it was said, not in English
+    marks: true, // which tiles are marked, with their colours
+    alike: true, // a name that sounds like one on the page
+    closed: true, // a mail has to be opened before it can be forwarded
+    //
+    // (end of read-back, step budget & spoken language)
+
+    // ---- 5. Completion, loop & off-site navigation guards
+    sure: true, // the first “done” is asked about, with what wasn't used yet
+    twice: true, // a step that did nothing twice, or switched something on and off again, is refused once
+    scrolled: true, // a scroll that has been to the end of the page already, with only scrolls since, is refused
+    named: true, // the name of a thing counts like its letter, and the model hears it if nothing is called that
+    stays: true, // the first press of a link that `leaves` the website is held back once
+    //
+    // (end of completion, loop & off-site navigation guards)
+
+    // ---- 6. Stuck guard, word pairs & extended facts
+    stuck: true, // if nothing came of five steps, the page stops and says so
+    pairs: true, // which words are similar is asked once before the first click, and kept
+    more: true, // still more notes: what isn't opened yet, how often a thing is there, which dishes carry the picture
+    unasked: true, // a press that deletes, in a job that says nothing about it, goes to the model once before the user is asked
+    //
+    // (end of stuck guard, word pairs & extended facts)
+
+    // ---- 7. Spatial map & careful-mode verification (off by default)
+    map: false, // tables as rows and columns, a step to a cell and into a drawing
+    careful: false, // the right page first, every part of the job before “done”, and doubted-target checks
+    //
+    // (end of spatial map & careful-mode verification)
+
+    // ---- 8. Experimental / unproven switches (off by default)
+    begin: false, // these notes as the first words of the model's own answer instead. More got worse than better with it
+    empty: false, // a smaller form of `sure`: only if nothing was done at all
+    met: false, // a note about a name that sounds like one on an earlier page. The check `spelled` alone is better
+    large: false, // a larger picture for a large page, not counted yet
+    //
+    // (end of experimental switches)
+
+    // ---- 9. Pre-submit checks & commit confirmation guards
+    submit: true, // the check before the last press
+    looks: true, // for that check also questions about small parts of the picture
+    whom: true, // who a mail goes to, for that check and in the question to the user
+    unsaid: true, // what was filled in without being said is told in that question too
+    almost: true, // whether a field holds almost a word of a typed job
+    spelled: true, // and whether an earlier page writes the name of a spoken job in another way
+    mends: true, // what the check finds goes to the model once before the user is asked
+    asks: true, // whatever sends, pays or deletes needs a yes of the user
+    leaves: true, // “but don't send it” and “I'll do the rest myself” end the job before that press, with `submit`
+  },
+};
