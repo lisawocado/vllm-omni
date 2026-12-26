@@ -53,6 +53,7 @@ const OPTIONAL_ITEMS = [
   { num: 20, id: '20', slug: 'multi-tab', dir: '20-multi-tab', summary: 'Opt-in Chrome MV3 multi-tab & cross-origin navigation with zero-regex URL/intent seatbelts' },
   { num: 21, id: '21', slug: 'fast-first-step', dir: '21-fast-first-step', summary: 'Turn-1 Promise.all fork-join audio/look deduplication & Step-1 conciseAction' },
   { num: 22, id: '22', slug: 'live-watch', dir: '22-live-watch', summary: '16x16 canvas luma visual live-watch polling with hard watch ceiling' },
+  { num: 23, id: '23', slug: 'next-observation-duplex', dir: '23-next-observation-duplex', summary: 'Capability-driven next_observation duplex tool continuation for MiniCPM-o 5.5 (#12930)' },
 ].filter((it) => existsSync(path.join(DEFAULT_D2_DIR, it.dir, 'change.patch')));
 
 export const ITEMS = [...CORE_ITEMS, ...OPTIONAL_ITEMS];
@@ -63,6 +64,7 @@ const ALL_19_NUMS = CORE_ITEMS.map((it) => it.num);
 
 export const PRESETS = {
   all: ITEMS.map((it) => it.num),
+  ...(ITEMS.some((it) => it.num === 23) && { 'all-23': ITEMS.filter((it) => it.num <= 23).map((it) => it.num) }),
   ...(ITEMS.some((it) => it.num === 22) && { 'all-22': ITEMS.filter((it) => it.num <= 22).map((it) => it.num) }),
   ...(ITEMS.some((it) => it.num === 21) && { 'all-21': ITEMS.filter((it) => it.num <= 21).map((it) => it.num) }),
   ...(ITEMS.some((it) => it.num === 20) && { 'all-20': ITEMS.filter((it) => it.num <= 20).map((it) => it.num) }),

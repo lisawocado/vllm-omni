@@ -54,7 +54,7 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 
 Open `http://127.0.0.1:7870` with **vLLM-Omni server** `ws://127.0.0.1:8091`, **Model** `Qwen/Qwen3-Omni-30B-A3B-Instruct`, **Model adapter** `Qwen3-Omni (vLLM-Omni)`, and **Model graph topology** `single`.
 
-**Option B — `MiniCPM-o` (`openbmb/MiniCPM-o-4_5` or `MiniCPM-o-5_5` `#12930`):**
+**Option B1 — `MiniCPM-o 4.5`:**
 
 ```bash
 vllm serve openbmb/MiniCPM-o-4_5 --omni \
@@ -62,7 +62,17 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
   --allowed-origins "$ORIGINS"
 ```
 
-In the page, set **Model** to `openbmb/MiniCPM-o-4_5` (or `openbmb/MiniCPM-o-5_5`) and switch **Model adapter** (`#phrasebook`) to `MiniCPM-o 5.5 (OpenAI JSON tools)` (`minicpm_o`). MiniCPM-o 5.5 (`realtime_venus`, `#12930`) also works as a 1s full-duplex `<delegate>` frontend on `/v1/realtime` (`tool_mode = "delegate_only"`), receiving `<backend>...</backend>` results from `modelGraph.planJobStep`.
+In the page, set **vLLM-Omni server** to `ws://127.0.0.1:8091`, **Model** to `openbmb/MiniCPM-o-4_5`, and **Model adapter** (`#phrasebook`) to `MiniCPM-o 5.5 (OpenAI JSON tools)` (`minicpm_o`).
+
+**Option B2 — `MiniCPM-o 5.5` (`#12930` native-tools baseline, `M3`):**
+
+```bash
+vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+  --deploy-config vllm_omni/deploy/minicpmo_5_5.yaml \
+  --allowed-origins "$ORIGINS"
+```
+
+Swap in `vllm_omni/deploy/minicpmo_5_5_audio.yaml` to run Thinker, Talker, and causal StepAudio2 speech output together. Open the page with **vLLM-Omni server** `ws://127.0.0.1:8099`, **Model** matching `$MODEL_PATH`, and **Model adapter** `minicpm_o`. This profile advertises `tool_mode = "declared"` and `function_call_output_continuation = "next_observation"` on the native duplex tool loop.
 
 ### 2. Two-model `<= 24 GB` single-GPU split (`C2-9B`: `Whisper-turbo` + `MolmoWeb2-9B` FP8, ~18.1 GiB)
 
@@ -131,6 +141,7 @@ vllm serve allenai/molmoweb2_4B --quantization fp8 --port 8095 \
 ```
 
 - **Without grounder (UI fields only):** Set **Model adapter** to `minicpm_o`, **Worker server** (`#worker-server`) to `http://127.0.0.1:8092`, **Worker model** (`#worker-model`) to `deepseek-ai/DeepSeek-V4.1`, and **Worker adapter** (`#worker-adapter`) to `openai_json`.
+- **Mode `M2` (`<delegate>` / `<backend>` duplex delegation, `#12930`):** A 1s duplex frontend can run with `tool_mode = "delegate_only"`. Its `<delegate>...</delegate>` call routes to `modelGraph.planJobStep` and returns `<backend>...</backend>` results without blocking speech.
 - **With `pipe` pixel grounder (`#topology-spec` or `?topology=`):** Setting `"escalateGrounder": true` (or an explicit `"kind": "pipe"` stage) automatically pipes `needsGrounding: true` steps into `grounder`:
 
 ```json
