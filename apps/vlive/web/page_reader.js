@@ -1161,7 +1161,7 @@ globalThis.vlive ??= (() => {
   }
   const ACTS_BY_ADDRESS =
     /(?<![a-z])(log|sign)[-_]?(out|off)(?![a-z])|userlogout|(?<![a-z])(abmelden|ausloggen|deconnexion|cerrar-?sesion)|[/?&=](delete|remove|unsubscribe|cancel|destroy|deactivate)(?![a-z])/i;
-  const OPENS = '[aria-expanded], [aria-haspopup]:not([aria-haspopup=false]), [role=tab], [role=combobox], [role=option], summary';
+  const OPENS = '[aria-expanded], [aria-haspopup]:not([aria-haspopup=false]), [aria-pressed], [role=tab], [role=combobox], [role=option], summary';
   // The parts of a page that open under their headings, whatever those say.
   const PARTS = ':is(h1, h2, h3, h4, h5, h6) [aria-expanded]';
   const SHOWS =
@@ -1229,6 +1229,7 @@ globalThis.vlive ??= (() => {
       if (letters < 0) break;
       kept.add(one);
     }
+    for (const one of kept) if (attrOf(one.element, 'aria-pressed')) one.toggle = true;
     return ['', 'below', 'above'].flatMap((side) => things.filter((one) => one.out === side && kept.has(one) && !isDecorativeSvg(one)));
   }
 

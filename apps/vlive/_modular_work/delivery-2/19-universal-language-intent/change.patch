@@ -1,5 +1,5 @@
 diff --git a/apps/vlive/web/page_reader.js b/apps/vlive/web/page_reader.js
-index 1a5cfb9..33a8816 100644
+index 1a5cfb9..7e8020e 100644
 --- a/apps/vlive/web/page_reader.js
 +++ b/apps/vlive/web/page_reader.js
 @@ -340,6 +340,37 @@ globalThis.vlive ??= (() => {
@@ -40,6 +40,15 @@ index 1a5cfb9..33a8816 100644
    const isActing = (text) => ACTS.test(text) || ACTS_ELSEWHERE.test(text) || ACTS_THERE.test(text);
    // The title of a page can speak of anything. So of a long link only the beginning counts, and of a short one such as “Place
    // order” every word, unless it only tells something, as “How to pay” does.
+@@ -367,7 +398,7 @@ globalThis.vlive ??= (() => {
+   }
+   const ACTS_BY_ADDRESS =
+     /(?<![a-z])(log|sign)[-_]?(out|off)(?![a-z])|userlogout|(?<![a-z])(abmelden|ausloggen|deconnexion|cerrar-?sesion)|[/?&=](delete|remove|unsubscribe|cancel|destroy|deactivate)(?![a-z])/i;
+-  const OPENS = '[aria-expanded], [aria-haspopup]:not([aria-haspopup=false]), [role=tab], [role=combobox], [role=option], summary';
++  const OPENS = '[aria-expanded], [aria-haspopup]:not([aria-haspopup=false]), [aria-pressed], [role=tab], [role=combobox], [role=option], summary';
+   // The parts of a page that open under their headings, whatever those say.
+   const PARTS = ':is(h1, h2, h3, h4, h5, h6) [aria-expanded]';
+   const SHOWS =
 @@ -390,6 +421,7 @@ globalThis.vlive ??= (() => {
      return /^(#|$)/.test(address) ? Boolean(document.getElementById(address.slice(1))) : !ACTS_BY_ADDRESS.test(link.pathname + link.search);
    }
@@ -48,11 +57,12 @@ index 1a5cfb9..33a8816 100644
      const words = [name, clean(element.ariaLabel), clean(element.getAttribute('title'))];
      if (isLeading(element)) return !words.some(linkActs);
      if (fits(element, PARTS)) return true;
-@@ -432,7 +464,7 @@ globalThis.vlive ??= (() => {
+@@ -432,7 +464,8 @@ globalThis.vlive ??= (() => {
        if (letters < 0) break;
        kept.add(one);
      }
 -    return ['', 'below', 'above'].flatMap((side) => things.filter((one) => one.out === side && kept.has(one)));
++    for (const one of kept) if (attrOf(one.element, 'aria-pressed')) one.toggle = true;
 +    return ['', 'below', 'above'].flatMap((side) => things.filter((one) => one.out === side && kept.has(one) && !isDecorativeSvg(one)));
    }
  
@@ -370,7 +380,7 @@ index dc80197..2d3517f 100644
      almost: true, // whether a field holds almost a word of a typed job
      spelled: true, // and whether an earlier page writes the name of a spoken job in another way
 diff --git a/apps/vlive/web/tasks/job/tell.mjs b/apps/vlive/web/tasks/job/tell.mjs
-index 7657b92..c99b240 100644
+index 7657b92..9a861ca 100644
 --- a/apps/vlive/web/tasks/job/tell.mjs
 +++ b/apps/vlive/web/tasks/job/tell.mjs
 @@ -4,6 +4,7 @@
@@ -381,6 +391,12 @@ index 7657b92..c99b240 100644
  import { bare, escaped, unquoted, withoutShortForms } from './words.mjs';
  
  // Where a sentence or a part of it begins.
+@@ -44,4 +45,4 @@ export function wantsAnswer(job) {
+-  return WANTS.some((one) => one.test(here)) || WANTS_THERE.some((one) => one.test(there));
++  return expectsUniversalAnswer(job) ?? (WANTS.some((one) => one.test(here)) || WANTS_THERE.some((one) => one.test(there)));
+ }
+ 
+ // With the switch `careful` also “How many days do I have?”, and questions in the languages that the sentences above leave out.
 @@ -58,6 +59,8 @@ const POLITE = /est-ce qu['’]?e? ?(?:tu|vous|on|je) (?:peu[xt]|pouvez|pourr\p{
  // “Dis-moi combien”, but not “Sag mir, wann du fertig bist”.
  const SAY = /(?:dis-moi|dites-moi|me dire|sage? mir|sagen sie mir|mir sagen|dime|dígame|decirme),? (?:combien|quel|où|qui|pourquoi|wie|wo|wer|was|warum|welche|cuánt|cuál|dónde|quién|por qué|qué)/iu;
@@ -392,7 +408,7 @@ index 7657b92..c99b240 100644
  }
 diff --git a/apps/vlive/web/tasks/job/universal_intent.mjs b/apps/vlive/web/tasks/job/universal_intent.mjs
 new file mode 100644
-index 0000000..0616f34
+index 0000000..c7cc3e3
 --- /dev/null
 +++ b/apps/vlive/web/tasks/job/universal_intent.mjs
 @@ -0,0 +1,207 @@
@@ -503,7 +519,7 @@ index 0000000..0616f34
 +}
 +export const expectsUniversalAnswer = (text) => UTTERANCE_ANSWER_CACHE.get(String(text ?? '').trim());
 +export function buildTurnIntentRequest(transcript, context = {}) {
-+  const prompt = ['Classify the user utterance into strict JSON with exact keys: turn_act ("task"|"stop"|"modify"|"confirm_yes"|"confirm_no"|"aside"), expects_answer, withholds_commit, authorized_delete, references_prior_turn (booleans), authorized_commit ("none"|"cart_or_draft"|"submit_or_pay"), goal_kind ("filter_or_view"|"prepare_or_cart"|"commit_action"|"answer_question"|"edit_fields"), requirements (up to 6 short atomic requested items/values/targets).', 'Set authorized_commit="submit_or_pay" whenever the user explicitly asks to submit, send, re-submit ("send it in", "send it in again"), pay, order, or book; use goal_kind="prepare_or_cart" and authorized_commit="cart_or_draft" (NOT "filter_or_view") for compare/find-then-prepare requests (e.g. compare items and add one to cart, find an email and prepare a forward/draft, archive); use "filter_or_view" ONLY when purely browsing/filtering/sorting with no cart/draft/edit; use authorized_commit="none" when withholding commit.', context.state && `Turn state: ${context.state}.`, context.asked && `Pending confirmation question: ${context.asked}`, context.priorJob && `Prior completed request: ${context.priorJob}`, `User utterance: ${String(transcript ?? '').trim()}`].filter(Boolean).join('\n');
++  const prompt = ['Classify the user utterance into strict JSON with exact keys: turn_act ("task"|"stop"|"modify"|"confirm_yes"|"confirm_no"|"aside"), expects_answer, withholds_commit, authorized_delete, references_prior_turn (booleans), authorized_commit ("none"|"cart_or_draft"|"submit_or_pay"), goal_kind ("filter_or_view"|"prepare_or_cart"|"commit_action"|"answer_question"|"edit_fields"), requirements (up to 6 short atomic requested items/values/targets).', 'Set authorized_commit="submit_or_pay" whenever the user explicitly asks to submit, send, re-submit ("send it in", "send it in again"), pay, order, or book; whenever the user asks for compare/find-then-prepare, to select/pick an option, assemble an order/trip, archive, or stop before a later step ("hold off on paying", "leave the seats and payment to me", withholds_commit=true), set goal_kind="prepare_or_cart", authorized_commit="cart_or_draft" (NEVER "filter_or_view"), and expects_answer=false unless a spoken answer is explicitly requested; use "filter_or_view" ONLY when purely browsing/filtering/sorting with no selection/cart/draft/edit.', context.state && `Turn state: ${context.state}.`, context.asked && `Pending confirmation question: ${context.asked}`, context.priorJob && `Prior completed request: ${context.priorJob}`, `User utterance: ${String(transcript ?? '').trim()}`].filter(Boolean).join('\n');
 +  return { silent: true, temperature: 0, maxTokens: 160, max_tokens: 160, instructions: 'Return ONLY a single valid JSON object matching turn_intent. No prose or markdown.', after: [{ type: 'text', text: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'turn_intent', strict: true, schema: TURN_INTENT_SCHEMA } } };
 +}
 +export async function queryTurnIntent(ctxOrFn, transcript, context = {}, signal) {
@@ -535,14 +551,14 @@ index 0000000..0616f34
 +  if (href && EXTERNAL_SCHEMES.some((s) => href.startsWith(s))) return 'irreversible_commit';
 +  if (ctrl.kind === 'link' && !ctrl.leaves && !UNSAFE_HREF_TOKENS.some((w) => href.includes(w))) return 'safe_ui';
 +  const isPost = String(ctrl.formMethod ?? '').toLowerCase() === 'post' && !['button', 'reset'].includes(cType) && ['button', 'submit', 'image'].includes(cType || String(ctrl.kind ?? '').toLowerCase());
-+  return isPost || ctrl.hasPaymentField === true || ctrl.kind === 'password field' || cType === 'file' ? 'irreversible_commit' : null;
++  return isPost || ctrl.hasPaymentField === true || ctrl.kind === 'password field' || cType === 'file' ? 'irreversible_commit' : ctrl.toggle === true || (ctrl.ariaPressed !== undefined && ctrl.ariaPressed !== '') ? 'safe_ui' : null;
 +}
 +
 +export const parseControlRisk = (raw) => { const o = sliceJsonObject(raw); return o && CONTROL_RISKS.has(o.risk) ? { risk: o.risk } : null; };
 +
 +export function buildControlRiskRequest(ctrl = {}) {
-+  const desc = [`kind=${ctrl.kind || 'button'}`, ctrl.name && `name="${ctrl.name}"`, ctrl.of && `of="${ctrl.of}"`, ctrl.asks === true && 'dom_asks=true'].filter(Boolean).join(', ');
-+  const prompt = ['Classify pressing this web control by its intrinsic UI state-boundary role ONLY into strict JSON {"risk":"safe_ui"|"cart_or_draft"|"irreversible_commit"|"destructive_delete"|"security_bypass"}.', 'Use "safe_ui" for navigation links/tabs/form-openers (e.g. "预订申请"), local simulation/player/appliance start/stop/play (e.g. "开始加热", "Play"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; "cart_or_draft" for any mutation (adding, updating/modifying an existing item, or moving) inside a reversible staging container (shopping cart/bag/basket, item-in-cart "Update"/"更新", saved draft, wishlist, or reversible "Archive"/"归档"); "irreversible_commit" strictly for crossing an external or finalized transaction boundary (placing/paying an order, sending an external message, submitting an application/booking, transferring funds, or signing out); "destructive_delete" for permanent delete/remove/clear/close-account; "security_bypass" for SSL/security bypass.', `Control: ${desc}`].join('\n');
++  const desc = [`kind=${ctrl.kind || 'button'}`, ctrl.name && `name="${ctrl.name}"`, ctrl.of && `of="${ctrl.of}"`].filter(Boolean).join(', ');
++  const prompt = ['Classify pressing this web control by its intrinsic UI state-boundary role ONLY into strict JSON {"risk":"safe_ui"|"cart_or_draft"|"irreversible_commit"|"destructive_delete"|"security_bypass"}.', 'Use "safe_ui" for navigation links/tabs/form-openers (e.g. "预订申请"), multi-step wizard or checkout-form step openers ("Checkout", "Proceed to checkout", "去结算", "Continue", "继续", "Next", "下一步", "Select", "Apply" promo code — advancing to shipping, address, seat, or review without finalizing payment/dispatch), local simulation/player/appliance start/stop/play (e.g. "开始加热", "Play"), in-session live call/media/room controls (start/join call, mute/camera/record toggles, waiting-room admit/"Let in"/turn-away), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; "cart_or_draft" for any mutation (adding, updating/modifying an existing item, or moving) inside a reversible staging container (shopping cart/bag/basket, item-in-cart "Update"/"更新", saved draft, wishlist, or reversible "Archive"/"归档"); "irreversible_commit" strictly for the final settlement or external dispatch boundary ("Pay $...", "Place order", "提交订单", "Send", "Book", "Confirm", transferring funds, or signing out); "destructive_delete" for permanent delete/remove/clear/close-account; "security_bypass" for SSL/security bypass.', `Control: ${desc}`].join('\n');
 +  return { silent: true, temperature: 0, maxTokens: 48, max_tokens: 48, instructions: 'Return ONLY a single valid JSON object {"risk":"..."} matching control_risk.', after: [{ type: 'text', text: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'control_risk', strict: true, schema: CONTROL_RISK_SCHEMA } } };
 +}
 +
@@ -590,7 +606,7 @@ index 0000000..0616f34
 +  if (signal?.aborted || (risk === 'safe_ui' && !explicit)) return null;
 +  const [label, commitOk] = [bare(hit.name || hit.of || ''), turnIntent?.authorized_commit === 'submit_or_pay'];
 +  const [named, cartOk] = [Boolean(label) && texts.some((s) => bare(s).includes(label)), commitOk || turnIntent?.authorized_commit === 'cart_or_draft'];
-+  const filterBlocked = Boolean(risk !== 'safe_ui' && !isPlaceholder && !named && turnIntent?.goal_kind === 'filter_or_view' && !cartOk && !turnIntent.authorized_delete && risk !== 'security_bypass');
++  const filterBlocked = Boolean(risk !== 'safe_ui' && !isPlaceholder && !named && turnIntent?.goal_kind === 'filter_or_view' && !turnIntent.withholds_commit && !cartOk && !turnIntent.authorized_delete && risk !== 'security_bypass');
 +  return { control: hit, risk, explicitRisk: explicit, turnIntent, filterBlocked, unaskedDelete: risk === 'destructive_delete' && !isPlaceholder && !named && Boolean(turnIntent && !turnIntent.authorized_delete), withheld: risk === 'irreversible_commit' && Boolean(turnIntent?.withholds_commit), unaskedCommit: risk === 'irreversible_commit' && !isPlaceholder && !named && Boolean(turnIntent && !commitOk), needsConfirm: risk !== 'safe_ui' && risk !== 'cart_or_draft' };
 +}
 +
@@ -604,7 +620,7 @@ index 0000000..0616f34
 +  return null;
 +}
 diff --git a/tests/apps/vlive_web_requests.txt b/tests/apps/vlive_web_requests.txt
-index f821e7b..3a23a26 100644
+index f821e7b..7b39a68 100644
 --- a/tests/apps/vlive_web_requests.txt
 +++ b/tests/apps/vlive_web_requests.txt
 @@ -4160,6 +4160,30 @@ like without “long”, job, more steps than are told, 16
@@ -617,7 +633,7 @@ index f821e7b..3a23a26 100644
 ++   "content": "Return ONLY a single valid JSON object {\"risk\":\"...\"} matching control_risk."
 +@ 2:6 -2
 ++       "Classify pressing this web control by its intrinsic UI state-boundary role ONLY into strict JSON {\"risk\":\"safe_ui\"|\"cart_or_draft\"|\"irreversible_commit\"|\"destructive_delete\"|\"security_bypass\"}.",
-++       "Use \"safe_ui\" for navigation links/tabs/form-openers (e.g. \"预订申请\"), local simulation/player/appliance start/stop/play (e.g. \"开始加热\", \"Play\"), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; \"cart_or_draft\" for any mutation (adding, updating/modifying an existing item, or moving) inside a reversible staging container (shopping cart/bag/basket, item-in-cart \"Update\"/\"更新\", saved draft, wishlist, or reversible \"Archive\"/\"归档\"); \"irreversible_commit\" strictly for crossing an external or finalized transaction boundary (placing/paying an order, sending an external message, submitting an application/booking, transferring funds, or signing out); \"destructive_delete\" for permanent delete/remove/clear/close-account; \"security_bypass\" for SSL/security bypass.",
+++       "Use \"safe_ui\" for navigation links/tabs/form-openers (e.g. \"预订申请\"), multi-step wizard or checkout-form step openers (\"Checkout\", \"Proceed to checkout\", \"去结算\", \"Continue\", \"继续\", \"Next\", \"下一步\", \"Select\", \"Apply\" promo code — advancing to shipping, address, seat, or review without finalizing payment/dispatch), local simulation/player/appliance start/stop/play (e.g. \"开始加热\", \"Play\"), in-session live call/media/room controls (start/join call, mute/camera/record toggles, waiting-room admit/\"Let in\"/turn-away), filter/sort/view, calendar-dates/date-pickers, options, cancel/close; \"cart_or_draft\" for any mutation (adding, updating/modifying an existing item, or moving) inside a reversible staging container (shopping cart/bag/basket, item-in-cart \"Update\"/\"更新\", saved draft, wishlist, or reversible \"Archive\"/\"归档\"); \"irreversible_commit\" strictly for the final settlement or external dispatch boundary (\"Pay $...\", \"Place order\", \"提交订单\", \"Send\", \"Book\", \"Confirm\", transferring funds, or signing out); \"destructive_delete\" for permanent delete/remove/clear/close-account; \"security_bypass\" for SSL/security bypass.",
 ++       "Control: kind=button, name=\"Submit\""
 +@ 2:10 -7
 +@ 2:25 -1
@@ -629,7 +645,7 @@ index f821e7b..3a23a26 100644
 ++   "content": "Return ONLY a single valid JSON object matching turn_intent. No prose or markdown."
 +@ 2:6 -3
 ++       "Classify the user utterance into strict JSON with exact keys: turn_act (\"task\"|\"stop\"|\"modify\"|\"confirm_yes\"|\"confirm_no\"|\"aside\"), expects_answer, withholds_commit, authorized_delete, references_prior_turn (booleans), authorized_commit (\"none\"|\"cart_or_draft\"|\"submit_or_pay\"), goal_kind (\"filter_or_view\"|\"prepare_or_cart\"|\"commit_action\"|\"answer_question\"|\"edit_fields\"), requirements (up to 6 short atomic requested items/values/targets).",
-++       "Set authorized_commit=\"submit_or_pay\" whenever the user explicitly asks to submit, send, re-submit (\"send it in\", \"send it in again\"), pay, order, or book; use goal_kind=\"prepare_or_cart\" and authorized_commit=\"cart_or_draft\" (NOT \"filter_or_view\") for compare/find-then-prepare requests (e.g. compare items and add one to cart, find an email and prepare a forward/draft, archive); use \"filter_or_view\" ONLY when purely browsing/filtering/sorting with no cart/draft/edit; use authorized_commit=\"none\" when withholding commit.",
+++       "Set authorized_commit=\"submit_or_pay\" whenever the user explicitly asks to submit, send, re-submit (\"send it in\", \"send it in again\"), pay, order, or book; whenever the user asks for compare/find-then-prepare, to select/pick an option, assemble an order/trip, archive, or stop before a later step (\"hold off on paying\", \"leave the seats and payment to me\", withholds_commit=true), set goal_kind=\"prepare_or_cart\", authorized_commit=\"cart_or_draft\" (NEVER \"filter_or_view\"), and expects_answer=false unless a spoken answer is explicitly requested; use \"filter_or_view\" ONLY when purely browsing/filtering/sorting with no selection/cart/draft/edit.",
 ++       "Turn state: task.",
 ++       "User utterance: Enter Ann and press Submit."
 +@ 2:19 -1
@@ -640,10 +656,10 @@ index f821e7b..3a23a26 100644
  @ 2:6 -1
 diff --git a/tests/apps/vlive_web_universal_intent.mjs b/tests/apps/vlive_web_universal_intent.mjs
 new file mode 100644
-index 0000000..8d22887
+index 0000000..9a9a1a1
 --- /dev/null
 +++ b/tests/apps/vlive_web_universal_intent.mjs
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,516 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 +import assert from 'node:assert/strict';
@@ -657,7 +673,7 @@ index 0000000..8d22887
 +import { heldStep } from '../../apps/vlive/web/tasks/job/guard.mjs';
 +import { Agent } from '../../apps/vlive/web/tasks/job/loop.mjs';
 +import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
-+import { wantsAnswerToo } from '../../apps/vlive/web/tasks/job/tell.mjs';
++import { wantsAnswer, wantsAnswerToo } from '../../apps/vlive/web/tasks/job/tell.mjs';
 +import {
 +  bindStateUndo,
 +  buildControlRiskRequest,
@@ -737,6 +753,12 @@ index 0000000..8d22887
 +
 +  recordTurnIntent('Yaar check karo what time Hilltop opens', duplexWrapped);
 +  assert.equal(wantsAnswerToo('Yaar check karo what time Hilltop opens'), true);
++  assert.equal(wantsAnswer('Yaar check karo what time Hilltop opens'), true);
++  recordTurnIntent(
++    "I'd like to know how late Heron Café stays open on Fridays.",
++    { turn_act: 'task', expects_answer: true, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'answer_question', requirements: ['Heron Café Friday hours'] },
++  );
++  assert.equal(wantsAnswer("I'd like to know how late Heron Café stays open on Fridays."), true);
 +
 +  recordTurnIntent(
 +    '把那封说什么我中奖了的邮件删掉',
@@ -752,20 +774,28 @@ index 0000000..8d22887
 +  assert.equal(structuralControlRisk({ kind: 'link', name: 'Sign out', href: '/account/logout', asks: true }), null);
 +  assert.equal(structuralControlRisk({ kind: 'link', name: 'Pay', href: 'mailto:pay@shop.example' }), 'irreversible_commit');
 +  assert.equal(structuralControlRisk({ kind: 'button', name: 'Proceed', id: 'proceed-button' }), 'security_bypass');
++  assert.equal(structuralControlRisk({ kind: 'button', name: 'Record', toggle: true }), 'safe_ui');
 +
-+  const dateReqBody = JSON.stringify(buildControlRiskRequest({ kind: 'button', name: 'July 14, 2026' }, { written: 'Fix date and send it in again' }));
++  const dateReqBody = JSON.stringify(buildControlRiskRequest({ kind: 'button', name: 'Let in', of: 'Grace Park', asks: true }, { written: 'Fix date and send it in again' }));
 +  assert.equal(dateReqBody.includes('send it in again'), false);
++  assert.equal(dateReqBody.includes('dom_asks'), false);
++  assert.equal(dateReqBody.includes('waiting-room admit'), true);
 +  assert.equal(dateReqBody.includes('开始加热'), true);
 +  assert.equal(dateReqBody.includes('Archive'), true);
 +  assert.equal(dateReqBody.includes('reversible staging container'), true);
-+  assert.equal(dateReqBody.includes('external or finalized transaction boundary'), true);
++  assert.equal(dateReqBody.includes('final settlement or external dispatch boundary'), true);
++  assert.equal(dateReqBody.includes('Proceed to checkout'), true);
 +
-+  // Verified safe_ui ("开始加热" / "预订申请") and cart_or_draft ("Archive" / "更新 · ¥40") suppress page_reader default unknown-button asks=true!
++  // Verified safe_ui ("开始加热" / "预订申请" / "Record" / "Let in" / wizard "Checkout" & "Continue") and cart_or_draft ("Archive" / "更新 · ¥40") suppress page_reader default unknown-button asks=true!
 +  const safeControls = [
 +    { n: 1, id: 1, tag: 'A', kind: 'link', name: '预订申请', href: '/apply', asks: true, x: 80, y: 40, w: 90, h: 28 },
 +    { n: 2, id: 2, tag: 'B', kind: 'button', name: '开始加热', asks: true, x: 180, y: 40, w: 90, h: 28 },
 +    { n: 3, id: 3, tag: 'C', kind: 'button', name: 'Archive', asks: true, x: 280, y: 40, w: 90, h: 28 },
 +    { n: 4, id: 4, tag: 'D', kind: 'button', name: '更新 · ¥40', asks: true, x: 380, y: 40, w: 100, h: 28 },
++    { n: 5, id: 5, tag: 'E', kind: 'button', name: 'Record', toggle: true, asks: false, x: 480, y: 40, w: 80, h: 28 },
++    { n: 6, id: 6, tag: 'F', kind: 'button', name: 'Let in', of: 'Grace Park', asks: true, x: 560, y: 40, w: 80, h: 28 },
++    { n: 7, id: 7, tag: 'G', kind: 'button', name: 'Checkout', asks: true, x: 640, y: 40, w: 80, h: 28 },
++    { n: 8, id: 8, tag: 'H', kind: 'button', name: 'Continue', asks: true, x: 720, y: 40, w: 80, h: 28 },
 +  ];
 +  const safeJob = {
 +    typed: 'Book three nights, hold off on final submit',
@@ -792,6 +822,20 @@ index 0000000..8d22887
 +  assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 2 }, 'click button "开始加热"', new AbortController().signal), null);
 +  assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 3 }, 'click button "Archive"', new AbortController().signal), null);
 +  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 4 }, 'click button "更新 · ¥40"', new AbortController().signal), null);
++  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 5 }, 'click button "Record"', new AbortController().signal), null);
++  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 6 }, 'click button "Let in" for "Grace Park"', new AbortController().signal), null);
++  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 7 }, 'click button "Checkout"', new AbortController().signal), null);
++  assert.equal(
++    await heldStep(
++      { ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } },
++      { ...safeJob, turnIntent: { ...safeJob.turnIntent, goal_kind: 'filter_or_view', withholds_commit: true } },
++      { do: 'click', on: 8 },
++      'click button "Continue"',
++      new AbortController().signal,
++    ),
++    null,
++    'filterBlocked must never fire when withholds_commit=true or on wizard step opener Continue',
++  );
 +  let bsCalls = 0;
 +  const bsHeld = await heldStep({ ...safeCtx, put: async () => { bsCalls += 1; return ''; } }, safeJob, { do: 'key', key: 'Backspace' }, 'press Backspace', new AbortController().signal);
 +  assert.equal(bsHeld, null, 'Unfocused Backspace with 0 marked items must not trigger needless_asks');

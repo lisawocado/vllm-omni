@@ -49,7 +49,7 @@ export function wantsAnswer(job) {
   const stripped = words.replace(MESSAGE_THERE, '').replace(EMBEDDED_WHAT_THERE, '');
   const there = DISMISS_ACTION_THERE.test(stripped) ? stripped.replace(ACTION_CLAUSE_WHAT_THERE, '') : stripped;
   const here = words.replace(MESSAGE, '');
-  return WANTS.some((one) => one.test(here)) || WANTS_THERE.some((one) => one.test(there));
+  return expectsUniversalAnswer(job) ?? (WANTS.some((one) => one.test(here)) || WANTS_THERE.some((one) => one.test(there)));
 }
 
 // With the switch `careful` also “How many days do I have?”, and questions in the languages that the sentences above leave out.

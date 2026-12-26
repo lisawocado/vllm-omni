@@ -11,7 +11,7 @@ import { agreed, listen } from '../../apps/vlive/web/tasks/job/conversation.mjs'
 import { heldStep } from '../../apps/vlive/web/tasks/job/guard.mjs';
 import { Agent } from '../../apps/vlive/web/tasks/job/loop.mjs';
 import { job } from '../../apps/vlive/web/tasks/job/task.mjs';
-import { wantsAnswerToo } from '../../apps/vlive/web/tasks/job/tell.mjs';
+import { wantsAnswer, wantsAnswerToo } from '../../apps/vlive/web/tasks/job/tell.mjs';
 import {
   bindStateUndo,
   buildControlRiskRequest,
@@ -91,6 +91,12 @@ test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle naviga
 
   recordTurnIntent('Yaar check karo what time Hilltop opens', duplexWrapped);
   assert.equal(wantsAnswerToo('Yaar check karo what time Hilltop opens'), true);
+  assert.equal(wantsAnswer('Yaar check karo what time Hilltop opens'), true);
+  recordTurnIntent(
+    "I'd like to know how late Heron Café stays open on Fridays.",
+    { turn_act: 'task', expects_answer: true, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'answer_question', requirements: ['Heron Café Friday hours'] },
+  );
+  assert.equal(wantsAnswer("I'd like to know how late Heron Café stays open on Fridays."), true);
 
   recordTurnIntent(
     '把那封说什么我中奖了的邮件删掉',
@@ -106,20 +112,28 @@ test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle naviga
   assert.equal(structuralControlRisk({ kind: 'link', name: 'Sign out', href: '/account/logout', asks: true }), null);
   assert.equal(structuralControlRisk({ kind: 'link', name: 'Pay', href: 'mailto:pay@shop.example' }), 'irreversible_commit');
   assert.equal(structuralControlRisk({ kind: 'button', name: 'Proceed', id: 'proceed-button' }), 'security_bypass');
+  assert.equal(structuralControlRisk({ kind: 'button', name: 'Record', toggle: true }), 'safe_ui');
 
-  const dateReqBody = JSON.stringify(buildControlRiskRequest({ kind: 'button', name: 'July 14, 2026' }, { written: 'Fix date and send it in again' }));
+  const dateReqBody = JSON.stringify(buildControlRiskRequest({ kind: 'button', name: 'Let in', of: 'Grace Park', asks: true }, { written: 'Fix date and send it in again' }));
   assert.equal(dateReqBody.includes('send it in again'), false);
+  assert.equal(dateReqBody.includes('dom_asks'), false);
+  assert.equal(dateReqBody.includes('waiting-room admit'), true);
   assert.equal(dateReqBody.includes('开始加热'), true);
   assert.equal(dateReqBody.includes('Archive'), true);
   assert.equal(dateReqBody.includes('reversible staging container'), true);
-  assert.equal(dateReqBody.includes('external or finalized transaction boundary'), true);
+  assert.equal(dateReqBody.includes('final settlement or external dispatch boundary'), true);
+  assert.equal(dateReqBody.includes('Proceed to checkout'), true);
 
-  // Verified safe_ui ("开始加热" / "预订申请") and cart_or_draft ("Archive" / "更新 · ¥40") suppress page_reader default unknown-button asks=true!
+  // Verified safe_ui ("开始加热" / "预订申请" / "Record" / "Let in" / wizard "Checkout" & "Continue") and cart_or_draft ("Archive" / "更新 · ¥40") suppress page_reader default unknown-button asks=true!
   const safeControls = [
     { n: 1, id: 1, tag: 'A', kind: 'link', name: '预订申请', href: '/apply', asks: true, x: 80, y: 40, w: 90, h: 28 },
     { n: 2, id: 2, tag: 'B', kind: 'button', name: '开始加热', asks: true, x: 180, y: 40, w: 90, h: 28 },
     { n: 3, id: 3, tag: 'C', kind: 'button', name: 'Archive', asks: true, x: 280, y: 40, w: 90, h: 28 },
     { n: 4, id: 4, tag: 'D', kind: 'button', name: '更新 · ¥40', asks: true, x: 380, y: 40, w: 100, h: 28 },
+    { n: 5, id: 5, tag: 'E', kind: 'button', name: 'Record', toggle: true, asks: false, x: 480, y: 40, w: 80, h: 28 },
+    { n: 6, id: 6, tag: 'F', kind: 'button', name: 'Let in', of: 'Grace Park', asks: true, x: 560, y: 40, w: 80, h: 28 },
+    { n: 7, id: 7, tag: 'G', kind: 'button', name: 'Checkout', asks: true, x: 640, y: 40, w: 80, h: 28 },
+    { n: 8, id: 8, tag: 'H', kind: 'button', name: 'Continue', asks: true, x: 720, y: 40, w: 80, h: 28 },
   ];
   const safeJob = {
     typed: 'Book three nights, hold off on final submit',
@@ -146,6 +160,20 @@ test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle naviga
   assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 2 }, 'click button "开始加热"', new AbortController().signal), null);
   assert.equal(await heldStep(safeCtx, safeJob, { do: 'click', on: 3 }, 'click button "Archive"', new AbortController().signal), null);
   assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 4 }, 'click button "更新 · ¥40"', new AbortController().signal), null);
+  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 5 }, 'click button "Record"', new AbortController().signal), null);
+  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 6 }, 'click button "Let in" for "Grace Park"', new AbortController().signal), null);
+  assert.equal(await heldStep({ ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } }, safeJob, { do: 'click', on: 7 }, 'click button "Checkout"', new AbortController().signal), null);
+  assert.equal(
+    await heldStep(
+      { ...safeCtx, fixes: { ...safeCtx.fixes, strictSend: true } },
+      { ...safeJob, turnIntent: { ...safeJob.turnIntent, goal_kind: 'filter_or_view', withholds_commit: true } },
+      { do: 'click', on: 8 },
+      'click button "Continue"',
+      new AbortController().signal,
+    ),
+    null,
+    'filterBlocked must never fire when withholds_commit=true or on wizard step opener Continue',
+  );
   let bsCalls = 0;
   const bsHeld = await heldStep({ ...safeCtx, put: async () => { bsCalls += 1; return ''; } }, safeJob, { do: 'key', key: 'Backspace' }, 'press Backspace', new AbortController().signal);
   assert.equal(bsHeld, null, 'Unfocused Backspace with 0 marked items must not trigger needless_asks');
