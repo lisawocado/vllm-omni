@@ -1002,6 +1002,20 @@ export const myTask = {
 
 See [Add a task](#add-a-task) above for all optional hooks (`plans`, `asksStop`, `asksSend`, `asksRecall`, `dictation`, and custom `loop` drivers).
 
+## Intentional security boundaries (and how to extend them)
+
+Every webpage the model views is untrusted input that can hide prompt-injection instructions in text or images. To block credential exfiltration and sandbox escape, four surfaces stay off-limits by default:
+
+- **Password, card, CVV, and OTP inputs (`isPersonal` / `isSensitiveControl`).** Both letter-mark steps and raw `[x, y]` clicks or drags on sensitive fields are refused inside the tab. Their values are never copied into model prompts.
+- **Cross-origin payment and 3DS `<iframe>`s (such as Stripe or bank challenges).** `page_reader.js` and `page_user.js` inspect only the top document and same-origin frames, leaving isolated payment frames untouched.
+- **Browser-internal and local-file schemes (`chrome://`, `chrome-extension://`, `file://`, `javascript:`, `data:`).** Only `http:` and `https:` origins are accepted, blocking access to browser settings, extension internals, and local disks.
+- **Native OS files and windows outside the active tab.** By default, the extension uses `activeTab`, `scripting`, and `sidePanel` on the single tab where you pressed the toolbar button (unless you opt into `+multiTab`).
+
+When your workflow needs controlled access beyond those defaults, extend the boundary at the actuator seam rather than weakening model guards:
+
+- **Sandboxed test-vault handle injection (for payment and login QA).** Pass an opaque handle such as `vault:test_visa_4242` or `vault:qa_user` and resolve it locally inside `page_user.js` or your test runner. Raw secrets never enter LLM context, transcripts, or network logs.
+- **Two-method `tabCall('look' | 'act')` OS daemon bridge (`#12492` Desktop vLive).** `JobScreen` talks to the environment through `globalThis.tabCall('look')` (`{ picture, scale, part, controls }`) and `globalThis.tabCall('act', step)`. Binding those two calls to an OS screen-capture and input daemon enables native desktop and file-picker control while preserving `models/ir.mjs`, `runtime/model_graph.mjs`, `UniversalIntent` commit confirmation, and `<500 ms` spoken `"Stop!"` barge-in.
+
 ## Plug in another model or a pair of models
 
 A model that answers on `/v1/realtime` with the page's tools needs nothing here. For anything else, such as one model
