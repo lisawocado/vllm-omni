@@ -2594,19 +2594,19 @@ globalThis.vlive ??= (() => {
     }
   }
 
-  function look(fixes = []) {
+  function look(rawFixes = []) {
     beginScan();
     try {
-      const list = Array.isArray(fixes) ? fixes : Object.keys(fixes || {}).filter((k) => fixes[k]);
+      const fixes = Array.isArray(rawFixes) ? rawFixes : Object.keys(rawFixes || {}).filter((k) => rawFixes[k]);
       isStepping = false;
-      isGamePlayEnabled = list.includes('gamePlay');
-      const baseMapped = list.includes('map') || list.includes('richReader');
+      isGamePlayEnabled = fixes.includes('gamePlay');
+      const baseMapped = fixes.includes('map') || fixes.includes('richReader');
       cursor = focused();
       findRestless();
       const hasActiveGame = isGamePlayEnabled && Boolean(primaryGameElement());
       isMapped = baseMapped || hasActiveGame;
-      isFullText = list.includes('fullText') || baseMapped;
-      isPoint = list.includes('point') || isMapped;
+      isFullText = fixes.includes('fullText') || baseMapped;
+      isPoint = fixes.includes('point') || isMapped;
       const { things, areas } = read();
       const grids = isMapped ? mapOf(things) : [];
       tellApart(things);
@@ -2624,7 +2624,7 @@ globalThis.vlive ??= (() => {
       let n = 0;
       for (const one of listed) {
         one.n = one.hot ? (n += 1) : 0;
-        if (one.n && list.includes('letters')) one.tag = letterFor(n);
+        if (one.n && fixes.includes('letters')) one.tag = letterFor(n);
         if (one.hot) Object.assign(one, guardOf(one, one.name));
       }
       listedCells = [];
