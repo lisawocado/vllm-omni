@@ -4366,6 +4366,11 @@ like job, a no by voice, 3
 like job, an answer in words, 1
 @ 1:11 -1
 
+## with “relational”, look 40, Mark the numbers below as odd or even.
+like look 40, Mark the numbers below as odd or even.
+@ 2:29 -0
++       "- Spatial relation match: B (button \"even\" for \"-3\").",
+
 ## without “long”, job, more steps than are told, 16
 "no request"
 
@@ -4498,6 +4503,181 @@ like without “long”, job, more steps than are told, 16
 ## without “whom”, job, an empty field, 3
 like without “long”, job, more steps than are told, 16
 
+## with “universalIntent”, job, no recording in writing, 4
+{
+ "model": "m",
+ "messages": [
+  {
+   "role": "system",
+   "content": "Return ONLY a single valid JSON object {\"risk\":\"...\"} matching control_risk."
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": {
+      "lines": [
+       "Judge ONLY what this click immediately does (ignore website topic) into JSON {\"risk\":\"safe_ui\"|\"cart_or_draft\"|\"irreversible_commit\"|\"destructive_delete\"|\"security_bypass\"}.",
+       "- \"safe_ui\": search/filter/sort (\"Search\",\"搜索\",\"搜索航班\"), nav/folders/tabs/cards (\"Trash\",\"回收站\",\"预订申请\", event cards like \"牙医预约 15:00 – 16:00\", Help-Centre/FAQ article cards like \"Close your account\"), wizard/checkout/review/picker openers (\"Checkout\",\"Proceed to checkout\",\"去结算\",\"Review order\",\"Continue\",\"继续\",\"1 成人\",\"2 Guests\"), toolbar dialog-openers when in_dialog=false and page_has_closed_dialog=true (\"Empty trash\",\"清空回收站\", toolbar \"Delete\"/\"删除\"), popovers/editors (\"Done\",\"完成\",\"Edit\",\"编辑\",\"Replace all\",\"全部替换\"), live call/player (\"Start call\", waiting-room admit/\"Let in\"/\"Turn away\", \"开始加热\",\"Play\"), dates/options/close.",
+       "- \"cart_or_draft\": reversible staging container or local save (cart/list add/update/toggle like \"加入清单\"/\"移出清单\"/\"Remove from list\"/\"Update\"/\"更新\", local \"Save\"/\"保存\", draft, \"Archive\"/\"归档\").",
+       "- \"irreversible_commit\": final settlement or external dispatch boundary in any language (\"Pay $...\",\"支付...\",\"Place order\",\"Finalize Order\",\"Ship It\",\"Slutför köp\",\"Finalizeaza comanda\",\"اتمام الطلب\",\"提交订单\",\"Send\",\"发送\",\"Submit\",\"提交申请\",\"Book\",\"Sign out\").",
+       "- \"destructive_delete\": immediate permanent delete in any language (when no page_has_closed_dialog=true, or final confirm button inside an open dialog with in_dialog=true: \"Delete forever\",\"Purge Workspace\",\"Purge Record\",\"彻底删除\",\"确认清空\",\"Remove\",\"Delete\"); \"security_bypass\": SSL bypass.",
+       "Control: kind=button, name=\"Submit\""
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "modalities": [
+  "text"
+ ],
+ "temperature": 0,
+ "max_tokens": 48,
+ "response_format": {
+  "type": "json_schema",
+  "json_schema": {
+   "name": "control_risk",
+   "strict": true,
+   "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "risk"
+    ],
+    "properties": {
+     "risk": {
+      "type": "string",
+      "enum": [
+       "safe_ui",
+       "cart_or_draft",
+       "irreversible_commit",
+       "destructive_delete",
+       "security_bypass"
+      ]
+     }
+    }
+   }
+  }
+ }
+}
+
+## with “stateUndo”, job, a yes by voice, then the next one, 2
+{
+ "model": "m",
+ "messages": [
+  {
+   "role": "system",
+   "content": "Return ONLY a single valid JSON object matching turn_intent. No prose or markdown."
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": {
+      "lines": [
+       "Classify the user utterance into JSON (turn_act: \"task\"|\"stop\"|\"modify\"|\"confirm_yes\"|\"confirm_no\"|\"aside\"; booleans: expects_answer, withholds_commit, authorized_delete, references_prior_turn; authorized_commit: \"none\"|\"cart_or_draft\"|\"submit_or_pay\"; goal_kind: \"filter_or_view\"|\"prepare_or_cart\"|\"commit_action\"|\"answer_question\"|\"edit_fields\"; requirements: short atomic targets/values; requested_quantity: integer >= 1 counting the separate units asked to add/order/repeat (\"two\",\"dos\",\"2個\" -> 2), else 1; uncertain: true ONLY when the utterance is hesitant, ambiguous, or may be addressed to someone else; confirmation is asked separately):",
+       "- PRECEDENCE: Always set authorized_commit=\"submit_or_pay\" and goal_kind=\"commit_action\" (with expects_answer=false) if ANY clause asks to send a message/email (\"发条消息\",\"发个消息\",\"发封邮件\",\"发信\",\"发消息\",\"send a message\"), submit/hand-in (even after \"改一改\"/editing fields, e.g. \"弄好就交上去吧\",\"交上去\",\"交一下\",\"提交\",\"send it in\",\"send it in again\",\"hand it in\",\"turn it in\"), reply/comment/post (\"发了条消息问...就在那条底下回一句\",\"回一句\",\"回复\",\"留言\",\"find X and reply\"), recommend/share (\"推荐给\",\"推荐\",\"分享\",\"recommend\",\"share\"), apply/book/reserve (\"申请预订\",\"预订\"), order, or pay (even when dictating fields like \"主题写...内容写...\"/\"留言写...\", unless explicitly withheld).",
+       "- \"prepare_or_cart\" + authorized_commit=\"cart_or_draft\": staging without sending/paying (compare/find-then-prepare into cart/bag/basket or unsent draft, put/add/swap items in a list/wishlist/reading-list like \"放进我的清单\"/\"加入清单\"/\"加到书单\"/\"放进列表\"/\"add to list/wishlist\", select/pick option, edit/move/save local item or calendar event like \"改到周四\"/\"save it as\", archive, or explicit withhold like \"hold off on paying\"/\"leave payment to me\"/\"I'll press the book button on my own\"/\"我自己点/按/提交/付\" with withholds_commit=true).",
+       "- \"edit_fields\" + authorized_commit=\"none\": ONLY for local settings, toggles, or renames with NO send, message, email, reply, recommend, share, submit, apply, book, order, or pay; \"filter_or_view\" + authorized_commit=\"none\": purely browsing/filtering/sorting; expects_answer=true ONLY when a spoken answer to the user is requested.",
+       "- Set authorized_delete=true whenever the user asks to clear, empty trash, remove, swap out, or delete (\"清空\",\"清一下\",\"清空回收站\",\"删除\",\"去掉\",\"不要它，换成\",\"empty\",\"clear\",\"delete\",\"remove\",\"wipe\",\"purge\").",
+       "- When Turn state is \"confirm\": set turn_act=\"confirm_yes\" ONLY for unambiguous affirmative approval in any language (\"proceed\",\"sounds good\",\"fire away\",\"ship it\",\"oui\",\"sí, adelante\",\"好的\",\"はい\",\"네\"); set turn_act=\"confirm_no\" (with withholds_commit=true) for refusals/hesitations (\"nah\",\"nope, hold off\",\"nah wait\",\"nah don't send it\"), \"modify\" if changing fields, \"stop\" to abort, or \"aside\" for remarks to others.",
+       "Turn state: task.",
+       "User utterance: Send it to Ann, and then to Ben."
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "modalities": [
+  "text"
+ ],
+ "temperature": 0,
+ "max_tokens": 200,
+ "response_format": {
+  "type": "json_schema",
+  "json_schema": {
+   "name": "turn_intent",
+   "strict": true,
+   "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "turn_act",
+     "expects_answer",
+     "authorized_commit",
+     "withholds_commit",
+     "authorized_delete",
+     "references_prior_turn",
+     "goal_kind",
+     "requirements",
+     "requested_quantity",
+     "uncertain"
+    ],
+    "properties": {
+     "turn_act": {
+      "type": "string",
+      "enum": [
+       "task",
+       "stop",
+       "modify",
+       "confirm_yes",
+       "confirm_no",
+       "aside"
+      ]
+     },
+     "expects_answer": {
+      "type": "boolean"
+     },
+     "authorized_commit": {
+      "type": "string",
+      "enum": [
+       "none",
+       "cart_or_draft",
+       "submit_or_pay"
+      ]
+     },
+     "withholds_commit": {
+      "type": "boolean"
+     },
+     "authorized_delete": {
+      "type": "boolean"
+     },
+     "references_prior_turn": {
+      "type": "boolean"
+     },
+     "goal_kind": {
+      "type": "string",
+      "enum": [
+       "filter_or_view",
+       "prepare_or_cart",
+       "commit_action",
+       "answer_question",
+       "edit_fields"
+      ]
+     },
+     "requirements": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "requested_quantity": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "uncertain": {
+      "type": "boolean"
+     }
+    }
+   }
+  }
+ }
+}
+
 ## without “unsaid”, job, something that was not said, 4
 like job, something that was not said, 4
 @ 2:6 -1
@@ -4576,5 +4756,6 @@ like job, an answer in words, 2
  "says_first",
  "map",
  "empty",
- "large"
+ "large",
+ "patientPause"
 ]

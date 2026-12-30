@@ -16,7 +16,7 @@ import { missing } from './spoken.mjs';
 import { aimed, normalizeActionStep, read, resolveNavProtectedCommit, told, unsaid } from './steps.mjs';
 import { inFull, inOwnWords, wantsAnswer, wantsAnswerToo, wantsStep } from './tell.mjs';
 import { maybeTranslateStep } from './translate.mjs';
-const [isTerseBlockedByIntent, parseTurnIntent, resolveQuestionIntent] = [() => false, () => null, () => null];
+import { isTerseBlockedByIntent, parseTurnIntent, resolveQuestionIntent } from './universal_intent.mjs';
 
 const FINISHED = 'Done, as far as I can see. Please look at the page.';
 export const STUCK = 'I am stuck. The last steps did nothing. Please tell me what to do next.';

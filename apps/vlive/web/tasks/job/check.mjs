@@ -10,10 +10,8 @@ import { factsOf } from './facts/index.mjs';
 import { spelledOtherwise, wrongMail } from './facts/mail.mjs';
 import { actionSignature, isExplicitCommitOverride } from './left.mjs';
 import { tilesOf, wantedIn } from './moment.mjs';
-import { bare, BIG, contentOf, DELETES, DELETING, FINISHES, isBigWord, isMarked, LEAVES, wantsCommit } from './words.mjs';
-const [bindStateUndo, canRetryCommitPress, ensureTurnIntent, findPendingCartControl, HIGH_CONTROL_RISKS, inspectUniversalStep, normalizeZhPercent, recordAgentToggleOn, structuralControlRisk, tokenizeMixedScript] = [() => {}, () => false, async () => null, () => null, new Set(), () => null, (s) => s, () => {}, () => 'safe_ui', (s) => normalizeTokens(s).map((t) => ({ text: t, lower: t, script: 'Latin' }))];
-const evaluateUnaskedCommit = (c = {}, u) => { const ts = (Array.isArray(u) ? u : [u]).filter(Boolean), b = c?.name || c?.of || ''; return Boolean(ts.length && !ts.every((w) => bare(w) === 'the job') && (c?.enter === 'asks' || (b && isBigWord(b, true) && !DELETES.test(b))) && !ts.some((w) => wantsCommit(w, b))); };
-const evaluateUnaskedDelete = (c = {}, w) => { const t = (Array.isArray(w) ? w[0] : w) ?? '', b = c?.name || c?.of || ''; return Boolean(t && bare(t) !== 'the job' && DELETES.test(b) && !DELETING.test(t) && !(b && bare(t).includes(bare(b)))); };
+import { bindStateUndo, canRetryCommitPress, ensureTurnIntent, evaluateUnaskedCommit, evaluateUnaskedDelete, findPendingCartControl, HIGH_CONTROL_RISKS, inspectUniversalStep, normalizeZhPercent, recordAgentToggleOn, structuralControlRisk, tokenizeMixedScript } from './universal_intent.mjs';
+import { bare, BIG, contentOf, DELETES, FINISHES, isBigWord, isMarked, LEAVES } from './words.mjs';
 
 export { actionSignature, canonicalizePointStep, domCheckStep, isExplicitCommitOverride };
 

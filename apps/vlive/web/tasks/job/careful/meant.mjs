@@ -6,28 +6,13 @@
 // Reads typed ExecutionGraph records directly (0 prose parsing) when present, and honors partial-coverage 'unknown' state.
 import { createScopedControlKey } from '../../../lib/records.mjs';
 import { bare, detectWritingScripts, editDistance, hasUnicodeDigit, holds, isWordGrapheme, normalizeTokens, oneEditAlike, plain, quoted, segmentWords, wordTokens } from '../../../lib/text.mjs';
-import { asOutcomeIR, asValueConstraint, checkControlSatisfiesConstraint, matchControlsForConstraint } from '../../../models/contracts.mjs';
+import { asOutcomeIR } from '../../../models/contracts.mjs';
 import { reply } from '../../../models/index.mjs';
 import { isAboutPlace } from '../map/order.mjs';
 import { earlyTellRedirect } from '../navigate.mjs';
 import { placeOf } from '../replies.mjs';
 import { called, told } from '../steps.mjs';
-const [findIntentConstraintViolation, isStateUndoActive, parseTurnIntent] = [() => null, () => false, () => null];
-const findDoneConstraintViolation = (controls, job, parseDd, isPh) => {
-  const cs = Array.isArray(job?.constraints) && job.constraints.length ? job.constraints : null;
-  if (!cs) return null;
-  for (const raw of cs) {
-    const c = asValueConstraint(raw);
-    for (const one of matchControlsForConstraint(controls, c)) {
-      const st = one.kind === 'dropdown' ? parseDd(one) : null;
-      if (!checkControlSatisfiesConstraint(st ? { ...one, value: st.chosen, now: '' } : one, c).satisfied) {
-        const alt = c.negated && st ? st.options?.find((o) => o !== st.chosen && !isPh(o)) : '';
-        return { mismatch: true, control: one, expected: c.negated ? (alt || `not ${c.textValue || c.targetLabel}`) : String(c.textValue || c.numberValue || ''), actual: st ? st.chosen : String(one.value || one.now || 'off') };
-      }
-    }
-  }
-  return { mismatch: false, handled: true };
-};
+import { findDoneConstraintViolation, findIntentConstraintViolation, isStateUndoActive, parseTurnIntent } from '../universal_intent.mjs';
 import { contentOf } from '../words.mjs';
 import { parseDropdownState, TAKES_BACK, wantsTwice } from './index.mjs';
 

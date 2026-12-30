@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { SAMPLE_RATE } from '../lib/protocol.mjs';
-const speakerGate = { processFrame: (d) => d };
+import { speakerGate } from './speaker_gate.mjs';
 
 // What the browser calls it when there is no microphone to be had, and what to do then.
 export const NO_MICROPHONE = {

@@ -17,10 +17,10 @@ import { elsewhereNote, heldStep, isQuestion, isSame, normalizeCarefulStep, pars
 import { drawingsOn, mapExamples, mapRules } from './map/index.mjs';
 import { asSeen, checked, moment, namesOn } from './moment.mjs';
 import { findPage, isAllSeen, navHintFor, pairWords } from './questions.mjs';
-const createEpisodicGraph = () => ({ syncSteps() {}, syncExecutionGraph() {}, reset() {}, recent: () => [] });
+import { createEpisodicGraph } from './relational.mjs';
 import { isLost, NOT_KNOWN } from './replies.mjs';
 import { aimed, normalizeActionStep, told } from './steps.mjs';
-const ensureTurnIntent = async () => null;
+import { ensureTurnIntent } from './universal_intent.mjs';
 
 export { sessionUpdate } from '../../runtime/listening.mjs';
 

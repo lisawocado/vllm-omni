@@ -3,7 +3,7 @@
 
 // Zero-regex clause completeness & back-reference checks for mid-job utterances.
 import { detectWritingScripts, goesOn, isWordGrapheme, normalizeTokens } from '../../lib/text.mjs';
-const [isIncompleteClause, speakerGate] = [() => false, { mode: 'normal' }];
+import { isIncompleteClause, speakerGate } from '../../runtime/speaker_gate.mjs';
 import { unquoted, withoutShortForms } from './words.mjs';
 
 export { goesOn };

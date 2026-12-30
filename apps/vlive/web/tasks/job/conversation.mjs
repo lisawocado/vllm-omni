@@ -9,7 +9,7 @@ import { recordConfirmationIntent } from './execution_graph.mjs';
 const [fastFirstListen, fastFirstWritten] = [async () => '', async () => ({ asSaid: '', written: '', inEnglish: '' })];
 import { detectWritingScripts, digits, inferLanguageFromScripts, isChineseScript, isOtherScript, isSameLanguage } from './spoken.mjs';
 import { goesOn, isUnfinished, pointsBack } from './talk.mjs';
-const [mapTurnActToTalkKind, normalizeCodeSwitchedWritten, parseTurnIntent, queryTurnIntent, withPriorTurnContext] = [() => '', (b) => b, () => null, async () => null, (w) => w];
+import { mapTurnActToTalkKind, normalizeCodeSwitchedWritten, parseTurnIntent, queryTurnIntent, withPriorTurnContext } from './universal_intent.mjs';
 
 const MOST_TOKENS = 220;
 const YES_PHRASES = new Set(['yes', 'yeah', 'yep', 'ok', 'okay', 'sure', 'go ahead', 'do it']);
