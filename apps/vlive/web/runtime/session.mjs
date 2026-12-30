@@ -6,7 +6,7 @@ import * as modelRegistry from '../models/index.mjs';
 import { activeModel, question } from '../models/index.mjs';
 import * as liveLoop from './live_loop.mjs';
 import { Microphone, NO_MICROPHONE } from './microphone.mjs';
-const [createSessionGraph, resolveTopology] = [() => null, () => null];
+import { createSessionGraph, resolveTopology } from './model_graph.mjs';
 import { Recording } from './recording.mjs';
 import { Questions } from './transport.mjs';
 import { Voice } from './voice.mjs';

@@ -4,7 +4,7 @@
 // Zero-regex pre-commit checks, destructive/unasked guards, visual tile/count comparisons, and universal intent step verification.
 import { colourOf, detectWritingScripts, editDistance, isWordGrapheme, normalizeTokens } from '../../lib/text.mjs';
 import { BLOCKS_QUESTION, COLOUR_QUESTION, reply } from '../../models/index.mjs';
-const canonicalizePointStep = (s) => s;
+import { canonicalizePointStep } from '../../models/ir.mjs';
 import { domCheckStep } from './dom_check.mjs';
 import { factsOf } from './facts/index.mjs';
 import { spelledOtherwise, wrongMail } from './facts/mail.mjs';
