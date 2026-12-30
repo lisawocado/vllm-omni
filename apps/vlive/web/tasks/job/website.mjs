@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-const [attachStructuredOutcome, guardDragEndpoints] = [(o) => o, () => ''];
+import { attachStructuredOutcome, guardDragEndpoints } from './structured_io.mjs';
 
 // The website in the tab of the extension, for whole jobs (job.mjs). page_reader.js reads the page and page_user.js carries out
 // the steps, both inside the tab. Here is what has to be done from outside: the picture, and waiting for the next page.
