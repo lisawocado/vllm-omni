@@ -1,20 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import { errorOf } from '../lib/protocol.mjs';
+import { CHUNK_MS, errorOf, SAMPLE_RATE } from '../lib/protocol.mjs';
+import { activeModel, resolveAdapterForModel } from '../models/index.mjs';
+import {
+  createDuplexResponseGuard, GAMEPLAY_DUPLEX_ACT_TOOL, isRetryableRealtimeError,
+  negotiateVisualTransport, SERVER_BUSY, stripDataUrlPrefix,
+} from './duplex_guard.mjs';
 import { PATIENT_PAUSE_MS, PTT_TAIL_MS, speakerGate } from './speaker_gate.mjs';
 
-// The live session only tells when the user speaks. What the user wants is asked beside it.
-export function sessionUpdate(model, sampleRate) {
+// The live session only tells when the user speaks unless +gamePlay enables declared duplex act calls.
+export function sessionUpdate(model, sampleRate, task) {
+  const gamePlay = task?.fixes?.gamePlay === true;
+  const caps = gamePlay ? (resolveAdapterForModel?.(model) ?? activeModel())?.capabilities : null;
   return {
     type: 'session.update',
     session: {
       model,
       modalities: ['text'],
+      ...(gamePlay && { tools: [GAMEPLAY_DUPLEX_ACT_TOOL] }),
       input_audio_format: 'pcm16',
       sample_rate_hz: sampleRate,
       turn_detection: { type: 'server_vad', create_response: false },
-      extra_body: { auto_response: false },
+      extra_body: { auto_response: Boolean(gamePlay && caps?.supportsModelNativeTurnPolicy) },
     },
   };
 }
@@ -22,23 +30,72 @@ export function sessionUpdate(model, sampleRate) {
 // The frame of a loop that asks the model itself. It listens, stops at once when the user speaks, does one thing at a time
 // and says how each ended. What a loop does with a sentence is its own: it takes a new turn, and does its work in it.
 export class Listening {
-  #turn = new AbortController();
-  #running = null;
-  #stopped = false;
+  #turn = new AbortController(); #running = null;
+  #stopped = false; #capabilities = null;
+  #visualTransport = 'still_image'; #noChat = false;
+  #nativeTurnPolicy = false; #nextObsContinuation = false;
+  #videoEveryAppend = false; #needPeriodFrame = true;
+  #chunkPeriodMs = 1000; #sampleRate = SAMPLE_RATE;
+  #pcmSamples = 0; #lastFrameB64 = '';
+  #respGuard = createDuplexResponseGuard();
 
-  constructor({ screen, task, send, screenshot, note, ask, askWorker, isSplit = false, recorded, end }) {
-    Object.assign(this, { screen, task, send, screenshot, note, ask, askWorker, isSplit, recorded, end });
+  constructor({ screen, task, send, screenshot, note, ask, askWorker, isSplit = false, recorded, end, onDuplexToolCall, capabilities }) {
+    Object.assign(this, { screen, task, send, screenshot, note, ask, askWorker, isSplit, recorded, end, ...(onDuplexToolCall && { onDuplexToolCall }) });
+    if (capabilities) this.setCapabilities(capabilities);
+  }
+
+  get visualTransport() { return this.#visualTransport; }
+
+  get isDuplexActActive() {
+    return Boolean(!this.#stopped && this.task?.fixes?.gamePlay === true && this.#capabilities?.tool_mode === 'declared' && (this.#noChat || this.#nativeTurnPolicy));
+  }
+
+  setCapabilities(capabilities = {}, adapterCaps = null) {
+    this.#capabilities = capabilities && typeof capabilities === 'object' ? { ...capabilities } : {};
+    const cont = capabilities?.function_call_output_continuation;
+    this.#nextObsContinuation = cont === 'next_observation' || cont === 'automatic';
+    this.#nativeTurnPolicy = capabilities?.supports_model_native_turn_policy === true;
+    const mods = [...(capabilities?.optional_input_modalities ?? []), ...(capabilities?.required_input_modalities ?? [])];
+    const acceptsText = mods.includes('text') || Boolean(capabilities?.input_modes?.includes?.('append_text'));
+    this.#noChat = capabilities?.supports_chat_completions === false
+      || (capabilities?.supports_chat_completions !== true && this.#nativeTurnPolicy && capabilities?.supports_text_only_turn === false && !acceptsText);
+    const transport = negotiateVisualTransport(capabilities, adapterCaps);
+    if (transport !== 'none') this.#visualTransport = transport;
+    this.#videoEveryAppend = Boolean(capabilities?.required_input_modalities?.includes?.('video'));
+    const [period, sr] = [Number(capabilities?.chunk_period_ms), Number(capabilities?.sample_rate_hz)];
+    this.#chunkPeriodMs = Number.isFinite(period) && period > 0 ? period : 1000;
+    if (Number.isFinite(sr) && sr > 0) this.#sampleRate = sr;
+  }
+
+  takeVideoFrames(chunkOrMs = CHUNK_MS) {
+    if (this.#visualTransport !== 'audio_paired_video_frames') return null;
+    const periodSamples = Math.max(1, Math.round((this.#chunkPeriodMs * this.#sampleRate) / 1000));
+    const pcmSamples = chunkOrMs && typeof chunkOrMs === 'object' && typeof chunkOrMs.byteLength === 'number'
+      ? Math.floor(chunkOrMs.byteLength / 2)
+      : Math.max(0, Math.round(((Number(chunkOrMs) || 0) * this.#sampleRate) / 1000));
+    let out = null;
+    if (this.screen?.moving) {
+      if (this.#videoEveryAppend && this.#lastFrameB64) out = [this.#lastFrameB64];
+    } else if (this.#videoEveryAppend || this.#needPeriodFrame) {
+      const rawB64 = stripDataUrlPrefix(this.screenshot?.() || this.screen?.shown?.() || '') || this.#lastFrameB64;
+      if (rawB64) [this.#lastFrameB64, this.#needPeriodFrame, out] = [rawB64, false, [rawB64]];
+    }
+    this.#pcmSamples += pcmSamples;
+    while (this.#pcmSamples >= periodSamples) {
+      this.#pcmSamples -= periodSamples;
+      this.#needPeriodFrame = true;
+    }
+    return out;
   }
 
   stop() {
     this.#stopped = true;
+    this.#respGuard.tombstone();
     this.#turn.abort();
   }
 
-  #stopTimer = null;
-  #emptyTapTimer = null;
-  #deferredStopMs = null;
-  #pttSpeaking = false;
+  #stopTimer = null; #emptyTapTimer = null;
+  #deferredStopMs = null; #pttSpeaking = false;
   #lastMs = 0;
   #pttBound = (speakerGate.registerListener(this), true);
 
@@ -46,11 +103,9 @@ export class Listening {
     if (this.#stopped || speakerGate.mode !== 'ptt') return;
     clearTimeout(this.#stopTimer);
     clearTimeout(this.#emptyTapTimer);
-    this.#stopTimer = null;
-    this.#emptyTapTimer = null;
+    [this.#stopTimer, this.#emptyTapTimer] = [null, null];
     if (held) {
-      this.#pttSpeaking = false;
-      this.#deferredStopMs = null;
+      [this.#pttSpeaking, this.#deferredStopMs] = [false, null];
       this.interrupt();
       this.note('speech_started', { ms: this.#lastMs, ptt: true });
     } else if (this.#deferredStopMs !== null) {
@@ -59,22 +114,41 @@ export class Listening {
     } else if (!this.#pttSpeaking) {
       this.#emptyTapTimer = setTimeout(() => {
         this.#emptyTapTimer = null;
-        if (!this.#stopped && !speakerGate.pttHeld && !this.#pttSpeaking && this.#deferredStopMs === null) {
-          this.note('waiting', {});
-        }
+        if (!this.#stopped && !speakerGate.pttHeld && !this.#pttSpeaking && this.#deferredStopMs === null) this.note('waiting', {});
       }, PTT_TAIL_MS);
       this.#emptyTapTimer.unref?.();
     }
   }
 
   #flushDeferredStop() {
-    this.#stopTimer = null;
     const ms = this.#deferredStopMs;
-    this.#deferredStopMs = null;
-    this.#pttSpeaking = false;
+    [this.#stopTimer, this.#deferredStopMs, this.#pttSpeaking] = [null, null, false];
     if (this.#stopped || ms === null) return;
     this.note('speech_stopped', { ms });
-    this.send({ type: 'input_audio_buffer.clear' });
+    if (!this.#nativeTurnPolicy && !this.isDuplexActActive) this.send({ type: 'input_audio_buffer.clear' });
+  }
+
+  async #dispatchDuplexToolCall(event) {
+    const responseId = String(event.response_id ?? event.item?.response_id ?? '');
+    if (this.#stopped || this.#respGuard.isStale(responseId)) return;
+    if (responseId) this.#respGuard.adoptIfUninitialized(responseId);
+    const callId = String(event.call_id ?? event.item?.call_id ?? '');
+    const name = String(event.name ?? event.item?.name ?? '');
+    const rawArgs = event.arguments ?? event.item?.arguments;
+    const argsJson = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {});
+    if (typeof this.onDuplexToolCall !== 'function') return;
+    if (callId && !this.#respGuard.markCall(callId)) return;
+    const epoch = this.#respGuard.cancelEpoch;
+    let resultPayload;
+    try {
+      resultPayload = await this.onDuplexToolCall({ callId, name, argsJson, responseId });
+    } catch (err) {
+      resultPayload = { ok: false, status: 'error', result: err?.message ?? String(err) };
+    }
+    if (this.#stopped || this.#respGuard.isTombstoned(responseId) || (!responseId && this.#respGuard.cancelEpoch !== epoch)) return;
+    const output = typeof resultPayload === 'string' ? resultPayload : JSON.stringify(resultPayload ?? { ok: true });
+    this.send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output } });
+    if (!this.#nativeTurnPolicy && !this.#nextObsContinuation) this.send({ type: 'response.create' });
   }
 
   handle(event) {
@@ -82,6 +156,23 @@ export class Listening {
     const isPtt = speakerGate.mode === 'ptt';
     const isPatient = !isPtt && (Boolean(this.task?.fixes?.patientPause) || speakerGate.mode === 'patient');
     switch (event.type) {
+      case 'session.created':
+      case 'session.updated':
+        if (event.session?.capabilities) this.setCapabilities(event.session.capabilities);
+        break;
+      case 'response.created':
+        this.#respGuard.openResponse(typeof event.response?.id === 'string' ? event.response.id : '');
+        break;
+      case 'response.cancelled':
+      case 'response.done':
+        this.#respGuard.finishResponse(event);
+        break;
+      case 'response.function_call_arguments.done':
+        void this.#dispatchDuplexToolCall(event);
+        break;
+      case 'response.output_item.done':
+        if (event.item?.type === 'function_call') void this.#dispatchDuplexToolCall(event);
+        break;
       case 'input_audio_buffer.speech_started':
         clearTimeout(this.#emptyTapTimer);
         this.#emptyTapTimer = null;
@@ -89,8 +180,7 @@ export class Listening {
         if (isPtt && !speakerGate.isPttOpen) break;
         if (this.#stopTimer || (isPtt && this.#pttSpeaking)) {
           clearTimeout(this.#stopTimer);
-          this.#stopTimer = null;
-          this.#deferredStopMs = null;
+          [this.#stopTimer, this.#deferredStopMs] = [null, null];
           break;
         }
         if (isPtt) this.#pttSpeaking = true;
@@ -99,10 +189,7 @@ export class Listening {
         break;
       case 'input_audio_buffer.speech_stopped':
         this.#lastMs = event.audio_end_ms ?? this.#lastMs;
-        if (isPtt && speakerGate.pttHeld) {
-          this.#deferredStopMs = event.audio_end_ms;
-          break;
-        }
+        if (isPtt && speakerGate.pttHeld) { this.#deferredStopMs = event.audio_end_ms; break; }
         if (isPatient) {
           this.#deferredStopMs = event.audio_end_ms;
           clearTimeout(this.#stopTimer);
@@ -110,41 +197,32 @@ export class Listening {
           this.#stopTimer.unref?.();
           break;
         }
-        this.#pttSpeaking = false;
-        this.#deferredStopMs = null;
+        [this.#pttSpeaking, this.#deferredStopMs] = [false, null];
         this.note('speech_stopped', { ms: event.audio_end_ms });
-        // Without this the server keeps all speech that nobody answers, until it takes no more.
-        this.send({ type: 'input_audio_buffer.clear' });
+        if (!this.#nativeTurnPolicy && !this.isDuplexActActive) this.send({ type: 'input_audio_buffer.clear' });
         break;
       case 'error':
-        this.end(this.endingOf(errorOf(event)));
+        this.end(this.endingOf(errorOf(event), event));
         break;
     }
   }
 
-  // What the user reads when the server ends the session with an error.
-  endingOf({ message }) {
-    return message;
-  }
+  endingOf(err, event = null) { return isRetryableRealtimeError(err, event) ? SERVER_BUSY : err.message; }
 
-  // The user says or types something.
   interrupt() {
+    this.#respGuard.tombstone();
     this.#turn.abort();
     this.screen.heard();
   }
 
-  // The signal of a new turn. It ends the turn before, and is aborted as soon as the user says something else.
   newTurn() {
-    const previous = this.#turn;
-    const next = new AbortController();
+    const [previous, next] = [this.#turn, new AbortController()];
     this.#turn = next;
     previous.abort();
     return next.signal;
   }
 
-  // `work` returns what the user is told at the end, and `settle` gets that before it is shown.
   async inTurn(signal, work, settle = () => {}) {
-    // A step that was on its way when the user spoke ends first. It still has to be noted as done.
     await this.#running;
     if (signal.aborted) return;
     this.screen.heard();
@@ -156,7 +234,5 @@ export class Listening {
     return ending;
   }
 
-  failed(error, signal) {
-    if (!signal.aborted) this.end(error.message);
-  }
+  failed(error, signal) { if (!signal.aborted) this.end(error.message); }
 }

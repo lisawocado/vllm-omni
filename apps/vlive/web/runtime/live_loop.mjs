@@ -3,40 +3,19 @@
 
 import { CHUNK_MS, errorOf, FATAL_ERRORS, MAX_HOLD_MS, SAMPLE_RATE, silenceOf } from '../lib/protocol.mjs';
 import { activeModel, live, resolveAdapterForModel } from '../models/index.mjs';
+import {
+  createDuplexResponseGuard,
+  negotiateVisualTransport,
+  stripDataUrlPrefix,
+  supportsDuplexVideoFrames,
+} from './duplex_guard.mjs';
 import { ClickTracker } from './live_clicks.mjs';
 import { OrderSettlement } from './live_order.mjs';
 import { Steps, toolsOf } from './steps.mjs';
 
+export { negotiateVisualTransport, stripDataUrlPrefix, supportsDuplexVideoFrames };
+
 const [REPROMPT_MS, AFTER_SPEECH_MS, UNANSWERED_MS, MAX_FRUITLESS] = [1000, 2000, 3000, 3];
-
-export function supportsDuplexVideoFrames(capabilities = {}) {
-  if (!capabilities || typeof capabilities !== 'object') return false;
-  if (capabilities.supports_video_input === true) return true;
-  const mods = [...(capabilities.optional_input_modalities ?? []), ...(capabilities.required_input_modalities ?? [])];
-  return mods.includes('video');
-}
-
-export function negotiateVisualTransport(capabilities = {}, adapterCaps = null) {
-  const requiresVideo = Array.isArray(capabilities?.required_input_modalities) && capabilities.required_input_modalities.includes('video');
-  const hasVideo = supportsDuplexVideoFrames(capabilities);
-  const serverOrder = requiresVideo
-    ? (hasVideo ? ['audio_paired_video_frames'] : [])
-    : [...(capabilities?.supports_image_input === true ? ['still_image'] : []), ...(hasVideo ? ['audio_paired_video_frames'] : [])];
-  if (!serverOrder.length) return 'none';
-  const caps = adapterCaps ?? activeModel()?.capabilities ?? null;
-  const allowed = Array.isArray(caps?.visualTransports) && caps.visualTransports.length ? caps.visualTransports : null;
-  if (allowed) return serverOrder.find((t) => allowed.includes(t)) ?? 'none';
-  const adapterHasVideo = Boolean(caps?.mediaIn?.includes?.('video'));
-  if (requiresVideo && !adapterHasVideo) return 'none';
-  return serverOrder.includes('still_image') && !adapterHasVideo ? 'still_image' : serverOrder[0];
-}
-
-export function stripDataUrlPrefix(raw = '') {
-  const str = String(raw ?? '').trim();
-  if (!str.startsWith('data:')) return str;
-  const comma = str.indexOf(',');
-  return comma >= 0 ? str.slice(comma + 1) : str;
-}
 
 export function sessionUpdate(model, sampleRate, task) {
   const autoResponse = Boolean((resolveAdapterForModel?.(model) ?? activeModel())?.capabilities?.supportsModelNativeTurnPolicy);
@@ -60,8 +39,7 @@ export class Agent {
   #nextObsContinuation = false; #awaitingNextObs = false; #nativeTurnPolicy = false; #supportsTextTurn = true;
   #visualTransport = 'still_image'; #videoEveryAppend = false; #chunkPeriodMs = 1000; #sampleRate = SAMPLE_RATE;
   #pcmSamples = 0; #needPeriodFrame = true; #stagedFrame = null; #lastFrameB64 = '';
-  #activeResponseId = ''; #cancelledResponses = new Set(); #responsePlans = new Map();
-  #sawTaggedResponse = false; #untaggedResponseOpen = false;
+  #respGuard = createDuplexResponseGuard();
 
   constructor({ screen, task = screen?.task, send, screenshot, note, end, restart, askSend, askRecall, askWords, capabilities }) {
     Object.assign(this, { screen, task, send, screenshot, note, end, restart, askSend, askRecall, askWords, active: true });
@@ -123,27 +101,12 @@ export class Agent {
     return out;
   }
 
-  #tombstoneResponse(id = this.#activeResponseId) {
-    if (id) {
-      if (this.#cancelledResponses.size > 256) this.#cancelledResponses.delete(this.#cancelledResponses.values().next().value);
-      this.#cancelledResponses.add(id);
-    }
-    if (!id || id === this.#activeResponseId) [this.#activeResponseId, this.#untaggedResponseOpen] = ['', false];
-  }
-
-  #isStaleResponseId(id = '') {
-    if (!id) return this.#sawTaggedResponse && !this.#untaggedResponseOpen;
-    if (this.#cancelledResponses.has(id)) return true;
-    if (this.#activeResponseId) return id !== this.#activeResponseId;
-    return this.#responsePlans.size > 0 && !this.#responsePlans.has(id);
-  }
-
   restarted(replay) { this.#replay = replay; if (!this.screen.moving) this.#resume(); }
 
   #resume() {
     const replay = this.#replay;
     [this.#replay, this.#busy, this.#awaitingNextObs] = [null, false, false];
-    this.#tombstoneResponse();
+    this.#respGuard.tombstone();
     this.#calls.clear();
     const isEarlier = this.#request?.goesOn && !this.#steps.done.length;
     const clicked = isEarlier ? this.#clicks.before : this.#clicks.goesOn ? this.#steps.done : [];
@@ -155,7 +118,7 @@ export class Agent {
 
   stop() {
     this.active = false;
-    this.#tombstoneResponse();
+    this.#respGuard.tombstone();
     clearTimeout(this.#timer);
     this.screen.forget?.();
     this.#steps.stop();
@@ -221,7 +184,7 @@ export class Agent {
 
   handle(event) {
     const respId = String(event?.response_id ?? event?.item?.response_id ?? '');
-    if (event.type === 'response.output_item.done' && this.#isStaleResponseId(respId)) return;
+    if (event.type === 'response.output_item.done' && this.#respGuard.isStale(respId)) return;
     if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') this.#call(event.item, respId);
     else if (this.active) this.#follow(event);
   }
@@ -236,7 +199,7 @@ export class Agent {
         this.#admittedLayout = this.#screenshots.get(event.item?.id) ?? this.#admittedLayout;
         break;
       case 'input_audio_buffer.speech_started':
-        this.#tombstoneResponse();
+        this.#respGuard.tombstone();
         this.#replayed = event.audio_start_ms < this.#replayedMs;
         [this.#askWhenMoved, this.#awaitingNextObs, this.#order.comparing] = [false, false, false];
         clearTimeout(this.#timer);
@@ -265,15 +228,9 @@ export class Agent {
       case 'response.created': {
         clearTimeout(this.#timer);
         const nextId = typeof event.response?.id === 'string' ? event.response.id : '';
-        [this.#sawTaggedResponse, this.#untaggedResponseOpen] = [this.#sawTaggedResponse || Boolean(nextId), !nextId];
-        if (this.#activeResponseId && nextId && nextId !== this.#activeResponseId) this.#tombstoneResponse(this.#activeResponseId);
-        this.#activeResponseId = nextId;
         [this.#asked, this.#askWhenMoved, this.#awaitingNextObs, this.#busy, this.#called] = [false, false, false, true, false];
         this.#plan += 1;
-        if (nextId) {
-          if (this.#responsePlans.size > 256) this.#responsePlans.delete(this.#responsePlans.keys().next().value);
-          this.#responsePlans.set(nextId, this.#plan);
-        }
+        this.#respGuard.openResponse(nextId, this.#plan);
         this.#steps.begin(this.#plan, this.#admittedLayout);
         this.#clicks.clearHeld();
         this.note('response_started', { layout: this.#admittedLayout });
@@ -287,14 +244,10 @@ export class Agent {
         break;
       case 'response.cancelled':
       case 'response.done': {
-        const status = event.type === 'response.cancelled' ? 'cancelled' : String(event.response?.status ?? '');
-        const isAborted = status === 'cancelled' || status === 'failed';
-        const did = String(event.response?.id ?? event.response_id ?? (isAborted ? this.#activeResponseId : '') ?? '');
-        [this.#sawTaggedResponse, this.#untaggedResponseOpen] = [this.#sawTaggedResponse || Boolean(did), false];
-        const [priorActive, planId] = [this.#activeResponseId, (did ? this.#responsePlans.get(did) : null) ?? ((!did || did === this.#activeResponseId) ? this.#plan : null)];
-        if (isAborted) { this.#tombstoneResponse(did || priorActive); if (planId !== null) this.#steps.cancelPlan?.(planId, status); }
-        else if (did && did === priorActive) this.#activeResponseId = '';
-        if (did && priorActive && did !== priorActive) break;
+        const { status, isAborted, responseId: did, priorActive, matchesActive, knownPlan } = this.#respGuard.finishResponse(event);
+        const planId = knownPlan ?? ((!did || did === priorActive) ? this.#plan : null);
+        if (isAborted && planId !== null) this.#steps.cancelPlan?.(planId, status);
+        if (!matchesActive) break;
         this.note('response_done', { status: status || event.response?.status });
         if (!isAborted && planId !== null) this.#steps.end(planId);
         break;
@@ -306,11 +259,11 @@ export class Agent {
   }
 
   #call(item, respId = '') {
-    if (this.#isStaleResponseId(respId)) return;
+    if (this.#respGuard.isStale(respId)) return;
     if (this.#clicks.later(() => this.#call(item, respId))) return;
     if (this.#calls.has(item.call_id)) return;
     this.#calls.add(item.call_id);
-    const planId = (respId ? this.#responsePlans.get(respId) : null) ?? this.#plan;
+    const planId = this.#respGuard.planFor(respId) ?? this.#plan;
     if (item.name !== 'wait' && !this.#steps.cut) {
       for (const step of this.#clicks.takeUp(this.#admittedLayout)) this.#steps.add(planId, step);
       if (!this.#finished()) this.#order.ensureRecalled();
