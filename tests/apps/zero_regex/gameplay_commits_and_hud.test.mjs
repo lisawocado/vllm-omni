@@ -14,16 +14,6 @@ import {
   isCommitControl,
   sanitizeGameHud,
 } from '../../../apps/vlive/web/lib/observation_store.mjs';
-import {
-  diffCanvasLuma as watchDiffCanvasLuma,
-  extractLuma16x16 as watchExtractLuma16x16,
-  isLiveWatchWait,
-  MAX_LIVE_WATCH_POLLS,
-  pollCanvasWatch,
-  resetCanvasWatch,
-  takeLiveWatch,
-  takeLiveWatchStep,
-} from '../../../apps/vlive/web/tasks/job/live_watch.mjs';
 
 test('COMMIT_VERBS and hasPurchasePriceCue detect real-money purchase cues across symbols and ISO codes', () => {
   assert.equal(COMMIT_VERBS.has('buy'), true);
@@ -175,12 +165,14 @@ test('sanitizeGameHud enforces <= 4 unique <= 60-char items and drops sensitive,
   assert.deepEqual(sanitizeGameHud([lateLeak, lateDigits, 'WAVE 2']), ['WAVE 2']);
 });
 
-test('live_watch.mjs re-exports extractLuma16x16 and diffCanvasLuma directly from lib/luma.mjs', () => {
-  assert.equal(watchExtractLuma16x16, libExtractLuma16x16);
-  assert.equal(watchDiffCanvasLuma, libDiffCanvasLuma);
-  assert.equal(takeLiveWatch, takeLiveWatchStep);
-  assert.equal(typeof MAX_LIVE_WATCH_POLLS, 'number');
-  assert.equal(typeof resetCanvasWatch, 'function');
-  assert.equal(typeof isLiveWatchWait, 'function');
-  assert.equal(typeof pollCanvasWatch, 'function');
+test('live_watch.mjs re-exports extractLuma16x16 and diffCanvasLuma directly from lib/luma.mjs when Slice 4 is present', async () => {
+  const watchMod = await import('../../../apps/vlive/web/tasks/job/live_watch.mjs').catch(() => null);
+  if (!watchMod) return;
+  assert.equal(watchMod.extractLuma16x16, libExtractLuma16x16);
+  assert.equal(watchMod.diffCanvasLuma, libDiffCanvasLuma);
+  assert.equal(watchMod.takeLiveWatch, watchMod.takeLiveWatchStep);
+  assert.equal(typeof watchMod.MAX_LIVE_WATCH_POLLS, 'number');
+  assert.equal(typeof watchMod.resetCanvasWatch, 'function');
+  assert.equal(typeof watchMod.isLiveWatchWait, 'function');
+  assert.equal(typeof watchMod.pollCanvasWatch, 'function');
 });

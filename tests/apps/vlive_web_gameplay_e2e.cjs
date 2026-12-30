@@ -16,6 +16,7 @@ const { chromium } = require('playwright');
 
 const APP = path.resolve(__dirname, '../../apps/vlive/web');
 const FIXTURES_URL = pathToFileURL(path.resolve(__dirname, './zero_regex/gameplay_arena_fixtures.mjs')).href;
+const TASK_URL = pathToFileURL(path.join(APP, 'tasks/job/task.mjs')).href;
 const DONE = 'Done, as far as I can see';
 
 const HTTP_CAPS = { tool_mode: 'declared', supports_image_input: true };
@@ -29,8 +30,23 @@ const DUPLEX_55_CAPS = {
 };
 
 let pages = {};
+let knownFixes = null;
 let folder, server, origin, context, worker;
 let answers = [], questions = [], wsCaps = HTTP_CAPS, lastSocket = null, wsEvents = [];
+
+function filterSliceFixes(fixesSpec) {
+  if (!knownFixes) return fixesSpec;
+  return String(fixesSpec ?? '')
+    .split(',')
+    .map((part) => part.trim())
+    .filter((tok) => {
+      if (!tok) return false;
+      if (tok === 'all-off' || tok === 'all-on' || tok === 'bare') return true;
+      const name = tok[0] === '+' || tok[0] === '-' ? tok.slice(1) : tok;
+      return Object.hasOwn(knownFixes, name);
+    })
+    .join(',');
+}
 
 const isTaggedLine = (line) => {
   const dot = line.indexOf('. ');
@@ -44,7 +60,8 @@ function findTag(text, labelPart) {
 }
 
 before(async () => {
-  const mod = await import(FIXTURES_URL);
+  const [mod, taskMod] = await Promise.all([import(FIXTURES_URL), import(TASK_URL)]);
+  knownFixes = taskMod?.job?.fixes ?? null;
   pages = {
     '/2048': mod.GAME_HTML_2048_OVERLAY,
     '/wordle': mod.GAME_HTML_WORDLE,
@@ -161,7 +178,7 @@ async function openArena(routePath, fixesSpec, { model = '' } = {}) {
   await tab.goto(origin + routePath, { waitUntil: 'domcontentloaded' });
   const tabId = await worker.evaluate(async () => (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0].id);
   const opened = context.waitForEvent('page');
-  const query = `index.html?tab=${tabId}&fixes=${encodeURIComponent(fixesSpec)}`;
+  const query = `index.html?tab=${tabId}&fixes=${encodeURIComponent(filterSliceFixes(fixesSpec))}`;
   await worker.evaluate((address) => chrome.windows.create({ url: address, focused: false }), query);
   const panel = await opened;
   await panel.waitForLoadState();

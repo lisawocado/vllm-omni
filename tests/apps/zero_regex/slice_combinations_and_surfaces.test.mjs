@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, mock, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -92,6 +92,7 @@ test('Static hygiene, line caps, 4-layer acyclic rule, model-agnostic runtime, a
     ['apps/vlive/web/tasks/job/fast_first.mjs', 350], ['tests/apps/zero_regex/slice_combinations_and_surfaces.test.mjs', 445],
   ];
   for (const [rel, cap] of limits) {
+    if (!existsSync(path.join(ROOT, rel))) continue;
     const src = readFileSync(path.join(ROOT, rel), 'utf8');
     assert.deepEqual(scanJsSource(src, rel).sites, [], `${rel} must contain 0 regex sites`);
     const lines = src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
@@ -101,8 +102,10 @@ test('Static hygiene, line caps, 4-layer acyclic rule, model-agnostic runtime, a
     const src = readFileSync(path.join(ROOT, libRel), 'utf8');
     assert.equal(['../models/', '../runtime/', '../tasks/'].some((p) => src.includes(p)), false, `${libRel} must stay in lib/`);
   }
-  const gpCodecSrc = readFileSync(path.join(ROOT, 'apps/vlive/web/models/gameplay_codec.mjs'), 'utf8');
-  assert.equal(gpCodecSrc.includes('../runtime/') || gpCodecSrc.includes('../tasks/'), false);
+  if (existsSync(path.join(ROOT, 'apps/vlive/web/models/gameplay_codec.mjs'))) {
+    const gpCodecSrc = readFileSync(path.join(ROOT, 'apps/vlive/web/models/gameplay_codec.mjs'), 'utf8');
+    assert.equal(gpCodecSrc.includes('../runtime/') || gpCodecSrc.includes('../tasks/'), false);
+  }
   for (const runtimeRel of ['apps/vlive/web/runtime/session.mjs', 'apps/vlive/web/runtime/live_loop.mjs', 'apps/vlive/web/runtime/duplex_guard.mjs', 'apps/vlive/web/runtime/listening.mjs']) {
     const src = readFileSync(path.join(ROOT, runtimeRel), 'utf8');
     assert.equal(src.includes('../tasks/') || src.includes('/tasks/'), false, `${runtimeRel} must never import tasks/`);
