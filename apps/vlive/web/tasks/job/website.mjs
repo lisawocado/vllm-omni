@@ -19,7 +19,7 @@ const MOST_LOAD_MS = 5000;
 const MOST_ANSWER_MS = 10000;
 // Then a step is out of date. A page that was busy doesn't carry it out any more, so nothing comes long after a stop.
 const STEP_LIMIT_MS = 500;
-const CAPTURE_MIN_GAP_MS = 550;
+const CAPTURE_MIN_GAP_MS = 556;
 const NO_ANSWER = 'This page doesn’t answer. If it shows a message, close it. Then press Start to go on.';
 const ONLY_A_PERSON_REFUSAL = 'nothing was done: only the person types a password, a code or the number of a card';
 
@@ -302,7 +302,7 @@ export class Website extends Mv3Tab {
   async releaseHeldInputs() {
     this.#holdAbort?.abort?.();
     const cdp = await this.#resolveCdpTransport().catch(() => null);
-    await this.#cdpTracker.releaseAll(cdp?.send).catch(() => {});
+    if (cdp?.send) await this.#cdpTracker.releaseAll(cdp.send).catch(() => {});
     await this.runFunc(() => globalThis.vlive?.releaseAllHeldInputs?.()).catch(() => {});
   }
 

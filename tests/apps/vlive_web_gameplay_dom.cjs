@@ -58,6 +58,8 @@ const OVERLAY_2048_HTML = `
 <div class="hud-bar">
   <div class="score-box" role="status">SCORE: <span id="score">48</span></div>
   <div class="best-box" role="status">BEST: 128</div>
+  <div class="timer-raw" role="status">01:23</div>
+  <div class="timer-labeled" role="status">TIME: 00:45</div>
   <div class="leak-email" role="status">Account: player@example.org</div>
   <div class="leak-token" role="status">Card: 4532999988887777</div>
   <div class="leak-pin" role="status">PIN: 4821</div>
@@ -97,6 +99,12 @@ const OVERLAY_2048_HTML = `
   // Mid-merge two live tiles at (2, 0): older "2" (zIndex 2) and newer topmost "8" (zIndex 5) -> MUST read "8", never "28"!
   addTile(2, 0, '2', { zIndex: 2 });
   addTile(2, 0, '8', { zIndex: 5 });
+  // Equal-zIndex DOM-order tie-break at (3, 2): earlier "2" followed by later "16" at same zIndex -> later "16" MUST win!
+  addTile(3, 2, '2', { zIndex: 2 });
+  addTile(3, 2, '16', { zIndex: 2 });
+  // Higher zIndex earlier in DOM at (3, 3): earlier "32" (zIndex 6) followed by later "2" (zIndex 2) -> "32" MUST win!
+  addTile(3, 3, '32', { zIndex: 6 });
+  addTile(3, 3, '2', { zIndex: 2 });
 </script>
 `;
 
@@ -123,14 +131,16 @@ test('2-layer CSS overlay 2048 board projects topmost visible tiles without "22"
   assert.equal(cellAt(1, 3)?.name, '2');
   assert.equal(cellAt(2, 4)?.name, '4', 'opacity:0 ghost tile must be ignored, never concatenated into "24"');
   assert.equal(cellAt(3, 1)?.name, '8', 'topmost zIndex tile wins on overlap, never concatenated into "28"');
+  assert.equal(cellAt(4, 3)?.name, '16', 'equal-zIndex tie-break picks later DOM tile');
+  assert.equal(cellAt(4, 4)?.name, '32', 'higher-zIndex earlier DOM tile beats lower-zIndex later DOM tile');
   assert.equal(cellAt(1, 1)?.name, '');
 
-  // Sanitized gameHud keeps SCORE & BEST while redacting email, 16-digit card number, and PIN
+  // Sanitized gameHud keeps SCORE & BEST while excluding MM:SS timers and redacting email, 16-digit card number, and PIN
   assert.equal(Array.isArray(onRes.controls[0].gameHud), true);
   assert.equal(onRes.controls[0].gameHud.some((h) => h.includes('SCORE: 48')), true);
   assert.equal(onRes.controls[0].gameHud.some((h) => h.includes('BEST: 128')), true);
-  for (const forbidden of ['player@example.org', '4532999988887777', '4821']) {
-    assert.equal(JSON.stringify(onRes.controls[0].gameHud).includes(forbidden), false, `HUD leaked ${forbidden}`);
+  for (const forbidden of ['01:23', '00:45', 'player@example.org', '4532999988887777', '4821']) {
+    assert.equal(JSON.stringify(onRes.controls[0].gameHud).includes(forbidden), false, `HUD included ${forbidden}`);
   }
 
   // Lifts 170 px cell cap on large full-viewport game boards (3x3 x 195px cells)
@@ -180,6 +190,11 @@ test('P1 non-game page parity under ALL fixes (including gamePlay: true): standa
   // hover is refused on non-game surfaces
   const hoverRes = await act({ do: 'hover', x: 50, y: 50 });
   assert.equal(Boolean(hoverRes.refused), true);
+
+  // With map/richReader OFF, adding 'gamePlay' on a non-game page produces 100% byte-identical controls (zero leaked table cells/drawings)
+  const plainLettersOnly = await look(['letters']);
+  const gamePlayLettersOnly = await look(['letters', 'gamePlay']);
+  assert.deepEqual(gamePlayLettersOnly, plainLettersOnly, 'non-game page with gamePlay:true and map:false must be byte-identical to gamePlay:false');
 });
 
 test('M4 5 safety locks + P4 strict chord allowlist + holdMs repeat ticks + releaseAllHeldInputs() on active <canvas> game surface', async () => {
@@ -223,8 +238,8 @@ test('M4 5 safety locks + P4 strict chord allowlist + holdMs repeat ticks + rele
   assert.equal(log.some((e) => e.type === 'down' && e.key === 'Q' && e.shift === true), true);
   assert.equal(log.some((e) => e.type === 'down' && e.key === 'z' && e.ctrl === true), true);
 
-  // 2. P4 strict chord allowlist: F5, F12, Control+w, Control+f, Control+d, Control+Tab, Control+1, Alt+d, Alt+F4, Meta+r ALL refused
-  for (const badChord of ['F5', 'F12', 'Control+w', 'Control+f', 'Control+d', 'Control+Tab', 'Control+1', 'Alt+d', 'Alt+F4', 'Meta+r', 'Control+Shift+i']) {
+  // 2. P4 strict chord allowlist: F5, F11, F12, Control+w, Control+f, Control+d, Control+Tab, Control+1, Alt+d, Alt+F4, Meta+r ALL refused
+  for (const badChord of ['F5', 'F11', 'F12', 'Control+w', 'Control+f', 'Control+d', 'Control+Tab', 'Control+1', 'Alt+d', 'Alt+F4', 'Meta+r', 'Control+Shift+i']) {
     const r = await act({ do: 'key', key: badChord });
     assert.equal(Boolean(r.refused), true, `expected ${badChord} to be refused`);
   }
@@ -240,10 +255,15 @@ test('M4 5 safety locks + P4 strict chord allowlist + holdMs repeat ticks + rele
   assert.equal(String((await act({ do: 'key', key: 'Space' })).refused ?? '').includes('changed since you looked'), true);
   assert.equal(String((await act({ do: 'key', key: 'Enter' })).refused ?? '').includes('changed since you looked'), true);
 
-  // 4. Editable & PIN focus refusal (0 leaked digits/letters via do:'key')
+  // 4. Editable & PIN focus refusal (0 leaked digits/letters via do:'key', including Shift+<printable> in both DOM and CDP!)
   await page.focus('#chat-box');
   await look(ALL_FIXES);
-  assert.equal(Boolean((await act({ do: 'key', key: 'a' })).refused), true);
+  for (const k of ['a', 'Shift+a', 'Shift+4', 'Space', 'Shift+Space']) {
+    assert.equal(Boolean((await act({ do: 'key', key: k })).refused), true, `DOM ${k} on editable input must be refused`);
+    const cdpAttempt = await act({ do: 'key', key: k, __cdp: true });
+    assert.equal(Boolean(cdpAttempt.refused), true, `CDP ${k} on editable input must be refused`);
+    assert.equal(cdpAttempt.cdp, undefined);
+  }
   assert.equal(await page.inputValue('#chat-box'), '');
 
   await page.evaluate(() => {

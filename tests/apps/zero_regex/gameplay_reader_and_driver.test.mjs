@@ -90,7 +90,7 @@ function makeChromeHarness({
   };
 }
 
-test('Website throttles chrome.tabs.captureVisibleTab to <= 1.8 calls/s (550 ms gap)', async () => {
+test('Website throttles chrome.tabs.captureVisibleTab to <= 1.8 calls/s (556 ms gap)', async () => {
   const origChrome = globalThis.chrome;
   const restoreImg = installMockImage();
   let fakeNow = 10_000;
@@ -110,12 +110,25 @@ test('Website throttles chrome.tabs.captureVisibleTab to <= 1.8 calls/s (550 ms 
   try {
     const site = new Website(17, () => {}, { nowFn: () => fakeNow });
     await site.open(['letters', 'map', 'gamePlay']);
-    for (let i = 0; i < 8; i += 1) {
-      await site.look();
+    await site.look();
+    assert.equal(h.getTabCaptures(), 1);
+    // At +552 ms (< 556 ms strict <1.8/s gap), throttle serves cached frame
+    fakeNow += 552;
+    await site.look();
+    assert.equal(h.getTabCaptures(), 1, '552 ms < 556 ms must stay throttled');
+    // At +560 ms (>= 556 ms), fresh capture is allowed
+    fakeNow += 8;
+    await site.look();
+    assert.equal(h.getTabCaptures(), 2);
+    for (let i = 0; i < 6; i += 1) {
       fakeNow += 80;
+      await site.look();
     }
-    assert.equal(h.getTabCaptures() <= 2, true, `expected <= 2 tab captures across 640 ms, got ${h.getTabCaptures()}`);
+    assert.equal(h.getTabCaptures(), 2, `expected 2 tab captures across 1040 ms, got ${h.getTabCaptures()}`);
     assert.equal(site.captureStats.calls, h.getTabCaptures());
+    const noCdpSite = new Website(17, () => {}, { useDebugger: false });
+    await noCdpSite.open(['letters']);
+    await assert.doesNotReject(() => noCdpSite.releaseHeldInputs());
   } finally {
     restoreImg();
     globalThis.chrome = origChrome;

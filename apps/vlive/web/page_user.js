@@ -62,7 +62,7 @@ globalThis.vlive.act ??= (() => {
   for (let d = 0; d <= 9; d += 1) {
     GAME_KEY_TABLE[String(d)] = { key: String(d), code: `Digit${d}`, vk: 48 + d, printable: true, isBaseKey: false };
   }
-  for (const fnNum of [1, 2, 3, 4, 6, 7, 8, 9, 10, 11]) {
+  for (const fnNum of [1, 2, 3, 4, 6, 7, 8, 9, 10]) {
     GAME_KEY_TABLE[`f${fnNum}`] = { key: `F${fnNum}`, code: `F${fnNum}`, vk: 111 + fnNum, printable: false, isBaseKey: false };
   }
   const MOD_MAP = { shift: ['Shift', 8], ctrl: ['Control', 2], control: ['Control', 2], alt: ['Alt', 1], option: ['Alt', 1], meta: ['Meta', 4], cmd: ['Meta', 4], command: ['Meta', 4], controlormeta: ['ControlOrMeta', 2] };
@@ -129,7 +129,7 @@ globalThis.vlive.act ??= (() => {
     const parts = trimmed.split('+').map((p) => (p === '' ? '' : p.trim().toLowerCase())).filter(Boolean);
     if (!parts.length) return { ok: false, reason: 'missing_key' };
     const baseTok = parts.at(-1);
-    if (baseTok === 'f5' || baseTok === 'f12') return { ok: false, reason: 'disallowed_shortcut_chord' };
+    if (baseTok === 'f5' || baseTok === 'f11' || baseTok === 'f12') return { ok: false, reason: 'disallowed_shortcut_chord' };
     const modifiers = [];
     let cdpModifiers = 0;
     for (let i = 0; i < parts.length - 1; i += 1) {
@@ -1229,7 +1229,7 @@ globalThis.vlive.act ??= (() => {
     }
     let element = focused() ?? document.body;
     if (isPersonal(element) && spec.code !== 'Escape' && spec.code !== 'Tab') return refused(ONLY_A_PERSON);
-    if (gameActive && isEditableFocusEl(element) && (spec.printable || spec.code === 'Space') && spec.cdpModifiers === 0) {
+    if (gameActive && isEditableFocusEl(element) && (spec.printable || spec.code === 'Space') && (spec.cdpModifiers & ~8) === 0) {
       return refuseDrag('editable focus requires type', 'REFUSED');
     }
     if (gameActive && (!element || element === document.body || element === document.documentElement)) {

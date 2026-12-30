@@ -800,7 +800,7 @@ globalThis.vlive ??= (() => {
   const EXITING_TILE_TOKENS = new Set(['exiting', 'removing', 'removed', 'ghost', 'hidden', 'fade-out', 'tile-merged-old']);
   const HUD_CUE_TOKENS = new Set([
     'score', 'best', 'high', 'highscore', 'level', 'lvl', 'lives', 'life', 'hp', 'health', 'turn', 'move', 'moves',
-    'row', 'time', 'timer', 'wave', 'round', 'flags', 'mines', 'streak', 'combo', 'coins', 'gold', 'stage',
+    'row', 'wave', 'round', 'flags', 'mines', 'streak', 'combo', 'coins', 'gold', 'stage',
   ]);
   const HUD_PHRASES = ['game over', 'you win', 'you won', 'victory', 'paused', '分数', '得分', '最高', '关卡', '生命'];
   const HUD_SENSITIVE_TOKENS = new Set([
@@ -858,7 +858,7 @@ globalThis.vlive ??= (() => {
     const zb = parseInt(styleOf(b).zIndex, 10) || 0;
     if (zb !== za) return zb > za ? b : a;
     const pos = a.compareDocumentPosition ? a.compareDocumentPosition(b) : 0;
-    return pos & 4 ? b : b;
+    return pos & 4 ? b : a;
   }
 
   function uniformSlotGridOf(container, maxCellPx) {
@@ -2437,6 +2437,28 @@ globalThis.vlive ??= (() => {
     return true;
   }
 
+  const HUD_CLOCK_WORDS = new Set(['time', 'timer', 'clock', 'elapsed', 'am', 'pm', 's', 'sec', 'min']);
+  function isClockOrTimerHud(s, toks) {
+    let hasColonClock = false;
+    for (let i = 1; i + 1 < s.length; i += 1) {
+      if (s[i] === ':' && digitValueOf(s[i - 1]) >= 0 && digitValueOf(s[i + 1]) >= 0) {
+        hasColonClock = true;
+        break;
+      }
+    }
+    const wordOnly = toks.filter((t) => [...t].some((ch) => isAsciiAlpha(ch)));
+    if (hasColonClock && wordOnly.every((w) => HUD_CLOCK_WORDS.has(w))) return true;
+    return wordOnly.length > 0 && wordOnly.every((w) => HUD_CLOCK_WORDS.has(w));
+  }
+
+  function isRestlessSubtree(el) {
+    if (restless.has(el)) return true;
+    for (const child of el.querySelectorAll?.('*') ?? []) {
+      if (restless.has(child)) return true;
+    }
+    return false;
+  }
+
   function collectSanitizedGameHud(boardOrCanvasEl) {
     const out = [];
     const seen = new Set();
@@ -2445,12 +2467,13 @@ globalThis.vlive ??= (() => {
     ];
     for (const el of candidates) {
       if (out.length >= 4) break;
-      if (!el || !isShown(el) || isPersonal(el) || (boardOrCanvasEl && holds(boardOrCanvasEl, el))) continue;
+      if (!el || !isShown(el) || isPersonal(el) || isRestlessSubtree(el) || (boardOrCanvasEl && holds(boardOrCanvasEl, el))) continue;
       if (closestOf(el, 'form, dialog, [role=dialog]') || el.querySelector?.('input, textarea, select')) continue;
       const text = clean(el.innerText ?? el.textContent ?? '');
       if (!text || text.length > 60 || seen.has(text)) continue;
       const low = text.toLowerCase();
       const toks = splitIdentTokens(low);
+      if (isClockOrTimerHud(text, toks)) continue;
       const isStatusRole = el.matches?.('[role=status], [aria-live], output');
       const hasCue = isStatusRole || toks.some((t) => HUD_CUE_TOKENS.has(t)) || HUD_PHRASES.some((p) => low.includes(p));
       if (!hasCue || !isSafeHudString(text)) continue;
@@ -2569,11 +2592,13 @@ globalThis.vlive ??= (() => {
       const list = Array.isArray(fixes) ? fixes : Object.keys(fixes || {}).filter((k) => fixes[k]);
       isStepping = false;
       isGamePlayEnabled = list.includes('gamePlay');
-      isMapped = list.includes('map') || list.includes('richReader') || isGamePlayEnabled;
-      isFullText = list.includes('fullText') || isMapped;
-      isPoint = list.includes('point') || isMapped;
+      const baseMapped = list.includes('map') || list.includes('richReader');
       cursor = focused();
       findRestless();
+      const hasActiveGame = isGamePlayEnabled && Boolean(primaryGameElement());
+      isMapped = baseMapped || hasActiveGame;
+      isFullText = list.includes('fullText') || baseMapped;
+      isPoint = list.includes('point') || isMapped;
       const { things, areas } = read();
       const grids = isMapped ? mapOf(things) : [];
       tellApart(things);
