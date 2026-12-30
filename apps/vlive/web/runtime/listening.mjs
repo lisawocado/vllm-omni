@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { errorOf } from '../lib/protocol.mjs';
-const [PATIENT_PAUSE_MS, PTT_TAIL_MS, speakerGate] = [1450, 220, { mode: 'normal', pttHeld: false, isPttOpen: false, registerListener() {} }];
+import { PATIENT_PAUSE_MS, PTT_TAIL_MS, speakerGate } from './speaker_gate.mjs';
 
 // The live session only tells when the user speaks. What the user wants is asked beside it.
 export function sessionUpdate(model, sampleRate) {

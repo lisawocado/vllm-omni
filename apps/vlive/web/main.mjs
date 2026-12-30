@@ -393,7 +393,7 @@ document.addEventListener('keydown', (event) => {
 
 window.addEventListener('pagehide', stop);
 
-const speakerGate = { mode: 'normal', pttHeld: false, isEnrolled: false, isEnrolling: false, setMode() {}, setPttHeld() {}, clearEnrollment() {}, startEnrollment() {} };
+import { speakerGate } from './runtime/speaker_gate.mjs';
 
 const micMode = byId('mic-mode');
 const pttBtn = byId('ptt-talk');

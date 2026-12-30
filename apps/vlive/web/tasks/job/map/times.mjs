@@ -6,7 +6,7 @@
 // as soon as a part of a text could mean something that isn't read here.
 import { containsTokenSequence, normalizeTokens, plain, wordTokens } from '../../../lib/text.mjs';
 import { tables } from '../../../models/index.mjs';
-const applyTurnStateLedger = () => {};
+import { applyTurnStateLedger } from '../state_ledger.mjs';
 import { weekdayIndexOf } from './days.mjs';
 import { isLetterGrapheme } from './ways.mjs';
 

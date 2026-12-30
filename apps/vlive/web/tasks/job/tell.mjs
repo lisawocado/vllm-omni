@@ -3,7 +3,7 @@
 
 // Zero-regex answer detection (`wantsAnswer`, `wantsAnswerToo`, `wantsStep`, `isShortRequest`) and verbatim page text extraction (`inFull`).
 import { isWordGrapheme, segmentGraphemes } from '../../lib/text.mjs';
-const expectsUniversalAnswer = () => null;
+import { expectsUniversalAnswer } from './universal_intent.mjs';
 import { bare, unquoted, withoutShortForms } from './words.mjs';
 
 const ENOUGH = 8;

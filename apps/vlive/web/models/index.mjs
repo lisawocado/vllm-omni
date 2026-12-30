@@ -331,6 +331,17 @@ export function intentToWireText(intent, parts = {}) {
 // Single model-selection entry point for the entire application.
 // No file outside `models/` may import a specific model subfolder directly.
 import * as qwenCalls from './qwen_omni/calls.mjs';
+import {
+  buildEscalationTopology, buildTurnIntentRequest, classifyFastUtterance, createEscalationNode,
+  DEFAULT_ASR_MODEL, encodePcm16Wav, fastAsr, shouldEscalatePlan, TURN_INTENT_SCHEMA,
+  turnIntentToIntentIR, wavToBase64,
+} from './fast_asr.mjs';
+registerRoleAdapter('fast_asr', fastAsr);
+export {
+  buildEscalationTopology, buildTurnIntentRequest, classifyFastUtterance, createEscalationNode,
+  DEFAULT_ASR_MODEL, encodePcm16Wav, fastAsr, shouldEscalatePlan, TURN_INTENT_SCHEMA,
+  turnIntentToIntentIR, wavToBase64,
+};
 import { minicpmO } from './minicpm_o.mjs';
 import { DEFAULT_MINICPM_MODEL, isMiniCpmModelId, parseMiniCpmXmlToolCall, stripThinkingBlocks } from './minicpm_o.mjs';
 import * as qwenWords from './qwen_omni/index.mjs';
