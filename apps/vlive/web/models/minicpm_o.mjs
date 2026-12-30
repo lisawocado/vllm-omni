@@ -132,6 +132,15 @@ export const minicpmO = {
   capabilities: {
     nativeTools: true, structuredJson: false, continueFinalMessage: false, logprobs: false, duplexTools: true,
     chatTemplateKwargs: Object.freeze({ enable_thinking: false }),
+    visionPointing: true,
+    pixelGrounder: true,
+    mediaIn: Object.freeze(['text', 'image', 'audio', 'video']),
+    imageFormats: Object.freeze(['image/jpeg', 'image/png']),
+    audioPcm: Object.freeze({ format: 'pcm16', sampleRateHz: 16000, chunkPeriodMs: 1000 }),
+    visualTransports: Object.freeze(['audio_paired_video_frames', 'still_image']),
+    visualSync: 'audio_paired',
+    continuationModes: Object.freeze(['next_observation', 'automatic', 'client_response_create']),
+    supportsModelNativeTurnPolicy: true,
   },
   words: {
     ...qwen, writeDown, dictating: (language) => ({ after: [{ type: 'text', text: writeDown(language) }] }),

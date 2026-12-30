@@ -1,28 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import { errorOf, FATAL_ERRORS, MAX_HOLD_MS, silenceOf } from '../lib/protocol.mjs';
-import { live } from '../models/index.mjs';
+import { CHUNK_MS, errorOf, FATAL_ERRORS, MAX_HOLD_MS, SAMPLE_RATE, silenceOf } from '../lib/protocol.mjs';
+import { activeModel, live, resolveAdapterForModel } from '../models/index.mjs';
 import { ClickTracker } from './live_clicks.mjs';
 import { OrderSettlement } from './live_order.mjs';
 import { Steps, toolsOf } from './steps.mjs';
 
 const [REPROMPT_MS, AFTER_SPEECH_MS, UNANSWERED_MS, MAX_FRUITLESS] = [1000, 2000, 3000, 3];
 
+export function supportsDuplexVideoFrames(capabilities = {}) {
+  if (!capabilities || typeof capabilities !== 'object') return false;
+  if (capabilities.supports_video_input === true) return true;
+  const mods = [...(capabilities.optional_input_modalities ?? []), ...(capabilities.required_input_modalities ?? [])];
+  return mods.includes('video');
+}
+
+export function negotiateVisualTransport(capabilities = {}, adapterCaps = null) {
+  const requiresVideo = Array.isArray(capabilities?.required_input_modalities) && capabilities.required_input_modalities.includes('video');
+  const hasVideo = supportsDuplexVideoFrames(capabilities);
+  const serverOrder = requiresVideo
+    ? (hasVideo ? ['audio_paired_video_frames'] : [])
+    : [...(capabilities?.supports_image_input === true ? ['still_image'] : []), ...(hasVideo ? ['audio_paired_video_frames'] : [])];
+  if (!serverOrder.length) return 'none';
+  const caps = adapterCaps ?? activeModel()?.capabilities ?? null;
+  const allowed = Array.isArray(caps?.visualTransports) && caps.visualTransports.length ? caps.visualTransports : null;
+  if (allowed) return serverOrder.find((t) => allowed.includes(t)) ?? 'none';
+  const adapterHasVideo = Boolean(caps?.mediaIn?.includes?.('video'));
+  if (requiresVideo && !adapterHasVideo) return 'none';
+  return serverOrder.includes('still_image') && !adapterHasVideo ? 'still_image' : serverOrder[0];
+}
+
+export function stripDataUrlPrefix(raw = '') {
+  const str = String(raw ?? '').trim();
+  if (!str.startsWith('data:')) return str;
+  const comma = str.indexOf(',');
+  return comma >= 0 ? str.slice(comma + 1) : str;
+}
+
 export function sessionUpdate(model, sampleRate, task) {
+  const autoResponse = Boolean((resolveAdapterForModel?.(model) ?? activeModel())?.capabilities?.supportsModelNativeTurnPolicy);
   return {
     type: 'session.update',
     session: {
-      model,
-      modalities: ['text'],
-      instructions: `${task.instructions} ${live.HOW_TO_ACT}`,
-      tools: toolsOf(task),
-      temperature: 0,
-      input_audio_format: 'pcm16',
-      sample_rate_hz: sampleRate,
+      model, modalities: ['text'], instructions: `${task.instructions} ${live.HOW_TO_ACT}`,
+      tools: toolsOf(task), temperature: 0, input_audio_format: 'pcm16', sample_rate_hz: sampleRate,
       turn_detection: { type: 'server_vad', ...(task.startsEarly && { silence_duration_ms: silenceOf(task) }) },
       overlap_policy: 'barge_in_on_speech',
-      extra_body: { auto_response: false, ...(task.keepsSteps && { function_call_interrupt_policy: 'keep' }) },
+      extra_body: { auto_response: autoResponse, ...(task.keepsSteps && { function_call_interrupt_policy: 'keep' }) },
     },
   };
 }
@@ -32,7 +57,11 @@ export class Agent {
   #asked = false; #askWhenMoved = false; #busy = false; #called = false; #waited = false; #fruitless = 0;
   #shownLayout = null; #last = null; #request = null; #replayedMs = 0; #replayed = false; #restart = false;
   #passedOver = false; #askedAgain = false; #replay = null; #admittedLayout = null; #settled = true;
-  #nextObsContinuation = false; #awaitingNextObs = false;
+  #nextObsContinuation = false; #awaitingNextObs = false; #nativeTurnPolicy = false; #supportsTextTurn = true;
+  #visualTransport = 'still_image'; #videoEveryAppend = false; #chunkPeriodMs = 1000; #sampleRate = SAMPLE_RATE;
+  #pcmSamples = 0; #needPeriodFrame = true; #stagedFrame = null; #lastFrameB64 = '';
+  #activeResponseId = ''; #cancelledResponses = new Set(); #responsePlans = new Map();
+  #sawTaggedResponse = false; #untaggedResponseOpen = false;
 
   constructor({ screen, task = screen?.task, send, screenshot, note, end, restart, askSend, askRecall, askWords, capabilities }) {
     Object.assign(this, { screen, task, send, screenshot, note, end, restart, askSend, askRecall, askWords, active: true });
@@ -51,33 +80,70 @@ export class Agent {
     });
   }
 
-  get last() {
-    return this.#clicks.last;
-  }
+  get last() { return this.#clicks.last; }
+  set last(value) { this.#clicks.last = value; }
+  start() { this.#refresh(); }
+  get visualTransport() { return this.#visualTransport; }
 
-  set last(value) {
-    this.#clicks.last = value;
-  }
-
-  start() {
-    this.#refresh();
-  }
-
-  setCapabilities(capabilities = {}) {
-    this.#nextObsContinuation = capabilities?.function_call_output_continuation === 'next_observation';
+  setCapabilities(capabilities = {}, adapterCaps = null) {
+    const cont = capabilities?.function_call_output_continuation;
+    this.#nextObsContinuation = cont === 'next_observation' || cont === 'automatic';
     if (!this.#nextObsContinuation) this.#awaitingNextObs = false;
+    this.#nativeTurnPolicy = capabilities?.supports_model_native_turn_policy === true;
+    this.#supportsTextTurn = capabilities?.supports_text_only_turn === true || (!this.#nativeTurnPolicy && capabilities?.supports_text_only_turn !== false);
+    const transport = negotiateVisualTransport(capabilities, adapterCaps);
+    if (transport !== 'none') this.#visualTransport = transport;
+    this.#videoEveryAppend = Boolean(capabilities?.required_input_modalities?.includes?.('video'));
+    const [period, sr] = [Number(capabilities?.chunk_period_ms), Number(capabilities?.sample_rate_hz)];
+    this.#chunkPeriodMs = Number.isFinite(period) && period > 0 ? period : 1000;
+    if (Number.isFinite(sr) && sr > 0) this.#sampleRate = sr;
   }
 
-  restarted(replay) {
-    this.#replay = replay;
-    if (!this.screen.moving) this.#resume();
+  takeVideoFrames(chunkOrMs = CHUNK_MS) {
+    if (this.#visualTransport !== 'audio_paired_video_frames') return null;
+    const periodSamples = Math.max(1, Math.round((this.#chunkPeriodMs * this.#sampleRate) / 1000));
+    const pcmSamples = chunkOrMs && typeof chunkOrMs === 'object' && typeof chunkOrMs.byteLength === 'number'
+      ? Math.floor(chunkOrMs.byteLength / 2)
+      : Math.max(0, Math.round(((Number(chunkOrMs) || 0) * this.#sampleRate) / 1000));
+    let out = null;
+    if (this.screen?.moving) {
+      if (this.#videoEveryAppend && this.#lastFrameB64) out = [this.#lastFrameB64];
+    } else if (this.#stagedFrame) {
+      const { rawB64, layout } = this.#stagedFrame;
+      [this.#stagedFrame, this.#needPeriodFrame, this.#admittedLayout, out] = [null, false, layout, [rawB64]];
+    } else if ((this.#videoEveryAppend || this.#needPeriodFrame) && (this.#lastFrameB64 || this.screenshot)) {
+      const rawB64 = stripDataUrlPrefix(this.screenshot?.() ?? '') || this.#lastFrameB64;
+      if (rawB64) [this.#lastFrameB64, this.#needPeriodFrame, this.#admittedLayout, this.#shownLayout, out] = [rawB64, false, this.screen.layout, this.screen.layout, [rawB64]];
+    }
+    this.#pcmSamples += pcmSamples;
+    while (this.#pcmSamples >= periodSamples) {
+      this.#pcmSamples -= periodSamples;
+      this.#needPeriodFrame = true;
+    }
+    return out;
   }
+
+  #tombstoneResponse(id = this.#activeResponseId) {
+    if (id) {
+      if (this.#cancelledResponses.size > 256) this.#cancelledResponses.delete(this.#cancelledResponses.values().next().value);
+      this.#cancelledResponses.add(id);
+    }
+    if (!id || id === this.#activeResponseId) [this.#activeResponseId, this.#untaggedResponseOpen] = ['', false];
+  }
+
+  #isStaleResponseId(id = '') {
+    if (!id) return this.#sawTaggedResponse && !this.#untaggedResponseOpen;
+    if (this.#cancelledResponses.has(id)) return true;
+    if (this.#activeResponseId) return id !== this.#activeResponseId;
+    return this.#responsePlans.size > 0 && !this.#responsePlans.has(id);
+  }
+
+  restarted(replay) { this.#replay = replay; if (!this.screen.moving) this.#resume(); }
 
   #resume() {
     const replay = this.#replay;
-    this.#replay = null;
-    this.#busy = false;
-    this.#awaitingNextObs = false;
+    [this.#replay, this.#busy, this.#awaitingNextObs] = [null, false, false];
+    this.#tombstoneResponse();
     this.#calls.clear();
     const isEarlier = this.#request?.goesOn && !this.#steps.done.length;
     const clicked = isEarlier ? this.#clicks.before : this.#clicks.goesOn ? this.#steps.done : [];
@@ -89,6 +155,7 @@ export class Agent {
 
   stop() {
     this.active = false;
+    this.#tombstoneResponse();
     clearTimeout(this.#timer);
     this.screen.forget?.();
     this.#steps.stop();
@@ -96,13 +163,8 @@ export class Agent {
     this.#clicks.decided();
   }
 
-  get clicksOn() {
-    return this.#clicks.clicksOn;
-  }
-
-  inContext(request) {
-    return this.#clicks.inContext(request);
-  }
+  get clicksOn() { return this.#clicks.clicksOn; }
+  inContext(request) { return this.#clicks.inContext(request); }
 
   understood(request) {
     const ended = this.#finished();
@@ -123,45 +185,15 @@ export class Agent {
   }
 
   // The sentence with the stop word asked for a change, and the page has made it. So the rest of the request goes on.
-  changed() {
-    this.#request = { kind: 'change' };
-    this.#settled = false;
-    this.#order.changed();
-  }
-
-  hold(ms) {
-    this.#steps.hold(ms);
-  }
-
-  holdLonger(ms) {
-    this.#steps.holdLonger(ms);
-  }
-
-  forgetKept() {
-    this.#clicks.clearKept();
-    this.#steps.dropTold();
-  }
-
-  understoodSend(answer) {
-    this.#order.understoodSend(answer, () => this.#goOn());
-  }
-
-  recalled(said) {
-    this.#order.recalled(said, this.#request, this.#steps.speaking, () => this.#goOn());
-  }
-
-  transcribed(sentences) {
-    this.#order.transcribed(sentences, this.#request, this.#steps.speaking, () => this.#goOn());
-  }
-
-  #goOn() {
-    this.#order.goOn(this.#finished(), this.#request);
-  }
-
-  // The page works out which square the words mean. Until it knows, the model's calls wait.
-  deciding() {
-    this.#clicks.deciding(this.active);
-  }
+  changed() { this.#request = { kind: 'change' }; this.#settled = false; this.#order.changed(); }
+  hold(ms) { this.#steps.hold(ms); }
+  holdLonger(ms) { this.#steps.holdLonger(ms); }
+  forgetKept() { this.#clicks.clearKept(); this.#steps.dropTold(); }
+  understoodSend(answer) { this.#order.understoodSend(answer, () => this.#goOn()); }
+  recalled(said) { this.#order.recalled(said, this.#request, this.#steps.speaking, () => this.#goOn()); }
+  transcribed(sentences) { this.#order.transcribed(sentences, this.#request, this.#steps.speaking, () => this.#goOn()); }
+  #goOn() { this.#order.goOn(this.#finished(), this.#request); }
+  deciding() { this.#clicks.deciding(this.active); }
 
   // The words mean this square. With null the model decides.
   means(colour) {
@@ -172,17 +204,9 @@ export class Agent {
     else this.#reconsider();
   }
 
-  #isIdle() {
-    return this.active && !this.#steps.speaking && !this.#busy;
-  }
-
-  waitFor(ms) {
-    return this.#clicks.waitFor(ms);
-  }
-
-  #reconsider() {
-    if (this.#passedOver && this.#isIdle()) this.#askAgain();
-  }
+  #isIdle() { return this.active && !this.#steps.speaking && !this.#busy; }
+  waitFor(ms) { return this.#clicks.waitFor(ms); }
+  #reconsider() { if (this.#passedOver && this.#isIdle()) this.#askAgain(); }
 
   screenMoved() {
     if (!this.active) return;
@@ -196,11 +220,10 @@ export class Agent {
   }
 
   handle(event) {
-    if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') {
-      this.#call(event.item);
-    } else if (this.active) {
-      this.#follow(event);
-    }
+    const respId = String(event?.response_id ?? event?.item?.response_id ?? '');
+    if (event.type === 'response.output_item.done' && this.#isStaleResponseId(respId)) return;
+    if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') this.#call(event.item, respId);
+    else if (this.active) this.#follow(event);
   }
 
   #follow(event) {
@@ -213,10 +236,9 @@ export class Agent {
         this.#admittedLayout = this.#screenshots.get(event.item?.id) ?? this.#admittedLayout;
         break;
       case 'input_audio_buffer.speech_started':
+        this.#tombstoneResponse();
         this.#replayed = event.audio_start_ms < this.#replayedMs;
-        this.#askWhenMoved = false;
-        this.#awaitingNextObs = false;
-        this.#order.comparing = false;
+        [this.#askWhenMoved, this.#awaitingNextObs, this.#order.comparing] = [false, false, false];
         clearTimeout(this.#timer);
         this.note('speech_started', { ms: event.audio_start_ms, replayed: this.#replayed });
         this.#steps.speechStarted();
@@ -228,63 +250,72 @@ export class Agent {
         if (!this.#replayed) {
           this.#clicks.keepLast(this.#request, this.#steps.done);
           this.#clicks.keepBefore(this.#steps.done);
-          this.#request = null;
           this.#order.reset();
           if (!leftOver) this.screen.forget?.();
-          this.#settled = false;
-          this.#clicks.meant = null;
-          this.#clicks.hits = 0;
-          this.#askedAgain = false;
+          [this.#request, this.#settled, this.#clicks.meant, this.#clicks.hits, this.#askedAgain] = [null, false, null, 0, false];
         }
         this.#steps.speechStopped({ sameRequest: this.#replayed });
-        this.#passedOver = false;
-        this.#waited = false;
-        this.#fruitless = 0;
-        this.#restart = false;
-        this.#last = null;
+        [this.#passedOver, this.#waited, this.#fruitless, this.#restart, this.#last] = [false, false, 0, false, null];
         this.#clicks.clearPressed();
         if (this.task.asksStop) this.hold(MAX_HOLD_MS);
         this.note('speech_stopped', { ms: event.audio_end_ms, replayed: this.#replayed, ...(leftOver && { leftOver }) });
         this.#askIn(AFTER_SPEECH_MS);
         break;
       }
-      case 'response.created':
+      case 'response.created': {
         clearTimeout(this.#timer);
-        this.#asked = false;
-        this.#askWhenMoved = false;
-        this.#awaitingNextObs = false;
-        this.#busy = true;
+        const nextId = typeof event.response?.id === 'string' ? event.response.id : '';
+        [this.#sawTaggedResponse, this.#untaggedResponseOpen] = [this.#sawTaggedResponse || Boolean(nextId), !nextId];
+        if (this.#activeResponseId && nextId && nextId !== this.#activeResponseId) this.#tombstoneResponse(this.#activeResponseId);
+        this.#activeResponseId = nextId;
+        [this.#asked, this.#askWhenMoved, this.#awaitingNextObs, this.#busy, this.#called] = [false, false, false, true, false];
         this.#plan += 1;
+        if (nextId) {
+          if (this.#responsePlans.size > 256) this.#responsePlans.delete(this.#responsePlans.keys().next().value);
+          this.#responsePlans.set(nextId, this.#plan);
+        }
         this.#steps.begin(this.#plan, this.#admittedLayout);
-        this.#called = false;
         this.#clicks.clearHeld();
         this.note('response_started', { layout: this.#admittedLayout });
         break;
+      }
       case 'response.output_item.done':
         for (const { text, transcript } of event.item?.content ?? []) {
           const said = (text ?? transcript ?? '').trim();
           if (said) this.note('text', { text: said });
         }
         break;
-      case 'response.done':
-        this.note('response_done', { status: event.response?.status });
-        this.#steps.end(this.#plan);
+      case 'response.cancelled':
+      case 'response.done': {
+        const status = event.type === 'response.cancelled' ? 'cancelled' : String(event.response?.status ?? '');
+        const isAborted = status === 'cancelled' || status === 'failed';
+        const did = String(event.response?.id ?? event.response_id ?? (isAborted ? this.#activeResponseId : '') ?? '');
+        [this.#sawTaggedResponse, this.#untaggedResponseOpen] = [this.#sawTaggedResponse || Boolean(did), false];
+        const [priorActive, planId] = [this.#activeResponseId, (did ? this.#responsePlans.get(did) : null) ?? ((!did || did === this.#activeResponseId) ? this.#plan : null)];
+        if (isAborted) { this.#tombstoneResponse(did || priorActive); if (planId !== null) this.#steps.cancelPlan?.(planId, status); }
+        else if (did && did === priorActive) this.#activeResponseId = '';
+        if (did && priorActive && did !== priorActive) break;
+        this.note('response_done', { status: status || event.response?.status });
+        if (!isAborted && planId !== null) this.#steps.end(planId);
         break;
+      }
       case 'error':
         this.#fail(errorOf(event));
         break;
     }
   }
 
-  #call(item) {
-    if (this.#clicks.later(() => this.#call(item))) return;
+  #call(item, respId = '') {
+    if (this.#isStaleResponseId(respId)) return;
+    if (this.#clicks.later(() => this.#call(item, respId))) return;
     if (this.#calls.has(item.call_id)) return;
     this.#calls.add(item.call_id);
+    const planId = (respId ? this.#responsePlans.get(respId) : null) ?? this.#plan;
     if (item.name !== 'wait' && !this.#steps.cut) {
-      for (const step of this.#clicks.takeUp(this.#admittedLayout)) this.#steps.add(this.#plan, step);
+      for (const step of this.#clicks.takeUp(this.#admittedLayout)) this.#steps.add(planId, step);
       if (!this.#finished()) this.#order.ensureRecalled();
     }
-    this.#steps.add(this.#plan, item);
+    this.#steps.add(planId, item);
   }
 
   #stepped({ step, outcome, output }) {
@@ -296,7 +327,7 @@ export class Agent {
       if (outcome === 'hit') {
         this.#fruitless = 0;
         this.#clicks.hits += 1;
-      } else if (!['stale', 'replaced', 'speaking', 'spoken', 'dropped'].includes(outcome) && !this.screen.wasFixed) this.#fruitless += 1;
+      } else if (!['stale', 'replaced', 'speaking', 'spoken', 'dropped', 'cancelled', 'failed'].includes(outcome) && !this.screen.wasFixed) this.#fruitless += 1;
       const missed = !this.task.plans && ['empty', 'another'].includes(outcome);
       if (missed && step.arguments === this.#last && this.#clicks.hits > 0) this.#restart = true;
       this.#last = step.arguments;
@@ -321,11 +352,9 @@ export class Agent {
 
   #released() {
     if (this.#clicks.later(() => this.active && this.#released())) return;
-    const { cut, handedBack } = this.#steps;
-    const answered = this.#busy;
+    const [{ cut, handedBack }, answered] = [this.#steps, this.#busy];
     if (cut !== 'spoken') this.#clicks.clearKept();
-    this.#asked = false;
-    this.#busy = false;
+    [this.#asked, this.#busy] = [false, false];
     if (!this.#called) this.#fruitless += 1;
     const isOver = this.#waited || this.#fruitless >= MAX_FRUITLESS || this.#steps.done.length >= this.task.maxSteps;
     this.#order.done = isOver || handedBack || (Boolean(this.askRecall) && this.#fruitless > 0);
@@ -336,10 +365,7 @@ export class Agent {
     else if (goesOn || (this.#restart && !this.#waited)) this.#startOver(goesOn ? 'wait' : 'miss', goesOn);
     else if (this.#askAgain()) return;
     else if (isOver || (this.askRecall ? answered : this.#called || this.#order.done)) this.#goOn();
-    else {
-      this.#refresh();
-      this.#askIn(REPROMPT_MS);
-    }
+    else { this.#refresh(); this.#askIn(REPROMPT_MS); }
   }
 
   #askAgain() {
@@ -351,25 +377,18 @@ export class Agent {
   }
 
   #startOver(after, goesOn) {
-    this.#clicks.goesOn = goesOn;
-    this.#restart = false;
-    this.#passedOver = false;
-    this.#waited = false;
-    this.#clicks.hits = 0;
-    this.#last = null;
+    [this.#clicks.goesOn, this.#restart, this.#passedOver, this.#waited, this.#clicks.hits, this.#last] = [goesOn, false, false, false, 0, null];
     this.#clicks.clearPressed();
     this.note('restart', { after });
     clearTimeout(this.#timer);
-    this.#askWhenMoved = false;
-    this.#busy = true;
+    [this.#askWhenMoved, this.#busy] = [false, true];
     this.restart();
   }
 
-  #finished() {
-    return this.#clicks.finished(this.#request, this.#steps.done);
-  }
+  #finished() { return this.#clicks.finished(this.#request, this.#steps.done); }
 
   #pause() {
+    this.#awaitingNextObs = false;
     this.#settled = this.#request?.kind !== 'stop' && !this.screen.question;
     this.#refresh();
     const { unsure, which } = (this.#finished() && this.#request) || {};
@@ -380,30 +399,19 @@ export class Agent {
     this.note('waiting', { ...(unsure && { unsure: { ...unsure, colour } }), ...how });
   }
 
-  #askIn(delay) {
-    clearTimeout(this.#timer);
-    this.#timer = setTimeout(() => this.#ask(), delay);
-  }
+  #askIn(delay) { clearTimeout(this.#timer); this.#timer = setTimeout(() => this.#ask(), delay); }
 
   #ask() {
     this.#askWhenMoved = this.screen.moving;
     if (this.#askWhenMoved || this.#busy) return;
-    if (this.#finished() || this.#clicks.isStuck(this.screen.moving)) {
-      this.#awaitingNextObs = false;
-      return this.#pause();
-    }
+    if (this.#finished() || this.#clicks.isStuck(this.screen.moving)) { this.#awaitingNextObs = false; return this.#pause(); }
     this.#show();
-    this.#asked = true;
-    this.#called = false;
-    const suppressCreate = this.#nextObsContinuation && this.#awaitingNextObs;
-    this.#awaitingNextObs = false;
-    if (!suppressCreate) this.send({ type: 'response.create' });
+    [this.#asked, this.#called] = [true, false];
+    const suppressCreate = this.#nativeTurnPolicy || !this.#supportsTextTurn || (this.#nextObsContinuation && this.#awaitingNextObs);
+    if (!suppressCreate) { this.#awaitingNextObs = false; this.send({ type: 'response.create' }); }
     this.note('asked');
     clearTimeout(this.#timer);
-    this.#timer = setTimeout(() => {
-      this.note('unanswered');
-      this.#released();
-    }, UNANSWERED_MS);
+    this.#timer = setTimeout(() => { this.note('unanswered'); this.#released(); }, UNANSWERED_MS);
   }
 
   #refresh() {
@@ -412,23 +420,24 @@ export class Agent {
   }
 
   #show(text = null) {
+    if (this.screen?.moving && !text) return;
     const id = `screen_${this.#screenshots.size + 1}`;
-    this.#shownLayout = this.screen.layout;
-    this.#screenshots.set(id, this.#shownLayout);
+    const layout = this.screen.layout;
+    this.#shownLayout = layout;
+    this.#screenshots.set(id, layout);
+    if (this.#visualTransport === 'audio_paired_video_frames') {
+      const rawB64 = !this.screen?.moving ? stripDataUrlPrefix(this.screenshot?.() ?? '') : '';
+      if (rawB64) [this.#stagedFrame, this.#lastFrameB64] = [{ id, layout, rawB64 }, rawB64];
+      if (text && this.#supportsTextTurn) {
+        this.send({ type: 'conversation.item.create', item: { id, type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
+      }
+      this.note('screenshot', { id, layout });
+      return;
+    }
     this.send({
       type: 'conversation.item.create',
-      item: {
-        id,
-        type: 'message',
-        role: 'user',
-        content: [
-          { type: 'input_image', image_url: this.screenshot() },
-          ...(text ? [{ type: 'input_text', text }] : []),
-        ],
-      },
+      item: { id, type: 'message', role: 'user', content: [{ type: 'input_image', image_url: this.screenshot() }, ...(text ? [{ type: 'input_text', text }] : [])] },
     });
-    this.note('screenshot', { id, layout: this.screen.layout });
+    this.note('screenshot', { id, layout });
   }
 }
-
-export const negotiateVisualTransport = (c = {}) => (c?.supports_image_input === true ? 'still_image' : 'none');

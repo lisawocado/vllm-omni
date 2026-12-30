@@ -5,7 +5,7 @@
 // is told afterwards.
 import { isWordGrapheme } from '../../lib/text.mjs';
 import { canonicalizePointStep, doing } from '../../models/index.mjs';
-const [canRenewProgressLease, checkProgressLease, planWithPrefetch] = [() => false, () => false, (planFn) => planFn()];
+import { canRenewProgressLease, checkProgressLease, planWithPrefetch } from './structured_io.mjs';
 import { bare, contentOf } from './words.mjs';
 
 const isDrawn = (kind) => String(kind ?? '').startsWith('drawn');

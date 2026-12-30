@@ -13,7 +13,7 @@ export const { CUT_OFF, NOT_KNOWN, NOT_THERE, NOT_TOLD, NOTHING_DONE, UNREADABLE
 const MOST_UNUSED = 8;
 const MOST_IN_VAIN = 5;
 const MANY = 30;
-export const [guardSurfaceOrCrossSiteStep, isSurfaceStep] = [() => undefined, () => false];
+export { guardSurfaceOrCrossSiteStep, isSurfaceStep } from './multi_tab.mjs';
 
 const isFilled = (one, past) =>
   String(one.kind ?? '').includes('field') && (contentOf(one) || past.some(({ said }) => said.startsWith('type ') && said.endsWith(` into ${called(one)}`)));

@@ -6,7 +6,7 @@
 import { isWordGrapheme, wordTokens } from '../../lib/text.mjs';
 import { agreement, dictating, joined, moments, talk, translating, writeDown as writeDownPrompt } from '../../models/index.mjs';
 import { recordConfirmationIntent } from './execution_graph.mjs';
-const [fastFirstListen, fastFirstWritten] = [async () => '', async () => ({ asSaid: '', written: '', inEnglish: '' })];
+import { fastFirstListen, fastFirstWritten } from './fast_first.mjs';
 import { detectWritingScripts, digits, inferLanguageFromScripts, isChineseScript, isOtherScript, isSameLanguage } from './spoken.mjs';
 import { goesOn, isUnfinished, pointsBack } from './talk.mjs';
 import { mapTurnActToTalkKind, normalizeCodeSwitchedWritten, parseTurnIntent, queryTurnIntent, withPriorTurnContext } from './universal_intent.mjs';
