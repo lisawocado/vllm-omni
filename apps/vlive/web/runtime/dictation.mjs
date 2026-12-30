@@ -274,9 +274,8 @@ export const withDictation = (loop) => ({
 });
 
 class Dictation {
-  #parts; #fresh; #agent;
-  #language = '';
-  #isDictated = false;
+  #parts; #fresh; #agent; #caps = null;
+  #language = ''; #isDictated = false;
   #turn = Promise.resolve();
   #session = new AbortController();
 
@@ -291,7 +290,7 @@ class Dictation {
       return answer;
     };
     this.#parts = parts;
-    this.#fresh = () => new Agent({ ...parts, ask });
+    this.#fresh = () => { const a = new Agent({ ...parts, ask }); if (this.#caps) a.setCapabilities?.(...this.#caps); return a; };
     this.#agent = this.#fresh();
   }
 
@@ -299,6 +298,10 @@ class Dictation {
     if (this.#language) return { state: 'dictation', ending: '', steps: [], pressed: [], submitted: [] };
     return this.#agent.standing ?? null;
   }
+  get visualTransport() { return this.#agent.visualTransport ?? 'still_image'; }
+  get isDuplexActActive() { return !this.#language && Boolean(this.#agent.isDuplexActActive); }
+  takeVideoFrames(chunk) { return this.#agent.takeVideoFrames?.(chunk) ?? null; }
+  setCapabilities(caps, adapterCaps) { this.#caps = [caps, adapterCaps]; return this.#agent.setCapabilities?.(caps, adapterCaps); }
 
   stop() {
     this.#language = '';

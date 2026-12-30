@@ -14,6 +14,7 @@ import {
   stripDataUrlPrefix,
   supportsDuplexVideoFrames,
 } from '../../../apps/vlive/web/runtime/duplex_guard.mjs';
+import { withDictation } from '../../../apps/vlive/web/runtime/dictation.mjs';
 import { Listening, sessionUpdate as listeningSessionUpdate } from '../../../apps/vlive/web/runtime/listening.mjs';
 import * as liveLoop from '../../../apps/vlive/web/runtime/live_loop.mjs';
 import { Session } from '../../../apps/vlive/web/runtime/session.mjs';
@@ -333,7 +334,7 @@ test(
     }
     const gameTask = {
       fixes: { gamePlay: true },
-      loop: { sessionUpdate: listeningSessionUpdate, Agent: GameListeningAgent },
+      loop: withDictation({ sessionUpdate: listeningSessionUpdate, Agent: GameListeningAgent }),
     };
     const session = new Session({
       run: { model: 'openbmb/MiniCPM-o-5_5', pace: 0 },
@@ -418,6 +419,7 @@ test(
 test('Task 3 runtime files obey line caps, acyclic imports (0 tasks/ imports), and exact SIMPLE_SEAM_HUNKS lines', () => {
   const base = new URL('../../../apps/vlive/web/runtime/', import.meta.url);
   const caps = [
+    ['dictation.mjs', 450],
     ['duplex_guard.mjs', 115],
     ['listening.mjs', 245],
     ['session.mjs', 445],

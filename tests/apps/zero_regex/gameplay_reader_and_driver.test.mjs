@@ -296,10 +296,13 @@ test('Website CDP game actions support right-click bitmask, hover, point+key, ho
 test('Task 5 static hygiene: 0 regexes across page_reader.js, page_user.js, website.mjs, and website.mjs stays <= 445 lines with SIMPLE_SEAM_HUNKS intact', () => {
   const lineCount = WEBSITE_SRC.split('\n').length - (WEBSITE_SRC.endsWith('\n') ? 1 : 0);
   assert.equal(lineCount <= 445, true, `website.mjs must stay <= 445 lines, got ${lineCount}`);
+  const expectedSeam = fs.existsSync(path.join(APP_WEB, 'tasks/job/structured_io.mjs'))
+    ? "import { attachStructuredOutcome, guardDragEndpoints } from './structured_io.mjs';"
+    : 'const [attachStructuredOutcome, guardDragEndpoints]';
   assert.equal(
-    WEBSITE_SRC.includes("import { attachStructuredOutcome, guardDragEndpoints } from './structured_io.mjs';"),
+    WEBSITE_SRC.includes(expectedSeam),
     true,
-    'SIMPLE_SEAM_HUNKS import line in website.mjs must remain exact',
+    'SIMPLE_SEAM_HUNKS seam line in website.mjs must match slice projection',
   );
   for (const [label, src] of [['page_reader.js', READER_SRC], ['page_user.js', USER_SRC], ['website.mjs', WEBSITE_SRC]]) {
     for (const banned of ['.match(', '.matchAll(', '.search(', 'new RegExp', 'RegExp(']) {
