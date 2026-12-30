@@ -1,0 +1,1319 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+// Carries out one step of a browser job on an ordinary web page. page_reader.js has to be there first.
+//
+//   vlive.act(step)   { refused } with the reason in words, or what vlive.result needs to say what has changed
+//
+// An extension has no hand on the real mouse and keyboard, so the page gets the events that they would cause. The few pages that
+// insist on a real hand don't react to them, and the model then reads “nothing changed”.
+globalThis.vlive.act ??= (() => {
+  const {
+    VIEW,
+    USED,
+    fits,
+    thing,
+    middle,
+    besideHeld,
+    saysIn,
+    editorAt,
+    isMapped,
+    isPoint,
+    isAsListed,
+    before,
+    idOf,
+    shownBy,
+    placeOf,
+    topAt,
+    parentOf,
+    focused,
+    isCursorThere,
+    isScrolled,
+    isOff,
+    isPersonal,
+  } = globalThis.vlive;
+  const MOST_OF_VIEW = 0.875;
+  const SETTLES_MS = 100;
+  const WORD_SEG = new Intl.Segmenter('und', { granularity: 'word' });
+  const SELECT_KINDS = new Set(['dropdown', 'list']);
+  const DATE_SEPARATORS = new Set(['/', '.', ' ', '-']);
+  const DICTATION_OPENERS = new Set(['(', '[', '{', '“', '„', '«']);
+  const CHALLENGE_DOM_TOKENS = new Set(['captcha', 'recaptcha', 'hcaptcha', 'turnstile', 'altcha', 'funcaptcha', 'arkose']);
+  const KEYS = ['Enter', 'Escape', 'Tab', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+  const DELETES = { Backspace: 'delete', Delete: 'forwardDelete' };
+  // Where in a thing a press can go to, the middle first.
+  const SPOTS = [[0.5, 0.5], [0.1, 0.5], [0.9, 0.5], [0.5, 0.1], [0.5, 0.9], [0.1, 0.1], [0.9, 0.9]];
+  const LIKE = { color: '#ff0000', month: '2000-01', week: '2000-W05', 'datetime-local': '2000-01-31T09:05' };
+  const ONLY_A_PERSON = 'only the person types a password, a code or the number of a card';
+  const ONLY_A_NUMBER = 'a slider only takes a number. Use "type" with the number as the text';
+  const TAKES_TEXT = ['textarea', 'text', 'search', 'email', 'url', 'tel', 'number', 'password'];
+  const isAsciiDigit = (c) => c >= '0' && c <= '9';
+  const isAsciiAlpha = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+  const isSpaceCp = (cp) =>
+    cp === 0x20 ||
+    (cp >= 0x09 && cp <= 0x0d) ||
+    cp === 0x00a0 ||
+    cp === 0x1680 ||
+    (cp >= 0x2000 && cp <= 0x200a) ||
+    cp === 0x2028 ||
+    cp === 0x2029 ||
+    cp === 0x202f ||
+    cp === 0x205f ||
+    cp === 0x3000 ||
+    cp === 0xfeff;
+  const hasFieldKind = (kind) => typeof kind === 'string' && kind.includes('field');
+  function splitWhitespace(text) {
+    const s = String(text ?? '');
+    const parts = [];
+    let start = -1;
+    for (let i = 0; i < s.length; i += 1) {
+      if (isSpaceCp(s.charCodeAt(i))) {
+        if (start !== -1) {
+          parts.push(s.slice(start, i));
+          start = -1;
+        }
+      } else if (start === -1) {
+        start = i;
+      }
+    }
+    if (start !== -1) parts.push(s.slice(start));
+    return parts;
+  }
+  function splitAsciiTokens(raw) {
+    const s = String(raw ?? '').toLowerCase();
+    const out = [];
+    let cur = '';
+    for (const ch of s) {
+      if (isAsciiAlpha(ch) || isAsciiDigit(ch)) cur += ch;
+      else if (cur) {
+        out.push(cur);
+        cur = '';
+      }
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+  function isChallengeLabel(raw) {
+    const low = String(raw ?? '').toLowerCase();
+    if (!low) return false;
+    if (low.includes('captcha') || low.includes('not a robot')) return true;
+    const toks = splitAsciiTokens(low);
+    for (let i = 0; i < toks.length; i += 1) {
+      const [w, n1, n2] = [toks[i], toks[i + 1] ?? '', toks[i + 2] ?? ''];
+      if ((w === 'are' || w === 'am') && (n1 === 'human' || (n1 === 'a' && n2 === 'human'))) return true;
+      if (w === 'characters' && ((n1 === 'you' && n2 === 'see') || n1 === 'seen' || n1 === 'shown' || (n1 === 'in' && n2 === 'the'))) return true;
+    }
+    return false;
+  }
+  function isChallengeElement(el) {
+    const rawAttr = (node, k) => (node?.nodeType === 1 && typeof Element !== 'undefined' && Element.prototype.getAttribute ? Element.prototype.getAttribute.call(node, k) : node?.getAttribute?.(k));
+    for (let cur = el; cur && cur.nodeType === 1; cur = parentOf(cur)) {
+      if (cur.tagName === 'ALTCHA-WIDGET' || rawAttr(cur, 'data-sitekey') !== null) return true;
+      const fields = [rawAttr(cur, 'id') ?? cur.id, rawAttr(cur, 'name'), rawAttr(cur, 'class') ?? cur.className];
+      if (fields.some((val) => typeof val === 'string' && splitAsciiTokens(val).some((tok) => CHALLENGE_DOM_TOKENS.has(tok)))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function collapseLineBreakRuns(text, lfOnly = false) {
+    const s = String(text ?? '');
+    let out = '';
+    let i = 0;
+    while (i < s.length) {
+      if (!isSpaceCp(s.charCodeAt(i))) {
+        out += s[i];
+        i += 1;
+        continue;
+      }
+      let j = i;
+      let hasBreak = false;
+      while (j < s.length && isSpaceCp(s.charCodeAt(j))) {
+        if (s[j] === '\n' || (!lfOnly && s[j] === '\r')) hasBreak = true;
+        j += 1;
+      }
+      out += hasBreak ? ' ' : s.slice(i, j);
+      i = j;
+    }
+    return out;
+  }
+  function hasTrailingLineBreak(text) {
+    const s = String(text ?? '');
+    for (let i = s.length - 1; i >= 0; i -= 1) {
+      if (s[i] === '\r' || s[i] === '\n') return true;
+      if (!isSpaceCp(s.charCodeAt(i))) return false;
+    }
+    return false;
+  }
+  const plain = (text) => splitWhitespace(text).join(' ').toLowerCase();
+  const refused = (why) => ({ refused: `nothing was done: ${why}` });
+
+  function nearestOptions(text, all) {
+    const words = (w) => {
+      const out = [];
+      for (const seg of WORD_SEG.segment(plain(w))) {
+        if (seg.isWordLike && seg.segment !== '_' && [...seg.segment].length >= 2) out.push(seg.segment);
+      }
+      return out;
+    };
+    const wanted = words(text);
+    const near = (opt) => words(opt).filter((w) => wanted.some((x) => w.startsWith(x.slice(0, 5)) || x.startsWith(w.slice(0, 5)))).length;
+    const shown = all.map((o) => o.trim()).filter(Boolean).sort((a, b) => near(b) - near(a));
+    return shown.length ? `. It has: ${shown.slice(0, 12).join(', ')}${shown.length > 12 ? ` and ${shown.length - 12} more` : ''}` : '';
+  }
+
+  function press(element, key) {
+    const event = { key, code: key.length > 1 ? key : '', bubbles: true, cancelable: true, composed: true };
+    const goesOn = element.dispatchEvent(new KeyboardEvent('keydown', event));
+    return { goesOn, release: () => element.dispatchEvent(new KeyboardEvent('keyup', event)) };
+  }
+
+  // While the person talks to the panel beside it, the page doesn't have the keyboard and isn't told where the cursor is.
+  function enter(element) {
+    const from = focused();
+    if (from === element) return;
+    element.focus?.({ preventScroll: true });
+    if (document.hasFocus?.()) return;
+    from?.dispatchEvent(new FocusEvent('blur'));
+    from?.dispatchEvent(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: element }));
+    element.dispatchEvent(new FocusEvent('focus'));
+    element.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+  }
+
+  const changed = (element) => element.dispatchEvent(new Event('change', { bubbles: true }));
+  function makeInputEvent(type, init) {
+    const Ctor = typeof InputEvent !== 'undefined' ? InputEvent : Event;
+    const ev = new Ctor(type, init);
+    for (const [k, v] of Object.entries(init)) {
+      if (!(k in ev)) Object.defineProperty(ev, k, { value: v, configurable: true, enumerable: true });
+    }
+    return ev;
+  }
+  function resolveNativeValueSetter(element) {
+    if (!element || typeof element !== 'object') return null;
+    const candidates = [
+      Object.getPrototypeOf(element),
+      element.constructor?.prototype,
+      typeof HTMLInputElement !== 'undefined' && element instanceof HTMLInputElement ? HTMLInputElement.prototype : null,
+      typeof HTMLTextAreaElement !== 'undefined' && element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : null,
+      typeof HTMLSelectElement !== 'undefined' && element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : null,
+      element.tagName === 'TEXTAREA' ? globalThis.HTMLTextAreaElement?.prototype : null,
+      element.tagName === 'SELECT' ? globalThis.HTMLSelectElement?.prototype : null,
+      element.tagName === 'INPUT' ? globalThis.HTMLInputElement?.prototype : null,
+    ];
+    for (const start of candidates) {
+      for (let proto = start; proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (typeof setter === 'function') return setter;
+      }
+    }
+    return null;
+  }
+  function writeNativeValue(element, rawValue) {
+    const str = String(rawValue ?? '');
+    const setter = resolveNativeValueSetter(element);
+    if (setter) {
+      try {
+        setter.call(element, str);
+        return;
+      } catch {}
+    }
+    Reflect.set(element, 'value', str);
+  }
+  function applyNativeValue(element, nextValue, inputType = 'insertText', verifyAccepted = false) {
+    const data = String(nextValue ?? '');
+    const had = element.value;
+    enter(element);
+    const beforeEv = makeInputEvent('beforeinput', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      inputType,
+      data,
+    });
+    if (!element.dispatchEvent(beforeEv) || beforeEv.defaultPrevented) {
+      return { ok: false, canceled: true };
+    }
+    writeNativeValue(element, data);
+    if (verifyAccepted && (data === '' || element.value !== data)) {
+      writeNativeValue(element, had);
+      return { ok: false, canceled: false };
+    }
+    try {
+      if (typeof element.selectionStart === 'number' && typeof element.selectionEnd === 'number') {
+        element.selectionStart = data.length;
+        element.selectionEnd = data.length;
+      }
+    } catch {}
+    element.dispatchEvent(makeInputEvent('input', {
+      bubbles: true,
+      composed: true,
+      inputType,
+      data,
+    }));
+    changed(element);
+    return { ok: true, canceled: false };
+  }
+  function setTo(element, value, inputType = 'insertText') {
+    return applyNativeValue(element, value, inputType);
+  }
+
+  // A link that wants a new tab opens in this one, where the job is.
+  function stayHere(event) {
+    const link = event.composedPath?.().find((one) => typeof HTMLAnchorElement !== 'undefined' && one instanceof HTMLAnchorElement && one.href);
+    if (!link || event.defaultPrevented || ['', '_self', '_top', '_parent'].includes(link.target)) return;
+    event.preventDefault();
+    location.assign(link.href);
+  }
+
+  // A place in it where nothing else would get the press, such as a button on a card that is a link itself.
+  function freeSpot(element) {
+    const box = placeOf(element);
+    if (!box) return null;
+    const { left, top, width, height } = box;
+    const letsThrough = getComputedStyle(element).pointerEvents === 'none';
+    return SPOTS.map(([x, y]) => [left + x * width, top + y * height]).find(([x, y]) => {
+      let one = topAt(x, y);
+      while (one && one !== element && !fits(one, USED)) one = parentOf(one);
+      return one ? one === element || one === element.control : letsThrough;
+    });
+  }
+
+  function clickAt(clientX, clientY, element, detail = 1, useCdp = false) {
+    const target = topAt(clientX, clientY) ?? element;
+    if (!target) return refused('there is nothing at that place');
+    if (useCdp) {
+      globalThis.addEventListener?.('click', stayHere, { once: true });
+      setTimeout(() => globalThis.removeEventListener?.('click', stayHere), 250);
+      return { target, cdp: { kind: 'click', x: clientX, y: clientY, clickCount: detail } };
+    }
+    const at = { clientX, clientY, bubbles: true, cancelable: true, composed: true, view: window, detail };
+    const mouse = { ...at, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    for (const type of ['pointerover', 'pointermove']) target.dispatchEvent(new PointerEvent(type, mouse));
+    for (const type of ['mouseover', 'mousemove']) target.dispatchEvent(new MouseEvent(type, at));
+    target.dispatchEvent(new PointerEvent('pointerdown', { ...mouse, buttons: 1 }));
+    if (target.dispatchEvent(new MouseEvent('mousedown', { ...at, buttons: 1 }))) enter(element ?? target);
+    target.dispatchEvent(new PointerEvent('pointerup', mouse));
+    target.dispatchEvent(new MouseEvent('mouseup', at));
+    globalThis.addEventListener?.('click', stayHere, { once: true });
+    target.dispatchEvent(new PointerEvent('click', mouse));
+    globalThis.removeEventListener?.('click', stayHere);
+    if (detail === 2) target.dispatchEvent(new MouseEvent('dblclick', at));
+    return { target };
+  }
+
+  function click(element, one, useCdp = false) {
+    const own = one?.n ? besideHeld?.(one.n) : undefined;
+    const shapeSpot = middle?.(element);
+    const spot = own ?? shapeSpot ?? freeSpot(element);
+    if (!spot) return refused('something else that can be pressed lies on it');
+    const { refused: why, cdp } = clickAt(spot[0], spot[1], element, 1, useCdp);
+    return why ? { refused: why } : cdp ? { cdp } : {};
+  }
+
+  function choose(select, text) {
+    const all = [...select.options];
+    const find = (words) => all.find((option) => plain(option.text) === plain(words));
+    const words = find(text) ? [text] : text.split(',').filter((one) => one.trim());
+    const missing = words.filter((one) => !find(one)).map((one) => `"${one.trim()}"`);
+    if (missing.length || !words.length) {
+      const hint = isMapped?.() ? nearestOptions(missing.join(' '), all.map((o) => o.text)) : '';
+      return refused(`there is no option ${missing.join(' and no option ') || '""'}${hint}`);
+    }
+    if (words.length > 1 && !select.multiple) return refused('a dropdown takes one option');
+    enter(select);
+    for (const option of all) option.selected = words.some((one) => find(one) === option);
+    select.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    changed(select);
+    return {};
+  }
+
+  const two = (n) => String(n).padStart(2, '0');
+  const MODIFIER_SELECT_ALL_SET = new Set([
+    'controlormeta+a',
+    'control+a',
+    'ctrl+a',
+    'meta+a',
+    'command+a',
+    'cmd+a',
+  ]);
+  let pendingSelectAll = null;
+
+  function selectAllKey(rawName) {
+    const norm = String(rawName ?? '').trim().toLowerCase();
+    if (!MODIFIER_SELECT_ALL_SET.has(norm)) return null;
+    const element = focused() ?? document.body;
+    if (isPersonal(element)) return refuseDrag(ONLY_A_PERSON, 'REFUSED', 'password field');
+    const usesMeta = norm.startsWith('meta') || norm.startsWith('cmd') || norm.startsWith('command');
+    const init = {
+      key: 'a',
+      code: 'KeyA',
+      ctrlKey: !usesMeta,
+      metaKey: usesMeta || norm.startsWith('controlormeta'),
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    };
+    const kdEvent = new KeyboardEvent('keydown', init);
+    const goesOn = element.dispatchEvent(kdEvent) && !kdEvent.defaultPrevented;
+    const listedCtrl = globalThis.__vliveControlForElement?.(element);
+    const controlKind =
+      listedCtrl?.kind ??
+      (element.tagName === 'TEXTAREA' || element.tagName === 'INPUT' || element.isContentEditable ? 'text field' : '');
+    const target = listedCtrl?.name ?? element.getAttribute?.('aria-label') ?? '';
+    if (!goesOn) {
+      element.dispatchEvent(new KeyboardEvent('keyup', init));
+      pendingSelectAll = {
+        status: 'noop',
+        code: 'NO_CHANGE',
+        controlKind,
+        options: [],
+        target,
+        prose: 'nothing changed',
+      };
+      globalThis.__vliveRecordOutcome?.(pendingSelectAll);
+      return {};
+    }
+    if (typeof element.select === 'function') element.select();
+    if (typeof element.value === 'string' && typeof element.setSelectionRange === 'function') {
+      try {
+        element.setSelectionRange(0, element.value.length);
+      } catch {}
+    }
+    document.execCommand?.('selectAll');
+    element.dispatchEvent(new KeyboardEvent('keyup', init));
+    pendingSelectAll = {
+      status: 'ok',
+      code: 'MODIFIER_SELECT_ALL',
+      controlKind,
+      options: [],
+      target,
+      prose: 'the page changed: all text is selected',
+    };
+    globalThis.__vliveRecordOutcome?.(pendingSelectAll);
+    return {};
+  }
+
+  function keyStep(name, useCdp = false) {
+    return selectAllKey(name) ?? key(name, useCdp);
+  }
+
+  function classifyRefusalOutcome(effectiveStep, res) {
+    if (!res?.refused || res.__typedRecorded) return;
+    const one = effectiveStep?.on ? thing(effectiveStep.on) : null;
+    const expired = Date.now() > (effectiveStep?.until ?? Infinity);
+    const isSelectTarget = one && (one.kind === 'dropdown' || one.kind === 'list') && one.element?.isConnected && !isOff(one.element);
+    if (!expired && isSelectTarget && (effectiveStep?.do === 'click' || effectiveStep?.do === 'type')) {
+      globalThis.__vliveRecordOutcome?.({
+        status: 'refused',
+        code: 'SELECT_NEEDS_VALUE',
+        controlKind: one.kind,
+        options: globalThis.__vliveOptionsOf?.(one.element) ?? [],
+        target: one.name ?? '',
+        prose: res.refused,
+      });
+      return;
+    }
+    const isPress = effectiveStep?.do === 'click' || effectiveStep?.do === 'type';
+    const covered =
+      Boolean(one && isPress && !one.isBack && one.kind !== 'cell' && one.kind !== 'drawing') &&
+      (placeOf(shownBy(one.element))?.out !== '' || !freeSpot(shownBy(one.element)));
+    const unreachable =
+      expired ||
+      Boolean(effectiveStep?.on && !one) ||
+      Boolean(effectiveStep?.toOn !== undefined && !thing(effectiveStep.toOn)) ||
+      Boolean(one && (!one.element?.isConnected || isOff(one.element))) ||
+      covered;
+    globalThis.__vliveRecordOutcome?.({
+      status: 'refused',
+      code: unreachable ? 'UNREACHABLE' : 'REFUSED',
+      controlKind: one?.kind ?? '',
+      options: [],
+      target: one?.name ?? '',
+      prose: res.refused,
+    });
+  }
+
+  function installActHook() {
+    const v = globalThis.vlive;
+    if (!v?.act || v.act.__sliderClickHooked) return;
+    const rawAct = v.act;
+    const wrappedAct = async (step) => {
+      pendingSelectAll = null;
+      let effectiveStep = step;
+      if (step?.do === 'click' && (globalThis.__vliveDragZoom?.() || step.dragZoom)) {
+        const pt = Array.isArray(step.resolvedPoint)
+          ? step.resolvedPoint
+          : Array.isArray(step.at)
+            ? step.at
+            : Number.isFinite(step.x) && Number.isFinite(step.y)
+              ? [step.x, step.y]
+              : null;
+        if (pt && pt.length === 2 && pt.every(Number.isFinite)) {
+          const listedEl = step.on ? thing(step.on)?.element : null;
+          const hitEl = pt[0] >= 0 && pt[1] >= 0 && pt[0] <= innerWidth && pt[1] <= innerHeight ? topAt(pt[0], pt[1]) : null;
+          const slider = [listedEl, hitEl]
+            .map((el) => (el?.type === 'range' || el?.getAttribute?.('role') === 'slider' ? el : el?.closest?.('input[type=range], [role=slider]')))
+            .find(Boolean);
+          if (slider) {
+            effectiveStep = { ...step, do: 'drag', ...(step.on ? { on: step.on } : { from: pt }), to: pt };
+          }
+        }
+      }
+      if (
+        effectiveStep?.do === 'key' &&
+        MODIFIER_SELECT_ALL_SET.has(String(effectiveStep.key ?? '').trim().toLowerCase()) &&
+        !isCursorThere() &&
+        Date.now() <= (effectiveStep.until ?? Infinity)
+      ) {
+        before();
+        const selRes = selectAllKey(effectiveStep.key);
+        if (selRes?.refused) return selRes;
+        return { page: performance.timeOrigin, first: '', on: undefined, dy: 0, isSearch: false, selectAll: pendingSelectAll };
+      }
+      const targetOne = effectiveStep?.on ? thing(effectiveStep.on) : null;
+      globalThis.__vliveSetAttempt?.({
+        do: effectiveStep?.do ?? '',
+        onId: targetOne?.element ? idOf(targetOne.element) : 0,
+        controlKind: targetOne?.kind ?? '',
+        targetName: targetOne?.name ?? '',
+        requestedValue:
+          effectiveStep?.do === 'type'
+            ? String(effectiveStep.text ?? '')
+            : Number.isFinite(effectiveStep?.value)
+              ? String(effectiveStep.value)
+              : null,
+      });
+      const res = await rawAct(effectiveStep);
+      if (pendingSelectAll && res && !res.refused) res.selectAll = pendingSelectAll;
+      else if (res?.refused) classifyRefusalOutcome(effectiveStep, res);
+      return res;
+    };
+    wrappedAct.__sliderClickHooked = true;
+    v.act = wrappedAct;
+  }
+
+  globalThis.__vliveInstallHooks?.();
+  globalThis.__vliveHookAct = installActHook;
+  if (typeof queueMicrotask === 'function') queueMicrotask(installActHook);
+
+  const DRAG_INTERPOLATION_STEPS = 6;
+  const DEFAULT_ZOOM_DELTA = 120;
+  const refuseDrag = (why, code = 'REFUSED', controlKind = '') => {
+    const msg = `nothing was done: ${why}`;
+    globalThis.__vliveRecordOutcome?.({ status: 'refused', code, controlKind, options: [], prose: msg });
+    const out = { refused: msg, code };
+    Object.defineProperty(out, '__typedRecorded', { value: true, enumerable: false });
+    return out;
+  };
+
+  function belongsToElement(node, targetEl) {
+    if (!node || !targetEl) return false;
+    for (let cur = node; cur; cur = parentOf(cur)) {
+      if (cur === targetEl || cur === targetEl.control) return true;
+    }
+    return false;
+  }
+
+  function resolveLiveDragDestination(toOne) {
+    const rawEl = toOne?.element;
+    if (!rawEl || !rawEl.isConnected || isOff(rawEl)) return null;
+    if (toOne.kind !== 'cell' && toOne.kind !== 'drawing' && !isAsListed(toOne)) return null;
+    if (placeOf(shownBy(rawEl))?.out) rawEl.scrollIntoView?.({ block: 'center', behavior: 'instant' });
+    const destEl = shownBy(rawEl) || rawEl;
+    if (!destEl?.isConnected) return null;
+    if (typeof destEl.checkVisibility === 'function' && !destEl.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+      return null;
+    }
+    const tr = destEl.getBoundingClientRect();
+    if (!(tr.width > 0 && tr.height > 0)) return null;
+    const [left, right] = [Math.max(tr.left, 0), Math.min(tr.left + tr.width, innerWidth)];
+    const [top, bottom] = [Math.max(tr.top, 0), Math.min(tr.top + tr.height, innerHeight)];
+    if (right - left <= 2 || bottom - top <= 2) return null;
+    for (const [fx, fy] of SPOTS) {
+      const [tx, ty] = [left + fx * (right - left), top + fy * (bottom - top)];
+      if (tx < 0 || ty < 0 || tx > innerWidth || ty > innerHeight) continue;
+      const hit = topAt(tx, ty);
+      if (hit && (belongsToElement(hit, destEl) || belongsToElement(hit, rawEl))) return [tx, ty];
+    }
+    return null;
+  }
+
+  function guardDragEndpoint(x, y, explicitOne) {
+    const hit = Number.isFinite(x) && Number.isFinite(y) ? topAt(x, y) : null;
+    for (const start of [explicitOne?.element, hit].filter(Boolean)) {
+      for (let cur = start; cur; cur = parentOf(cur)) {
+        if (isPersonal(cur)) return ONLY_A_PERSON;
+        if (isChallengeElement(cur) && fits(cur, USED)) {
+          return 'this checks whether a person is there, so only the person can answer it';
+        }
+        const isSliderOrDraggable = cur.type === 'range' || cur.getAttribute?.('role') === 'slider' || cur.getAttribute?.('draggable') === 'true';
+        if (!isSliderOrDraggable && fits(cur, 'button, a[href], [role=button], input[type=submit], input[type=reset]')) {
+          const listedCtrl = explicitOne ?? globalThis.__vliveControlForElement?.(cur);
+          const rawButtonHit = !listedCtrl && fits(cur, 'button, [role=button], input[type=submit], input[type=reset]');
+          if (listedCtrl?.asks || cur.type === 'submit' || rawButtonHit) {
+            return 'cannot drag a button that submits, pays, or deletes; use click so it can be checked';
+          }
+        }
+      }
+    }
+    return '';
+  }
+
+  function sliderBounds(slider) {
+    const minRaw = parseFloat(slider.min || slider.getAttribute?.('aria-valuemin') || '0');
+    const maxRaw = parseFloat(slider.max || slider.getAttribute?.('aria-valuemax') || '100');
+    const stepStr = slider.step || slider.getAttribute?.('aria-valuestep') || '1';
+    const stepRaw = stepStr === 'any' ? 0 : parseFloat(stepStr);
+    const nowRaw = parseFloat(slider.value ?? slider.getAttribute?.('aria-valuenow') ?? '');
+    const min = Number.isFinite(minRaw) ? minRaw : 0;
+    const max = Number.isFinite(maxRaw) ? maxRaw : 100;
+    return {
+      min,
+      max,
+      isAny: stepStr === 'any',
+      stepSize: Number.isFinite(stepRaw) && stepRaw > 0 ? stepRaw : 1,
+      current: Number.isFinite(nowRaw) ? nowRaw : (min + max) / 2,
+    };
+  }
+
+  function applyRangeSlider(slider, targetX, explicitValue) {
+    if (isOff(slider) || slider.readOnly) return refuseDrag('it is switched off', 'UNREACHABLE', 'slider');
+    const { min, max, isAny, stepSize, current } = sliderBounds(slider);
+    const rect = slider.getBoundingClientRect();
+    let raw = explicitValue;
+    if (!Number.isFinite(raw)) {
+      const ratio = rect.width > 0 ? Math.min(1, Math.max(0, (targetX - rect.left) / rect.width)) : 0;
+      raw = min + ratio * (max - min);
+    }
+    const [lo, hi] = [Math.min(min, max), Math.max(min, max)];
+    const snapped = isAny ? raw : min + Math.round((raw - min) / stepSize) * stepSize;
+    const clamped = Number(Math.min(hi, Math.max(lo, snapped)).toFixed(6));
+    const xAt = (v) => rect.left + (hi > lo ? Math.min(1, Math.max(0, (v - lo) / (hi - lo))) : 0.5) * rect.width;
+    return {
+      value: String(clamped),
+      startX: xAt(current),
+      endX: xAt(clamped),
+      midY: rect.top + rect.height / 2,
+    };
+  }
+
+  function dragStep(step, one, useCdp = false) {
+    let [x1, y1] = Array.isArray(step.from) ? step.from : [NaN, NaN];
+    const findSlider = (el) => (el?.type === 'range' || el?.getAttribute?.('role') === 'slider' ? el : el?.closest?.('input[type=range], [role=slider]'));
+    if (one?.element) {
+      if (!one.element.isConnected) return refuseDrag('it is no longer on the page', 'UNREACHABLE', one.kind);
+      if (isOff(one.element)) return refuseDrag('it is switched off', 'UNREACHABLE', one.kind);
+      if (placeOf(shownBy(one.element))?.out) one.element.scrollIntoView?.({ block: 'center', behavior: 'instant' });
+      const ownSlider = findSlider(one.element);
+      if ((!Number.isFinite(x1) || !Number.isFinite(y1)) && ownSlider) {
+        const bounds = applyRangeSlider(ownSlider, NaN, sliderBounds(ownSlider).current);
+        if (!bounds.refused) [x1, y1] = [bounds.startX, bounds.midY];
+      }
+      if (!Number.isFinite(x1) || !Number.isFinite(y1)) {
+        const r = one.element.getBoundingClientRect();
+        [x1, y1] = [r.left + r.width / 2, r.top + r.height / 2];
+      }
+    }
+    if (!Number.isFinite(x1) || !Number.isFinite(y1)) return refuseDrag('a drag needs a start control or "from" coordinates');
+    if (x1 < 0 || y1 < 0 || x1 > innerWidth || y1 > innerHeight) return refuseDrag('that place is outside the window', 'UNREACHABLE');
+
+    const startEl = one?.element ?? topAt(x1, y1);
+    const hasNamedDest = step.toOn !== undefined && step.toOn !== null;
+    const toOne = hasNamedDest ? thing(step.toOn) : null;
+    if (hasNamedDest && !toOne) return refuseDrag('drag destination is not reachable', 'UNREACHABLE');
+    const slider = !hasNamedDest ? [startEl, topAt(x1, y1)].map(findSlider).find(Boolean) : null;
+
+    let [x2, y2] = [NaN, NaN];
+    if (hasNamedDest) {
+      const liveDest = resolveLiveDragDestination(toOne);
+      if (!liveDest) return refuseDrag('drag destination is not reachable', 'UNREACHABLE', toOne?.kind ?? '');
+      [x2, y2] = liveDest;
+    } else if (Array.isArray(step.to)) {
+      [x2, y2] = step.to;
+    }
+    let sliderPlan = null;
+    if (slider) {
+      if (!Number.isFinite(x2) && !Number.isFinite(step.value)) return refuseDrag('a slider drag needs "to" coordinates or a "value"', 'REFUSED', 'slider');
+      sliderPlan = applyRangeSlider(slider, x2, step.value);
+      if (sliderPlan.refused) return sliderPlan;
+      const clampX = (v) => Math.min(innerWidth, Math.max(0, v));
+      const clampY = (v) => Math.min(innerHeight, Math.max(0, v));
+      if (!Array.isArray(step.from) || (Array.isArray(step.to) && step.from[0] === step.to[0] && step.from[1] === step.to[1])) {
+        [x1, y1] = [clampX(sliderPlan.startX), clampY(sliderPlan.midY)];
+      }
+      [x2, y2] = [clampX(sliderPlan.endX), clampY(sliderPlan.midY)];
+    }
+    if (!Number.isFinite(x2) || !Number.isFinite(y2)) return refuseDrag('a drag needs "to" coordinates');
+    if (x2 < 0 || y2 < 0 || x2 > innerWidth || y2 > innerHeight) return refuseDrag('that place is outside the window', 'UNREACHABLE');
+
+    const startBlock = guardDragEndpoint(x1, y1, one);
+    if (startBlock) return refuseDrag(startBlock);
+    const endBlock = guardDragEndpoint(x2, y2, toOne);
+    if (endBlock) return refuseDrag(endBlock);
+
+    if (useCdp) {
+      return {
+        cdp: {
+          kind: 'drag',
+          x1,
+          y1,
+          x2,
+          y2,
+          steps: DRAG_INTERPOLATION_STEPS,
+          ...(slider && sliderPlan ? { sliderValue: sliderPlan.value } : {}),
+        },
+      };
+    }
+
+    const downTarget = topAt(x1, y1) ?? startEl ?? document.body;
+    const draggableEl = downTarget?.closest?.('[draggable=true]');
+    const baseOpts = { bubbles: true, cancelable: true, composed: true, view: window };
+    const ptr = (cx, cy, buttons) => ({ ...baseOpts, clientX: cx, clientY: cy, buttons, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+    const mse = (cx, cy, buttons) => ({ ...baseOpts, clientX: cx, clientY: cy, buttons });
+    downTarget.dispatchEvent(new PointerEvent('pointerover', ptr(x1, y1, 0)));
+    downTarget.dispatchEvent(new MouseEvent('mouseover', mse(x1, y1, 0)));
+    downTarget.dispatchEvent(new PointerEvent('pointerdown', ptr(x1, y1, 1)));
+    downTarget.dispatchEvent(new MouseEvent('mousedown', mse(x1, y1, 1)));
+    if (draggableEl) {
+      const DragCtor = typeof DragEvent !== 'undefined' ? DragEvent : MouseEvent;
+      draggableEl.dispatchEvent(new DragCtor('dragstart', mse(x1, y1, 1)));
+    }
+
+    for (let i = 1; i <= DRAG_INTERPOLATION_STEPS; i += 1) {
+      const cx = x1 + ((x2 - x1) * i) / DRAG_INTERPOLATION_STEPS;
+      const cy = y1 + ((y2 - y1) * i) / DRAG_INTERPOLATION_STEPS;
+      const moveTarget = topAt(cx, cy) ?? downTarget;
+      moveTarget.dispatchEvent(new PointerEvent('pointermove', ptr(cx, cy, 1)));
+      moveTarget.dispatchEvent(new MouseEvent('mousemove', mse(cx, cy, 1)));
+    }
+
+    if (slider && sliderPlan) {
+      if (slider.type === 'range') {
+        applyNativeValue(slider, sliderPlan.value, 'insertText');
+      } else {
+        enter(slider);
+        const beforeEv = makeInputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          inputType: 'insertText',
+          data: sliderPlan.value,
+        });
+        if (slider.dispatchEvent(beforeEv) && !beforeEv.defaultPrevented) {
+          slider.setAttribute?.('aria-valuenow', sliderPlan.value);
+          slider.dispatchEvent(makeInputEvent('input', {
+            bubbles: true,
+            composed: true,
+            inputType: 'insertText',
+            data: sliderPlan.value,
+          }));
+          changed(slider);
+        }
+      }
+    }
+
+    const upTarget = topAt(x2, y2) ?? toOne?.element ?? downTarget;
+    if (draggableEl) {
+      const DragCtor = typeof DragEvent !== 'undefined' ? DragEvent : MouseEvent;
+      upTarget.dispatchEvent(new DragCtor('dragenter', mse(x2, y2, 1)));
+      upTarget.dispatchEvent(new DragCtor('dragover', mse(x2, y2, 1)));
+      upTarget.dispatchEvent(new DragCtor('drop', mse(x2, y2, 0)));
+      draggableEl.dispatchEvent(new DragCtor('dragend', mse(x2, y2, 0)));
+    }
+    upTarget.dispatchEvent(new PointerEvent('pointerup', ptr(x2, y2, 0)));
+    upTarget.dispatchEvent(new MouseEvent('mouseup', mse(x2, y2, 0)));
+    return {};
+  }
+
+  function zoomStep(step, one) {
+    let [cx, cy] = Array.isArray(step.at) ? step.at : [NaN, NaN];
+    if (one?.element) {
+      if (!one.element.isConnected) return refuseDrag('it is no longer on the page', 'UNREACHABLE', one.kind);
+      if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
+        const r = one.element.getBoundingClientRect();
+        [cx, cy] = [r.left + r.width / 2, r.top + r.height / 2];
+      }
+    }
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) return refuseDrag('a zoom needs a target control or "at" coordinates');
+    if (cx < 0 || cy < 0 || cx > innerWidth || cy > innerHeight) return refuseDrag('that place is outside the window', 'UNREACHABLE');
+    const target = topAt(cx, cy) ?? one?.element ?? document.body;
+    const isOut = step.direction === 'out' || (Number.isFinite(step.scale) && step.scale < 1);
+    const magnitude =
+      Number.isFinite(step.scale) && step.scale > 0 && step.scale !== 1
+        ? Math.max(40, Math.min(480, Math.round(Math.abs(Math.log2(step.scale)) * DEFAULT_ZOOM_DELTA)))
+        : DEFAULT_ZOOM_DELTA;
+    const deltaY = isOut ? magnitude : -magnitude;
+    const WheelCtor = typeof WheelEvent !== 'undefined' ? WheelEvent : Event;
+    const ev = new WheelCtor('wheel', {
+      clientX: cx, clientY: cy, deltaX: 0, deltaY, deltaMode: 0, ctrlKey: true, bubbles: true, cancelable: true, composed: true,
+    });
+    if (!('deltaY' in ev)) Object.assign(ev, { clientX: cx, clientY: cy, deltaY, ctrlKey: true });
+    target.dispatchEvent(ev);
+    return {};
+  }
+  function readDigitsAt(s, pos, maxLen) {
+    let end = pos;
+    while (end < s.length && end - pos < maxLen && isAsciiDigit(s[end])) end += 1;
+    return s.slice(pos, end);
+  }
+  function dayIn(text) {
+    const s = String(text ?? '').trim();
+    const month = readDigitsAt(s, 0, 2);
+    if (!month) return s;
+    const sep1 = s[month.length] ?? '';
+    if (!DATE_SEPARATORS.has(sep1)) return s;
+    const pos2 = month.length + 1;
+    const day = readDigitsAt(s, pos2, 2);
+    if (!day) return s;
+    const sep2 = s[pos2 + day.length] ?? '';
+    if (!DATE_SEPARATORS.has(sep2)) return s;
+    const pos3 = pos2 + day.length + 1;
+    const year = readDigitsAt(s, pos3, 4);
+    const [mNum, dNum] = [Number(month), Number(day)];
+    if (year.length !== 4 || pos3 + 4 !== s.length || mNum < 1 || mNum > 12 || dNum < 1 || dNum > 31) return s;
+    return `${year}-${two(month)}-${two(day)}`;
+  }
+  function timeIn(text) {
+    const s = String(text ?? '').trim();
+    const hourStr = readDigitsAt(s, 0, 2);
+    if (!hourStr) return '';
+    const sep = s[hourStr.length] ?? '';
+    if (sep !== ':' && sep !== '.') return '';
+    const posMin = hourStr.length + 1;
+    const minute = readDigitsAt(s, posMin, 2);
+    if (minute.length !== 2) return '';
+    const rest = s.slice(posMin + 2).trim().toLowerCase();
+    let half = '';
+    if (rest === 'am' || rest === 'a.m' || rest === 'am.' || rest === 'a.m.') half = 'a';
+    else if (rest === 'pm' || rest === 'p.m' || rest === 'pm.' || rest === 'p.m.') half = 'p';
+    else if (rest !== '') return '';
+    const [h, minNum] = [Number(hourStr), Number(minute)];
+    if (minNum > 59 || (half ? h > 12 : h > 23)) return '';
+    return `${two(half ? (h % 12) + (half === 'p' ? 12 : 0) : h)}:${minute}`;
+  }
+  // Such a field makes something else of what it can't read, so that is looked at first.
+  function fill(field, value, takes) {
+    if (value === '') return refused(takes);
+    const res = applyNativeValue(field, value, 'insertText', true);
+    if (!res.ok && !res.canceled) return refused(takes);
+    return {};
+  }
+
+  // Some pages answer the cursor with another field in the same place, so the typing starts a moment later.
+  async function write(listed, words, useCdp = false) {
+    const had = focused();
+    enter(listed);
+    await new Promise((resolve) => setTimeout(resolve, SETTLES_MS));
+    const field = focused();
+    const isInItsPlace = field !== had && fits(field, 'input, textarea, [contenteditable]') && placeOf(listed)?.out !== '';
+    if (field !== listed && !isInItsPlace) return refused('the cursor does not go there');
+    if (isPersonal(field)) return refused(ONLY_A_PERSON);
+    const text = fits(field, 'input') ? collapseLineBreakRuns(words, false).trimEnd() : words;
+    const pressEnter = fits(field, 'input') && hasTrailingLineBreak(words);
+    if (useCdp && text.length > 0) {
+      if (typeof field.select === 'function') field.select();
+      else document.execCommand?.('selectAll');
+      return { cdp: { kind: 'insertText', text, pressEnter } };
+    }
+    if ('value' in field && !field.isContentEditable) {
+      const { goesOn, release } = press(field, text.at(-1) ?? 'Delete');
+      if (goesOn) applyNativeValue(field, text, text ? 'insertText' : 'deleteContentBackward');
+      release();
+    } else {
+      document.execCommand?.('selectAll');
+      enterText(field, text);
+    }
+    return pressEnter ? key('Enter', useCdp) : {};
+  }
+
+  // Into a table cell: click (or double-click if needed) to open its editor, type the text, and commit with Tab or Enter.
+  async function writeCell(one, words) {
+    const { element, n } = one;
+    const box = element.getBoundingClientRect();
+    const [cx, cy] = [box.left + box.width / 2, box.top + box.height / 2];
+    clickAt(cx, cy, element, 1);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    if (!editorAt?.(n)) {
+      clickAt(cx, cy, element, 2);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    let field = editorAt?.(n) ? focused() : element.querySelector?.('input, textarea, [contenteditable]') ?? (element.isContentEditable ? element : null);
+    if (field) {
+      if (isPersonal(field)) return refused(ONLY_A_PERSON);
+      if ('value' in field) {
+        setTo(field, words);
+      } else {
+        enter(field);
+        if (typeof document.execCommand === 'function') {
+          document.execCommand('selectAll');
+          enterText(field, words);
+        } else {
+          field.textContent = words;
+          field.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true }));
+        }
+      }
+      const endKey = field.form || fits(field, 'button, a, [role=button], summary') ? 'Tab' : 'Enter';
+      key(endKey);
+    } else {
+      return refused('no editor opened in this cell');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const now = saysIn?.(n);
+    if (now !== null && now !== undefined && plain(now) !== plain(words) && !(words && plain(now).includes(plain(words)))) {
+      return refused(`the cell still says "${now}", no text went into it`);
+    }
+    return {};
+  }
+
+  function enterText(field, text) {
+    const { goesOn, release } = press(field, text.at(-1) ?? 'Delete');
+    if (goesOn) {
+      if (typeof document.execCommand === 'function') {
+        document.execCommand(text ? 'insertText' : 'delete', false, text);
+      } else if ('value' in field) {
+        const cur = String(field.value ?? '');
+        const start = typeof field.selectionStart === 'number' ? field.selectionStart : cur.length;
+        const end = typeof field.selectionEnd === 'number' ? field.selectionEnd : start;
+        const next = cur.slice(0, start) + String(text ?? '') + cur.slice(end);
+        applyNativeValue(field, next, text ? 'insertText' : 'deleteContentBackward');
+      }
+    }
+    release();
+  }
+
+  // What was dictated into which field, for taking it back.
+  const dictated = [];
+
+  // Dictated words go to the cursor and overwrite nothing. A space at the beginning is only for after another word.
+  async function dictate(words, useCdp = false) {
+    const field = focused() ?? document.body;
+    if (!field.isContentEditable && !TAKES_TEXT.includes(field.type)) return refused('no text box is chosen. Click into one first');
+    if (isPersonal(field)) return refused(ONLY_A_PERSON);
+    if (field.readOnly) return refused("it can't be typed in");
+    const had = beforeCursor(field);
+    const lastCh = had.at(-1) ?? '';
+    const isAfterSpaceOrOpen = had.length === 0 || isSpaceCp(lastCh.charCodeAt(0)) || DICTATION_OPENERS.has(lastCh);
+    const apart = isAfterSpaceOrOpen && words.startsWith(' ') ? words.slice(1) : words;
+    const text = fits(field, 'input') ? collapseLineBreakRuns(apart, true) : apart;
+    if (!text) return {};
+    if (useCdp) return { cdp: { kind: 'insertText', text, dictate: true, had } };
+    enterText(field, text);
+    await new Promise((resolve) => setTimeout(resolve, SETTLES_MS));
+    const has = beforeCursor(field);
+    if (has === had) return refused('this box did not take the words');
+    const added = 'value' in field ? has.slice(had.length) : text;
+    dictated.push({ field, has, letters: [...added].length });
+    return {};
+  }
+
+  globalThis.vlive.finishCdpDictate = (had, text) => {
+    const field = focused() ?? document.body;
+    const has = beforeCursor(field);
+    if (has === had) return refused('this box did not take the words');
+    const added = 'value' in field ? has.slice(had.length) : text;
+    dictated.push({ field, has, letters: [...added].length });
+    return {};
+  };
+  globalThis.vlive.applyNativeValue = (element, value, inputType) => applyNativeValue(element, value, inputType);
+
+  function unsay() {
+    const { field, has, letters } = dictated.at(-1) ?? {};
+    if (!field || field !== focused() || beforeCursor(field) !== has) return refused('the last words are not before the cursor any more');
+    dictated.pop();
+    for (let left = letters; left > 0; left -= 1) getSelection().modify('extend', 'backward', 'character');
+    enterText(field, '');
+    return {};
+  }
+
+  function beforeCursor(field) {
+    const selection = getSelection();
+    const goBehind = () => (String(selection) || !selection.isCollapsed) && selection.modify('move', 'forward', 'character');
+    goBehind();
+    if ('value' in field) return field.value.slice(0, field.selectionEnd ?? undefined);
+    selection.modify('extend', 'backward', 'documentboundary');
+    const text = String(selection);
+    goBehind();
+    return text;
+  }
+
+  function isSearchTrigger(element) {
+    if (!element || element.nodeType !== 1) return false;
+    if (element.closest?.('[role=search], search')) return true;
+    const href = String(element.getAttribute?.('href') ?? '').toLowerCase();
+    const id = String(element.getAttribute?.('id') ?? element.id ?? '').toLowerCase();
+    const cls = String(element.getAttribute?.('class') ?? element.className ?? '').toLowerCase();
+    return splitAsciiTokens(`${href} ${id} ${cls}`).includes('search');
+  }
+  function noField({ element, kind, opens }) {
+    if (opens) return 'it has to be pressed first, then it shows what can be chosen';
+    return isSearchTrigger(element) ? 'it has to be pressed first, then it shows where to type' : `nobody can type into a ${kind}`;
+  }
+
+  function type(one, text, useCdp = false) {
+    const { kind, element } = one;
+    if (kind === 'cell') return writeCell(one, text);
+    if (SELECT_KINDS.has(kind)) return choose(element, text);
+    if (kind === 'slider') return fill(element, String(parseFloat(text.replace(',', '.'))), `this slider takes a number from ${element.min || 0} to ${element.max || 100}`);
+    if (kind === 'date field') return fill(element, dayIn(text), 'a date field takes month/day/year, like 01/31/2000');
+    if (kind === 'time field') return fill(element, timeIn(text), 'a time field takes a time like 09:05 AM');
+    if (!hasFieldKind(kind)) return refused(noField(one));
+    if (element.readOnly) return refused("it can't be typed in");
+    if (element.type in LIKE) return fill(element, text.trim(), `it takes a text like ${LIKE[element.type]}`);
+    return write(element, text, useCdp);
+  }
+
+  // In a field these keys do what they do for a person. Anywhere else it is up to the page whether they do something.
+  function key(name, useCdp = false) {
+    const known = KEYS.find((one) => one.toLowerCase() === String(name).trim().toLowerCase());
+    if (!known) return refused('there is no such key');
+    const element = focused() ?? document.body;
+    if (isPersonal(element) && known !== 'Escape' && known !== 'Tab') return refused(ONLY_A_PERSON);
+    if (useCdp) {
+      if (known === 'Escape') globalThis.__vliveAgentEscapeAt = Date.now();
+      return { cdp: { kind: 'key', key: known } };
+    }
+    const { goesOn, release } = press(element, known);
+    if (goesOn && known in DELETES) document.execCommand?.(DELETES[known]);
+    if (goesOn && known === 'Enter') {
+      const button = element.form?.querySelector('button:not([type]), [type=submit], [type=image]');
+      if (fits(element, '[type=button], [type=reset], [type=submit], [type=image]')) {
+        if (click(element).refused) {
+          element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, detail: 1 }));
+        }
+      } else if (!fits(element, 'input')) document.execCommand?.('insertLineBreak');
+      else if (!button?.disabled) element.form?.requestSubmit?.(button);
+    }
+    release();
+    return {};
+  }
+
+  function areaFor(element, dy) {
+    const canMove = (box) => (dy > 0 ? box.scrollTop + box.clientHeight < box.scrollHeight - 1 : box.scrollTop > 0);
+    const page = document.scrollingElement;
+    for (let box = element; box && box !== page; box = box.parentElement) if (isScrolled(box) && canMove(box)) return box;
+    if (canMove(page)) return page;
+    const size = ({ clientWidth, clientHeight }) => clientWidth * clientHeight;
+    const boxes = [...document.querySelectorAll('*')].filter((box) => isScrolled(box) && canMove(box) && placeOf(box)?.out === '');
+    return boxes.sort((a, b) => size(b) - size(a))[0] ?? page;
+  }
+
+  function scroll(element, dy) {
+    const area = areaFor(element, dy);
+    const far = Math.min((Math.abs(dy) * innerHeight) / VIEW, MOST_OF_VIEW * area.clientHeight);
+    area.scrollBy({ top: Math.sign(dy) * far, behavior: 'instant' });
+    return {};
+  }
+
+  function carryOut(step, one) {
+    const useCdp = step.__cdp === true;
+    switch (step.do) {
+      case 'click':
+        if (!one && Number.isFinite(step.x) && Number.isFinite(step.y)) return clickAt(step.x, step.y, undefined, 1, useCdp);
+        if (SELECT_KINDS.has(one.kind)) return refused(`a click doesn't choose anything in a ${one.kind}. Use "type" with the option as the text`);
+        if (one.kind === 'slider') return refused(ONLY_A_NUMBER);
+        if (!one.isBack) return click(shownBy(one.element), one, useCdp);
+        history.back();
+        return {};
+      case 'type':
+        return type(one, step.text, useCdp);
+      case 'key':
+        return keyStep(step.key, useCdp);
+      case 'dictate':
+        return dictate(step.text, useCdp);
+      case 'unsay':
+        return unsay();
+      case 'drag':
+        return dragStep(step, one, useCdp);
+      case 'zoom':
+        return zoomStep(step, one);
+      default:
+        return one?.kind === 'slider' ? refused(ONLY_A_NUMBER) : scroll(one?.element, step.dy);
+    }
+  }
+
+  const AGENT_ESCAPE_GUARD_MS = 250;
+  // Escape in the tab stops the model, but only a real press on the key (never an agent-issued CDP Escape).
+  function stop({ key: name, isTrusted }) {
+    if (name !== 'Escape' || !isTrusted) return;
+    const agentAt = Number(globalThis.__vliveAgentEscapeAt ?? 0);
+    if (agentAt > 0) {
+      const age = Date.now() - agentAt;
+      if (age >= -50 && age <= AGENT_ESCAPE_GUARD_MS) {
+        globalThis.__vliveAgentEscapeAt = 0;
+        return;
+      }
+    }
+    globalThis.chrome?.runtime?.sendMessage?.('stop')?.catch?.(() => {});
+  }
+  if (globalThis.chrome?.runtime?.id || typeof globalThis.chrome?.runtime?.sendMessage === 'function') {
+    addEventListener('keydown', stop, true);
+  }
+
+  const NOTICE_SELECTOR = '[role=status], [role=alert], [aria-live], dialog[open], output';
+  const NOTICE_NEG_TOKENS = new Set(['not', 'no', 'never', 'cannot', 'couldnt', 'cant', 'unable', 'non', 'pas', 'nicht', 'kein', 'keine']);
+  const NOTICE_ERR_TOKENS = new Set(['error', 'invalid', 'failed', 'failure', 'denied', 'rejected', 'pudo', 'fallo', 'erreur', 'echec', 'fehler']);
+  const NOTICE_ACK_TOKENS = new Set(['sent', 'saved', 'submitted', 'confirmed', 'received', 'created', 'completed']);
+  const NOTICE_ERR_CJK = ['失败', '未送达', '未能', '不能', '错误', 'エラー', 'できません', '실패'];
+  const NOTICE_ACK_CJK = ['已发送', '已提交', '已保存', '送信しました', '전송되었습니다'];
+  function noticeElementsFrom(node, out) {
+    if (!node) return;
+    const el = node.nodeType === 1 ? node : parentOf(node);
+    if (!el || el.nodeType !== 1) return;
+    if (el.matches?.(NOTICE_SELECTOR)) out.add(el);
+    else {
+      const ancestor = el.closest?.(NOTICE_SELECTOR);
+      if (ancestor) out.add(ancestor);
+    }
+    for (const child of el.querySelectorAll?.(NOTICE_SELECTOR) ?? []) out.add(child);
+  }
+  function countAsyncResources() {
+    const entries = typeof performance?.getEntriesByType === 'function' ? performance.getEntriesByType('resource') : [];
+    let count = 0;
+    for (const e of entries ?? []) {
+      const t = String(e?.initiatorType ?? '').toLowerCase();
+      if (t === 'fetch' || t === 'xmlhttprequest') count += 1;
+    }
+    return count;
+  }
+  function isNodeInForm(form, node) {
+    if (!form || !node) return false;
+    for (let cur = node.nodeType === 1 ? node : parentOf(node); cur; cur = parentOf(cur)) {
+      if (cur === form) return true;
+    }
+    return false;
+  }
+  function formatActNotice(el, now, actedForm = null) {
+    const text = splitWhitespace(el.innerText ?? el.textContent ?? '').join(' ').slice(0, 200);
+    if (!text) return null;
+    const rawRole = String(el.getAttribute?.('role') ?? '').toLowerCase();
+    const role = rawRole || (el.tagName === 'DIALOG' ? 'dialog' : el.tagName === 'OUTPUT' ? 'status' : 'live');
+    const scope = el.closest?.('form') ? 'form' : el.closest?.('dialog, [role=dialog]') ? 'dialog' : 'page';
+    const inActedForm = isNodeInForm(actedForm, el);
+    const toks = splitAsciiTokens(text);
+    const hasNeg = toks.some((t) => NOTICE_NEG_TOKENS.has(t));
+    const hasErr =
+      role === 'alert' ||
+      toks.some((t) => NOTICE_ERR_TOKENS.has(t)) ||
+      NOTICE_ERR_CJK.some((c) => text.includes(c)) ||
+      (hasNeg && toks.some((t) => NOTICE_ACK_TOKENS.has(t)));
+    const hasAck = !hasErr && !hasNeg && (toks.some((t) => NOTICE_ACK_TOKENS.has(t)) || NOTICE_ACK_CJK.some((c) => text.includes(c)));
+    const kind = hasErr ? 'error' : hasAck ? 'ack' : 'info';
+    return { scope, role, kind, text, inActedForm, timing: 'during_act', observedAt: now };
+  }
+  function resolveSubmitContext(step, one, freeTarget = null) {
+    const el = one?.element ?? freeTarget ?? (step?.do === 'key' ? focused() : null);
+    if (!el || el.nodeType !== 1) return { step, actedEl: null, actedForm: null, isSubmitTrigger: false };
+    const actedForm = 'form' in el && el.form?.nodeType === 1 ? el.form : el.closest?.('form') ?? null;
+    if (!actedForm) return { step, actedEl: el, actedForm: null, isSubmitTrigger: false };
+    let isSubmitTrigger = false;
+    if (step?.do === 'click') {
+      const rawType = String(el.getAttribute?.('type') ?? el.type ?? '').toLowerCase();
+      const isDisclosure = Boolean(
+        el.getAttribute?.('aria-expanded') || (el.getAttribute?.('aria-haspopup') && el.getAttribute?.('aria-haspopup') !== 'false'),
+      );
+      if (!isDisclosure && el.tagName === 'BUTTON' && rawType !== 'button' && rawType !== 'reset') isSubmitTrigger = true;
+      else if (el.tagName === 'INPUT' && (rawType === 'submit' || rawType === 'image')) isSubmitTrigger = true;
+    } else if (step?.do === 'key' && String(step.key ?? '').trim().toLowerCase() === 'enter') {
+      if (!fits(el, 'textarea, [type=button], [type=reset]') && one?.enter !== 'shows') isSubmitTrigger = true;
+    } else if (step?.do === 'type' && fits(el, 'input') && hasTrailingLineBreak(step.text) && one?.enter !== 'shows') {
+      isSubmitTrigger = true;
+    }
+    return { step, actedEl: el, actedForm, isSubmitTrigger };
+  }
+  async function withActNoticeObserver(run, submitCtx = {}) {
+    const rootBody = typeof document !== 'undefined' ? document.body : null;
+    const actedForm = submitCtx.actedForm?.nodeType === 1 ? submitCtx.actedForm : null;
+    const actedFormId = actedForm ? idOf(actedForm) : 0;
+    globalThis.vlive.__lastActedForm = actedForm;
+    const preResourceCount = countAsyncResources();
+    const submitEvents = [];
+    const clickEvents = [];
+    const keydownEvents = [];
+    const invalidTargets = new Set();
+    const onSubmit = (ev) => {
+      if (ev && actedForm && ev.target === actedForm) submitEvents.push(ev);
+    };
+    const onClick = (ev) => {
+      if (!ev) return;
+      if (!submitCtx.actedEl || ev.target === submitCtx.actedEl || isNodeInForm(submitCtx.actedEl, ev.target)) clickEvents.push(ev);
+    };
+    const onKeydown = (ev) => { if (ev) keydownEvents.push(ev); };
+    const onInvalid = (ev) => {
+      if (ev?.target && actedForm && (ev.target.form === actedForm || isNodeInForm(actedForm, ev.target))) {
+        invalidTargets.add(ev.target);
+      }
+    };
+    const eventRoot =
+      typeof document?.addEventListener === 'function'
+        ? document
+        : typeof document?.documentElement?.addEventListener === 'function'
+          ? document.documentElement
+          : rootBody;
+    const useCapture = eventRoot === document;
+    eventRoot?.addEventListener?.('submit', onSubmit, useCapture);
+    eventRoot?.addEventListener?.('click', onClick, useCapture);
+    eventRoot?.addEventListener?.('keydown', onKeydown, useCapture);
+    eventRoot?.addEventListener?.('invalid', onInvalid, useCapture);
+    const formFields = !useCapture && actedForm?.elements ? [...actedForm.elements] : [];
+    for (const f of formFields) f?.addEventListener?.('invalid', onInvalid);
+
+    const preTexts = new Set();
+    for (const existing of rootBody?.querySelectorAll?.(NOTICE_SELECTOR) ?? []) {
+      const t = splitWhitespace(existing.innerText ?? existing.textContent ?? '').join(' ');
+      if (t) preTexts.add(t);
+    }
+    const touched = new Set();
+    const onRecords = (records) => {
+      for (const rec of records ?? []) {
+        noticeElementsFrom(rec.target, touched);
+        for (const added of rec.addedNodes ?? []) noticeElementsFrom(added, touched);
+      }
+    };
+    const observer = typeof MutationObserver === 'function' && rootBody ? new MutationObserver(onRecords) : null;
+    const observing = Boolean(observer && typeof observer.observe === 'function');
+    if (observing) {
+      observer.observe(rootBody, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['open', 'hidden', 'aria-hidden', 'role', 'aria-live', 'class'],
+      });
+    }
+    let res;
+    try {
+      res = await run();
+    } finally {
+      if (observing) {
+        onRecords(observer.takeRecords?.() ?? []);
+        observer.disconnect?.();
+      }
+      eventRoot?.removeEventListener?.('submit', onSubmit, useCapture);
+      eventRoot?.removeEventListener?.('click', onClick, useCapture);
+      eventRoot?.removeEventListener?.('keydown', onKeydown, useCapture);
+      eventRoot?.removeEventListener?.('invalid', onInvalid, useCapture);
+      for (const f of formFields) f?.removeEventListener?.('invalid', onInvalid);
+    }
+    const now = Date.now();
+    const notices = [];
+    const seen = new Set();
+    for (const el of touched) {
+      const item = formatActNotice(el, now, actedForm);
+      if (!item || preTexts.has(item.text) || seen.has(item.text)) continue;
+      seen.add(item.text);
+      notices.push(item);
+      if (notices.length >= 6) break;
+    }
+    const asyncRequestCount = Math.max(0, countAsyncResources() - preResourceCount);
+    const nativeSubmitted = submitEvents.some((ev) => !ev.defaultPrevented);
+    const submitAttempted = Boolean(actedForm && (submitEvents.length > 0 || submitCtx.isSubmitTrigger || invalidTargets.size > 0));
+    if (submitAttempted && actedForm) {
+      try {
+        for (const el of actedForm.querySelectorAll?.('[aria-invalid="true"]') ?? []) invalidTargets.add(el);
+      } catch {}
+      try {
+        for (const el of actedForm.querySelectorAll?.(':invalid') ?? []) invalidTargets.add(el);
+      } catch {}
+      for (const f of actedForm.elements ?? []) {
+        if ((typeof f?.checkValidity === 'function' && !f.checkValidity()) || f?.validity?.valid === false) invalidTargets.add(f);
+      }
+    }
+    const invalidCount = invalidTargets.size;
+    const keyEnterCancelled = Boolean(
+      submitCtx.isSubmitTrigger &&
+        submitCtx.step?.do === 'key' &&
+        keydownEvents.some((ev) => String(ev.key ?? '').toLowerCase() === 'enter' && ev.defaultPrevented),
+    );
+    const clickCancelled = Boolean(submitCtx.isSubmitTrigger && submitEvents.length === 0 && clickEvents.some((ev) => ev.defaultPrevented));
+    const submitEventCancelled = Boolean(submitEvents.length > 0 && !nativeSubmitted);
+    const submitCancelled = Boolean(submitAttempted && !nativeSubmitted && (submitEventCancelled || clickCancelled || keyEnterCancelled));
+    const formSubmitted = Boolean(nativeSubmitted && invalidCount === 0);
+    globalThis.vlive.lastActNotices = notices;
+    return { res, notices, telemetry: { actedFormId, asyncRequestCount, submitAttempted, formSubmitted, submitCancelled, invalidCount } };
+  }
+  globalThis.vlive.takeActNotices = () => [...(globalThis.vlive.lastActNotices ?? [])];
+
+  return async (step) => {
+    // A busy page gets to a step only later, and by then the person may have said stop.
+    if (Date.now() > step.until) return refused('the page was busy');
+    const useCdp = step.__cdp === true;
+    const one = thing(step.on);
+    const isPress = step.do === 'click' || step.do === 'type';
+    const isFreePoint = step.do === 'click' && !one && !step.on && Number.isFinite(step.x) && Number.isFinite(step.y) && (isPoint?.() || isMapped?.());
+    if (!one && step.on) return refused('that is not on the page now');
+    if (!one && isPress && !isFreePoint) return refused('a step on a website needs a thing from the list');
+    if (isFreePoint) {
+      if (step.x < 0 || step.y < 0 || step.x > innerWidth || step.y > innerHeight) return refused('that place is outside the window');
+      const target = topAt(step.x, step.y);
+      if (target && isPersonal(target)) return refused(ONLY_A_PERSON);
+      before();
+      const { res: freeOut, notices, telemetry } = await withActNoticeObserver(
+        () => clickAt(step.x, step.y, undefined, 1, useCdp),
+        resolveSubmitContext(step, null, target),
+      );
+      if (freeOut?.refused) return freeOut;
+      const { cdp } = freeOut ?? {};
+      return {
+        page: performance.timeOrigin,
+        first: '',
+        on: target && idOf(target),
+        dy: 0,
+        isSearch: false,
+        ...(notices.length ? { notices } : {}),
+        ...(telemetry.actedFormId ? { actedFormId: telemetry.actedFormId } : {}),
+        ...(telemetry.asyncRequestCount > 0 ? { asyncRequestCount: telemetry.asyncRequestCount } : {}),
+        ...(telemetry.submitAttempted
+          ? {
+              submitAttempted: true,
+              formSubmitted: telemetry.formSubmitted,
+              submitCancelled: telemetry.submitCancelled,
+              invalidCount: telemetry.invalidCount,
+            }
+          : telemetry.invalidCount > 0
+            ? { invalidCount: telemetry.invalidCount }
+            : {}),
+        ...(useCdp ? (cdp ? { cdp } : { cdpHandled: true }) : {}),
+      };
+    }
+    if (one?.kind === 'scroll area' && isPress) return refused('a scroll area can only be scrolled');
+    if (isPress && isOff(one.element)) return refused('it is switched off');
+    if (isPress && one.kind !== 'link' && (isChallengeLabel(one.name) || (!isPersonal(one.element) && isChallengeElement(one.element)))) {
+      return refused('this checks whether a person is there, so only the person can answer it');
+    }
+    let first = '';
+    if (one?.out && isPress) {
+      one.element.scrollIntoView({ block: 'center', behavior: 'instant' });
+      first = `scrolled ${one.out === 'below' ? 'down' : 'up'} to it, then `;
+    }
+    if (isPress && !one.element.isConnected) return refused('it is no longer on the page');
+    if (one ? isPress && !isAsListed(one) : step.do === 'key' && !isCursorThere()) return refused('the page has changed since you looked');
+    if (isPress && !one.isBack && one.kind !== 'cell' && one.kind !== 'drawing' && placeOf(shownBy(one.element))?.out !== '') return refused('something else lies over it now');
+    before();
+    const { res: actOut, notices, telemetry } = await withActNoticeObserver(
+      () => carryOut(step, one),
+      resolveSubmitContext(step, one),
+    );
+    if (actOut?.refused) return actOut;
+    const { cdp } = actOut ?? {};
+    return {
+      page: performance.timeOrigin,
+      first,
+      on: one && idOf(one.element),
+      dy: step.do === 'scroll' ? step.dy : 0,
+      isSearch: step.do === 'type' && one.enter === 'shows',
+      ...(notices.length ? { notices } : {}),
+      ...(telemetry.submitAttempted
+        ? {
+            submitAttempted: true,
+            formSubmitted: telemetry.formSubmitted,
+            submitCancelled: telemetry.submitCancelled,
+            invalidCount: telemetry.invalidCount,
+          }
+        : telemetry.invalidCount > 0
+          ? { invalidCount: telemetry.invalidCount }
+          : {}),
+      ...(useCdp ? (cdp ? { cdp } : { cdpHandled: true }) : {}),
+    };
+  };
+})();
