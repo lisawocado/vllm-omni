@@ -6,12 +6,8 @@ import { registerGraphHook } from '../../lib/records.mjs';
 import * as textNs from '../../lib/text.mjs';
 import { asPermissions, asValueConstraint, checkControlSatisfiesConstraint, matchControlsForConstraint } from '../../models/contracts.mjs';
 import { TURN_INTENT_SCHEMA } from '../../models/fast_asr.mjs';
-import {
-  evaluateIntentConstraints, evaluateTypedConstraint, normalizeAuthorizedCommit,
-  normalizeTypedConstraint, normalizeTypedReference, TYPED_CONSTRAINT_OPERATORS, TYPED_OP_SET,
-} from './intent_constraints.mjs';
+import { evaluateIntentConstraints, evaluateTypedConstraint, normalizeAuthorizedCommit, normalizeTypedConstraint, normalizeTypedReference, TYPED_CONSTRAINT_OPERATORS, TYPED_OP_SET } from './intent_constraints.mjs';
 import { bare, DELETES, DELETING, isBigWord, wantsCommit } from './words.mjs';
-
 export { evaluateIntentConstraints, evaluateTypedConstraint, normalizeAuthorizedCommit, normalizeTypedConstraint, normalizeTypedReference, TURN_INTENT_SCHEMA, TYPED_CONSTRAINT_OPERATORS };
 const { containsTokenSequence, normalizeTokens } = textNs;
 export const EXTENDED_TURN_INTENT_SCHEMA = Object.freeze({ type: 'object', additionalProperties: false, required: [...TURN_INTENT_SCHEMA.required, 'utterance', 'language', 'references', 'constraints'], properties: { ...TURN_INTENT_SCHEMA.properties, utterance: { type: 'string' }, language: { type: 'string' }, references: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['refId', 'kind', 'scope', 'hint'], properties: { refId: { type: 'string' }, kind: { type: 'string' }, scope: { type: 'string' }, hint: { type: 'string' } } } }, constraints: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'operator', 'refId', 'field', 'value', 'scope', 'negated'], properties: { id: { type: 'string' }, operator: { type: 'string', enum: [...TYPED_CONSTRAINT_OPERATORS] }, refId: { type: 'string' }, field: { type: 'string' }, value: { type: ['string', 'number', 'boolean'] }, scope: { type: 'string' }, negated: { type: 'boolean' } } } } } });
@@ -427,3 +423,22 @@ registerGraphHook('enrichIntent', (spec, priorPermissions) => {
   }
   return out;
 });
+const GAME_NUM_WORDS = new Map(Object.entries({ a: 1, an: 1, single: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, hundred: 100 }));
+const [G_SCORE_W, G_ROUND_W, G_MOVE_W, G_FILL_W] = [new Set(['score', 'points', 'point', 'pts', 'tile']), new Set(['round', 'rounds', 'match', 'matches', 'hand', 'hands', 'level', 'levels']), new Set(['move', 'moves', 'turn', 'turns']), new Set(['of', 'to', 'at', 'least', 'over', 'above', 'is', 'eq', 'gte'])];
+const [gameNumOf, cjkNumBefore] = [(t) => (GAME_NUM_WORDS.has(t) ? GAME_NUM_WORDS.get(t) : (textNs.extractNumbers(t).length === 1 && textNs.extractNumbers(t)[0] >= 1 ? textNs.extractNumbers(t)[0] : null)), (s, i) => { let [k, d] = [i - 1, '']; while (k >= 0 && s[k] >= '0' && s[k] <= '9') { d = s[k] + d; k -= 1; } return d ? Number(d) : (s[i - 1] === '十' ? 10 : (ZH_DIGITS[s[i - 1]] ?? null)); }];
+export function extractGameplayGoalTarget(intentOrJob) {
+  const [src, out] = [typeof intentOrJob === 'string' ? { rawUtterance: intentOrJob } : (intentOrJob ?? {}), [null, null, null, false]];
+  const ti = parseTurnIntent(src.turnIntent ?? src.intentIr?.turnIntent ?? (src.turn_act ? src : null));
+  for (const p of [...(ti?.requirements ?? []), ...(Array.isArray(src.requirements) ? src.requirements : []), src.rawUtterance, src.utterance, ti?.utterance, src.asSaid, src.typed, src.written, src.inEnglish].map(trimUtterance).filter(Boolean)) {
+    const [toks, joined] = [normalizeTokens(p), ` ${normalizeTokens(p).join(' ')} `];
+    for (let i = 0; i < toks.length; i += 1) {
+      if (G_SCORE_W.has(toks[i])) { for (let j = i + 1; j <= Math.min(toks.length - 1, i + 3); j += 1) { const n = gameNumOf(toks[j]); if (n) { out[0] ??= n; break; } if (!G_FILL_W.has(toks[j])) break; } out[0] ??= gameNumOf(toks[i - 1] ?? ''); }
+      else if ((toks[i] === 'reach' || toks[i] === 'hit') && (gameNumOf(toks[i + 1] ?? '') ?? 0) >= 16 && !G_ROUND_W.has(toks[i + 2]) && !G_MOVE_W.has(toks[i + 2])) out[0] ??= gameNumOf(toks[i + 1]);
+      if (G_ROUND_W.has(toks[i])) out[1] ??= gameNumOf(toks[i - 1] ?? '') ?? gameNumOf(toks[i - 2] ?? '') ?? gameNumOf(toks[i + 1] ?? '');
+      if (G_MOVE_W.has(toks[i])) out[2] ??= gameNumOf(toks[i - 1] ?? '') ?? gameNumOf(toks[i - 2] ?? '') ?? gameNumOf(toks[i - 3] ?? '');
+    }
+    for (let i = 1; i < p.length; i += 1) if ('局把轮'.includes(p[i])) out[1] ??= cjkNumBefore(p, i); else if (p[i] === '分' && ['到', '分', '达'].some((w) => p.slice(0, i).includes(w))) out[0] ??= cjkNumBefore(p, i);
+    if (!wantsCommit(p, '') && (joined === ' play ' || [' start game ', ' new game ', ' restart game ', ' resume game ', ' play game '].some((c) => joined.includes(c)) || p.includes('开始游戏') || p.includes('新游戏') || (toks.includes('play') && (out[0] !== null || out[1] !== null || out[2] !== null)))) out[3] = true;
+  }
+  return out[0] !== null || out[1] !== null || out[2] !== null || out[3] ? Object.freeze({ targetScore: out[0], targetRounds: out[1], targetMoves: out[2], isGameStart: out[3], goalKind: 'filter_or_view', isCommit: false }) : null;
+}

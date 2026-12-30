@@ -233,7 +233,94 @@ function extractResultTransition(resRaw) {
   return low.includes('is open now') ? { kind: 'set', value: 'open' } : low.includes('is closed now') ? { kind: 'set', value: 'closed' } : null;
 }
 
+const hasLongDigitRun = (s) => {
+  let run = 0;
+  for (const ch of String(s ?? '')) { run = ch >= '0' && ch <= '9' ? run + 1 : 0; if (run >= 8) return true; }
+  return false;
+};
+
+function cleanGameplayHud(items = []) {
+  const out = [];
+  for (const raw of Array.isArray(items) ? items : []) {
+    const txt = safeText(raw, 36);
+    if (!txt || txt.includes('@') || hasLongDigitRun(txt) || isSensitiveControl({ name: txt })) continue;
+    if (!out.includes(txt)) out.push(txt);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
+function summarizeGameMoveLabel(saidRaw = '') {
+  const said = String(saidRaw ?? '').trim();
+  const low = said.toLowerCase();
+  if (low.startsWith('press ')) return `key ${safeText(said.slice(6), 16)}`;
+  if (low.startsWith('click ')) return `click ${safeText(parseControlSpec(said.slice(6)).label, 16)}`;
+  if (low.startsWith('drag ')) return 'drag';
+  return safeText(said || 'move', 18);
+}
+
+export function formatGameplayLedgerSummary(job, controlsOrObs = []) {
+  const gp = job?.gameplay;
+  if (!gp || typeof gp.isActive !== 'function') return '';
+  const obs = controlsOrObs?.recordType === 'observation' ? controlsOrObs : null;
+  const argCtrls = obs ? (obs.controls ?? []) : (Array.isArray(controlsOrObs) ? controlsOrObs : []);
+  const controls = argCtrls.length ? argCtrls : (job?.controls ?? job?.executionGraph?.latestObservation?.()?.controls ?? []);
+  const sample = controlsOrObs?.sample ?? job?.gameSample ?? (job?.gameState?.active === true ? { active: true } : null);
+  if (!gp.isActive(controls, sample)) return '';
+
+  const since = Math.max(0, Number(job?.turnSince ?? job?.since ?? 0) || 0);
+  const rawPast = Array.isArray(job?.past) ? job.past : (Array.isArray(job) ? job : []);
+  const turnMoves = rawPast.slice(since).filter(isMutatingTurnStep);
+  const counts = new Map();
+  let movesTaken = turnMoves.length;
+  for (const step of turnMoves) {
+    const label = summarizeGameMoveLabel(step.said);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  if (movesTaken === 0) {
+    const graph = resolveGraph(job);
+    if (graph) {
+      for (const dec of graph.decisions()) {
+        const actionKind = String(dec.operation?.actionKind || dec.operation?.step?.do || 'unknown');
+        if (dec.verdict !== 'authorized' || NON_MUTATING_OPS.has(actionKind)) continue;
+        const ev = deriveBoundedOperationEvidence(graph, dec.operationId);
+        if (!ev.dispatches.length || ev.receipt?.status !== 'ok' || ev.receipt?.stateDelta?.changed === false) continue;
+        movesTaken += 1;
+        const step = dec.operation?.step ?? {};
+        const label = actionKind === 'key' ? `key ${safeText(step.key ?? 'Enter', 16)}` : safeText(actionKind, 14);
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+      }
+    }
+  }
+
+  const gs = job?.gameState ?? gp?.gameState ?? null;
+  const hud = cleanGameplayHud(gs?.hud ?? sample?.gameHud ?? controls.find((c) => c?.n === 0)?.gameHud ?? []);
+  const blocked = (Array.isArray(gs?.blockedOnCurrentState) ? gs.blockedOnCurrentState : [])
+    .map((b) => safeText(b, 24)).filter(Boolean).slice(0, 4);
+  if (movesTaken < 1 && !hud.length && !blocked.length) return '';
+
+  const topMoves = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([label, n]) => (n > 1 ? `${label} x${n}` : label));
+  const parts = [`gameplay moves=${movesTaken}${topMoves.length ? ` [${topMoves.join(', ')}]` : ''}`];
+  if (hud.length) parts.push(`hud=${hud.join(', ')}`);
+  if (blocked.length) parts.push(`blocked=${blocked.join(',')}`);
+  return `Turn ledger: ${parts.join(' | ')}`;
+}
+
 export function buildTurnStateLedger(pastOrGraph = [], controlsOrObs = [], explicitSince = undefined, opts = {}) {
+  const gameJob = pastOrGraph?.gameplay ? pastOrGraph : (opts?.job?.gameplay ? opts.job : null);
+  if (gameJob) {
+    const sinceIdx = Math.max(0, Number(explicitSince ?? gameJob.turnSince ?? gameJob.since ?? 0) || 0);
+    const srcPast = Array.isArray(gameJob.past) ? gameJob.past : (Array.isArray(gameJob) ? gameJob : []);
+    const moveCount = srcPast.slice(sinceIdx).filter(isMutatingTurnStep).length;
+    if (moveCount >= 2) {
+      const scopedJob = explicitSince !== undefined ? Object.assign(Object.create(gameJob), { turnSince: sinceIdx }) : gameJob;
+      const summary = formatGameplayLedgerSummary(scopedJob, controlsOrObs);
+      if (summary) return summary;
+    }
+  }
   const graph = resolveGraph(pastOrGraph, opts);
   if (graph) {
     const sinceNum = Number(explicitSince ?? pastOrGraph?.turnSince ?? 0) || 0;
