@@ -267,6 +267,9 @@ export function createObservationRecord(spec = {}, frameStore = null) {
   return Object.freeze({
     recordType: 'observation', obsId, envInstanceId, surfaceKey, docGeneration, revision: Number(spec.revision ?? 0),
     coverage, frame, controls, formState, ...(spec.envCaps && { envCaps: deepCloneFreeze(spec.envCaps) }),
+    ...(spec.gameSurfaceActive && { gameSurfaceActive: true }),
+    ...(spec.gameplayStateSig && { gameplayStateSig: String(spec.gameplayStateSig) }),
+    ...(spec.gameTempo && { gameTempo: String(spec.gameTempo) }),
     notices: freezeList((spec.notices ?? []).map((n, i) => normalizeNotice(n, i, now))),
     pageTitle: String(spec.pageTitle ?? pageNode?.name ?? ''), url: String(spec.url ?? ''), capturedAt: now,
   });

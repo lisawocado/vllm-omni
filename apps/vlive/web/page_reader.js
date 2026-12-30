@@ -2224,24 +2224,32 @@ globalThis.vlive ??= (() => {
     const target = element.getRootNode?.()?.getElementById?.(targetId) ?? document.getElementById?.(targetId);
     return Boolean(target && !isShown(target));
   }
-  function onlyShows(element, name) {
+  function hasCurrencyOrPurchaseCue(words) {
+    const joined = words.join(' ');
+    if ([...joined].some((ch) => '$€£¥₹₩＄￥'.includes(ch))) return true;
+    const toks = splitIdentTokens(joined.toLowerCase());
+    return toks.some((t) => t === 'buy' || t === 'subscribe' || t === 'purchase' || t === 'pay' || t === 'checkout');
+  }
+  function onlyShows(element, name, one = null) {
     if (elementActsByStructure(element)) return false;
     const words = [name, clean(element.ariaLabel ?? attrOf(element, 'aria-label')), attrOf(element, 'title')].filter(Boolean);
     if (isLeading(element)) return !words.some(linkActs);
     if (fits(element, PARTS)) return true;
-    if (words.some(isActing)) return false;
+    if (words.some(isActing) || (isGamePlayEnabled && hasCurrencyOrPurchaseCue(words))) return false;
+    if (isGamePlayEnabled && one?.cell?.grid?.isGameBoard && !element.form) return true;
     if (element.form && SUBMIT_INPUT_TYPES.has(String(element.type ?? '').toLowerCase())) {
       return isSearch(element.form) && String(element.formMethod || attrOf(element, 'formmethod')).toLowerCase() !== 'post';
     }
     return fits(element, OPENS) || controlsCollapsedTarget(element) || isNumericOrTimeChoice(name) || matchesShowsLabel(name);
   }
   // What job_check.mjs has to know. A box in a form does nothing before the form is sent, but Enter in it sends the form.
-  function guardOf({ element, kind, isBack }, name) {
+  function guardOf(one, name) {
+    const { element, kind, isBack } = one;
     if (kind === 'drawing' || kind === 'cell') return { asks: false };
     if (hasFieldKind(kind)) return { enter: (element.form ? isSearch(element.form) : isForSearch(element)) ? 'shows' : 'asks' };
     const enter = isField(kind) && element.form && fits(element, 'input') ? { enter: isSearch(element.form) ? 'shows' : 'asks' } : {};
     if (CHOICE_BOX_KINDS.has(kind)) return { asks: !element.form && (fits(element, '[role=switch]') || isActing(name)), ...enter };
-    return isField(kind) || kind === 'scroll area' ? enter : { asks: !isBack && !onlyShows(element, name) };
+    return isField(kind) || kind === 'scroll area' ? enter : { asks: !isBack && !onlyShows(element, name, one) };
   }
   // The model needs seconds for its answer, and the page doesn't wait.
   function isAsListed(one) {

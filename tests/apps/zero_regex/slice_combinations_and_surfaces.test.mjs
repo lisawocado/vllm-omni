@@ -80,8 +80,14 @@ test('Static hygiene, line caps, 4-layer acyclic rule, model-agnostic runtime, a
   const report = auditZeroRegex(ROOT);
   assert.equal(report.ok && report.totals.allJsSites === 0, true, 'Entire repo must maintain 0 regex sites');
   const limits = [
+    ['apps/vlive/web/lib/luma.mjs', 150], ['apps/vlive/web/lib/game_keys.mjs', 150],
+    ['apps/vlive/web/lib/intent_cues.mjs', 100], ['apps/vlive/web/lib/surface_driver.mjs', 250],
+    ['apps/vlive/web/runtime/duplex_guard.mjs', 150], ['apps/vlive/web/runtime/listening.mjs', 250],
     ['apps/vlive/web/runtime/session.mjs', 440], ['apps/vlive/web/runtime/live_loop.mjs', 445],
-    ['apps/vlive/web/models/minicpm_o.mjs', 150], ['apps/vlive/web/models/drag.mjs', 250],
+    ['apps/vlive/web/models/minicpm_o.mjs', 150], ['apps/vlive/web/models/drag.mjs', 250], ['apps/vlive/web/models/gameplay_codec.mjs', 250],
+    ['apps/vlive/web/tasks/job/game_input_cdp.mjs', 200], ['apps/vlive/web/tasks/job/gameplay.mjs', 350],
+    ['apps/vlive/web/tasks/job/loop_prompt.mjs', 150], ['apps/vlive/web/tasks/job/loop.mjs', 445],
+    ['apps/vlive/web/tasks/job/execution_graph.mjs', 445], ['apps/vlive/web/tasks/job/website.mjs', 445],
     ['apps/vlive/web/tasks/job/structured_io.mjs', 445], ['apps/vlive/web/tasks/job/multi_tab.mjs', 445],
     ['apps/vlive/web/tasks/job/fast_first.mjs', 350], ['tests/apps/zero_regex/slice_combinations_and_surfaces.test.mjs', 445],
   ];
@@ -91,24 +97,34 @@ test('Static hygiene, line caps, 4-layer acyclic rule, model-agnostic runtime, a
     const lines = src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
     assert.equal(lines <= cap, true, `${rel} has ${lines} lines (cap ${cap})`);
   }
-  for (const runtimeRel of ['apps/vlive/web/runtime/session.mjs', 'apps/vlive/web/runtime/live_loop.mjs']) {
+  for (const libRel of ['apps/vlive/web/lib/luma.mjs', 'apps/vlive/web/lib/game_keys.mjs', 'apps/vlive/web/lib/intent_cues.mjs', 'apps/vlive/web/lib/surface_driver.mjs']) {
+    const src = readFileSync(path.join(ROOT, libRel), 'utf8');
+    assert.equal(['../models/', '../runtime/', '../tasks/'].some((p) => src.includes(p)), false, `${libRel} must stay in lib/`);
+  }
+  const gpCodecSrc = readFileSync(path.join(ROOT, 'apps/vlive/web/models/gameplay_codec.mjs'), 'utf8');
+  assert.equal(gpCodecSrc.includes('../runtime/') || gpCodecSrc.includes('../tasks/'), false);
+  for (const runtimeRel of ['apps/vlive/web/runtime/session.mjs', 'apps/vlive/web/runtime/live_loop.mjs', 'apps/vlive/web/runtime/duplex_guard.mjs', 'apps/vlive/web/runtime/listening.mjs']) {
     const src = readFileSync(path.join(ROOT, runtimeRel), 'utf8');
     assert.equal(src.includes('../tasks/') || src.includes('/tasks/'), false, `${runtimeRel} must never import tasks/`);
-    assert.equal(src.includes('qwen_omni') || src.includes('minicpm_o'), false, `${runtimeRel} must remain adapter-name agnostic`);
+    if (runtimeRel.endsWith('duplex_guard.mjs')) assert.equal(src.includes('live_loop.mjs'), false);
+    if (runtimeRel.endsWith('session.mjs') || runtimeRel.endsWith('live_loop.mjs')) assert.equal(src.includes('qwen_omni') || src.includes('minicpm_o'), false);
+  }
+  for (const s1Rel of ['apps/vlive/web/tasks/job/gameplay.mjs', 'apps/vlive/web/tasks/job/game_input_cdp.mjs', 'apps/vlive/web/tasks/job/loop_prompt.mjs']) {
+    const s1Imports = readFileSync(path.join(ROOT, s1Rel), 'utf8').split('\n').filter((l) => l.trimStart().startsWith('import ') || l.trimStart().startsWith('} from '));
+    for (const s234 of ['gameplay_codec.mjs', 'universal_intent.mjs', 'state_ledger.mjs', 'structured_io.mjs', 'live_watch.mjs', 'multi_tab.mjs', 'fast_first.mjs', 'plan_source.mjs', 'relational.mjs']) {
+      assert.equal(s1Imports.some((l) => l.includes(s234)), false, `${s1Rel} must run standalone on Slice 1 without ${s234}`);
+    }
   }
   for (const taskRel of ['apps/vlive/web/tasks/job/structured_io.mjs', 'apps/vlive/web/tasks/job/multi_tab.mjs']) {
-    const importLines = readFileSync(path.join(ROOT, taskRel), 'utf8')
-      .split('\n').filter((l) => l.trimStart().startsWith('import ') || l.trimStart().startsWith('} from '));
+    const importLines = readFileSync(path.join(ROOT, taskRel), 'utf8').split('\n').filter((l) => l.trimStart().startsWith('import ') || l.trimStart().startsWith('} from '));
     for (const forbidden of ['ir.mjs', 'model_graph.mjs', 'universal_intent.mjs', 'plan_source.mjs', 'state_ledger.mjs', 'relational.mjs']) {
       assert.equal(importLines.some((l) => l.includes(forbidden)), false, `${taskRel} must run standalone on 1+4 without ${forbidden}`);
     }
   }
 });
-
 test('Review §1 table regression suite: buildOutcomeIR + createOutcomeReceipt + verifyGoal + lost-ack reconciliation', () => {
   const runScenario = ({ utterance = 'Send it to Martin', step = { do: 'click', on: 3 }, outcomeDetail, fallbackProse = 'nothing changed', postObsSpec = null }) => {
-    const graph = createExecutionGraph();
-    const intent = graph.appendIntent({ turnId: 't_rev', rawUtterance: utterance });
+    const graph = createExecutionGraph(), intent = graph.appendIntent({ turnId: 't_rev', rawUtterance: utterance });
     const obs0 = graph.appendObservation(createObservationRecord({
       obsId: 'obs_0', envInstanceId: 'web:local', surfaceKey: 'tab:1', docGeneration: 1,
       controls: [thing(1, 'text field', 'To', { value: 'Martin' }), thing(2, 'text field', 'Message', { value: 'Hello' }), thing(3, 'button', 'Send')],
@@ -121,7 +137,6 @@ test('Review §1 table regression suite: buildOutcomeIR + createOutcomeReceipt +
     const latestObs = postObsSpec ? graph.appendObservation(createObservationRecord({ envInstanceId: 'web:local', surfaceKey: 'tab:1', docGeneration: 1, ...postObsSpec })) : obs0;
     return { graph, intent, obs0, dec, disp, ir, receipt, verdict: verifyGoal({ intent, graph, latestObs }) };
   };
-
   // 1. Nothing happened (NO_CHANGE) -> effectOccurred: false, NOT CONFIRMED_SUCCESS
   const row1 = runScenario({ outcomeDetail: { code: OUTCOME_CODES.NO_CHANGE, changed: true } });
   assert.deepEqual([row1.ir.status, row1.ir.effectOccurred, row1.ir.changed, isNoOpOutcome(row1.ir)], ['noop', false, false, true]);
@@ -129,7 +144,6 @@ test('Review §1 table regression suite: buildOutcomeIR + createOutcomeReceipt +
   const row1General = runScenario({ utterance: 'Update profile preferences', outcomeDetail: { code: OUTCOME_CODES.NO_CHANGE } });
   assert.equal(row1General.ir.effectOccurred, false);
   assert.notEqual(row1General.verdict.status, VERIFICATION_STATUS.CONFIRMED_SUCCESS);
-
   // 2. Nothing happened + unrelated background notification -> NOT CONFIRMED_SUCCESS
   const row2 = runScenario({
     outcomeDetail: { code: OUTCOME_CODES.NO_CHANGE, notices: [{ source: 'toast', scope: 'global', kind: 'background', timing: 'background', text: 'Synced 2m ago' }] },
@@ -137,35 +151,18 @@ test('Review §1 table regression suite: buildOutcomeIR + createOutcomeReceipt +
   });
   assert.deepEqual([row2.ir.effectOccurred, row2.ir.notices[0].source, row2.ir.notices[0].kind], [false, 'toast', 'background']);
   assert.notEqual(row2.verdict.status, VERIFICATION_STATUS.CONFIRMED_SUCCESS);
-
   // 3. Nothing happened + submission failed / cancelled submit / invalidCount -> CONFIRMED_FAILURE & status: 'refused'
-  const row3 = runScenario({
-    outcomeDetail: { code: OUTCOME_CODES.NO_CHANGE, notices: [{ source: 'form', scope: 'form', role: 'alert', kind: 'error', timing: 'during_act', text: 'Submission failed: invalid recipient' }] },
-  });
+  const row3 = runScenario({ outcomeDetail: { code: OUTCOME_CODES.NO_CHANGE, notices: [{ source: 'form', scope: 'form', role: 'alert', kind: 'error', timing: 'during_act', text: 'Submission failed: invalid recipient' }] } });
   assert.deepEqual([row3.ir.status, row3.ir.effectOccurred, row3.ir.ok, row3.verdict.status], ['refused', false, false, VERIFICATION_STATUS.CONFIRMED_FAILURE]);
   const cancelledRcpt = classifyOutcomeReceipt({ result: 'the page changed: No se pudo enviar', driverReceipt: { status: 'ok', code: 'OK', changed: true, submitCancelled: true, invalidCount: 1 } });
   assert.deepEqual([cancelledRcpt.status, cancelledRcpt.ok, cancelledRcpt.failed, cancelledRcpt.changed], ['refused', false, true, false]);
-
   // 4. Navigated to an error page (HTTP 500 / error status / error page title) -> CONFIRMED_FAILURE
-  const row4Status = runScenario({
-    outcomeDetail: { code: OUTCOME_CODES.NAVIGATED, httpStatus: 500, stateDelta: { urlChanged: true, after: 'HTTP 500 Internal Server Error' } },
-    fallbackProse: 'the page changed: HTTP 500',
-  });
+  const row4Status = runScenario({ outcomeDetail: { code: OUTCOME_CODES.NAVIGATED, httpStatus: 500, stateDelta: { urlChanged: true, after: 'HTTP 500 Internal Server Error' } }, fallbackProse: 'the page changed: HTTP 500' });
   assert.deepEqual([row4Status.ir.code, row4Status.ir.effectOccurred, row4Status.ir.ok, row4Status.verdict.status], [OUTCOME_CODES.HTTP_ERROR, false, false, VERIFICATION_STATUS.CONFIRMED_FAILURE]);
-  const row4ObsTitle = runScenario({
-    utterance: 'Open billing summary',
-    outcomeDetail: { code: OUTCOME_CODES.NAVIGATED, stateDelta: { urlChanged: true } },
-    fallbackProse: 'the page changed',
-    postObsSpec: { docGeneration: 2, pageTitle: 'HTTP 500 - Internal Server Error', controls: [thing(0, 'page', 'HTTP 500 - Internal Server Error')] },
-  });
+  const row4ObsTitle = runScenario({ utterance: 'Open billing summary', outcomeDetail: { code: OUTCOME_CODES.NAVIGATED, stateDelta: { urlChanged: true } }, fallbackProse: 'the page changed', postObsSpec: { docGeneration: 2, pageTitle: 'HTTP 500 - Internal Server Error', controls: [thing(0, 'page', 'HTTP 500 - Internal Server Error')] } });
   assert.equal(row4ObsTitle.verdict.status, VERIFICATION_STATUS.CONFIRMED_FAILURE);
-
   // 5. Explicitly refused (both pre-dispatch authority refusal AND post-dispatch adapter refusal) -> REFUSED
-  const row5Adapter = runScenario({
-    utterance: 'Click disabled action',
-    outcomeDetail: { status: 'refused', code: OUTCOME_CODES.REFUSED, prose: 'nothing was done: it is switched off' },
-    fallbackProse: 'nothing was done: it is switched off',
-  });
+  const row5Adapter = runScenario({ utterance: 'Click disabled action', outcomeDetail: { status: 'refused', code: OUTCOME_CODES.REFUSED, prose: 'nothing was done: it is switched off' }, fallbackProse: 'nothing was done: it is switched off' });
   assert.deepEqual([row5Adapter.ir.status, row5Adapter.ir.effectOccurred, row5Adapter.ir.ok, row5Adapter.verdict.status], ['refused', false, false, VERIFICATION_STATUS.REFUSED]);
 
   const gPreRefused = createExecutionGraph();

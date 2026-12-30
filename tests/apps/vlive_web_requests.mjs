@@ -732,7 +732,7 @@ async function browserJobs() {
     if (best) add(`${isOn ? 'without' : 'with'} “${fix}”, ${best.like}`, best.body, best.like);
     else same.push(fix);
   }
-  add('helps that change no request here', same.filter((k) => k !== 'canvasWatch'));
+  add('helps that change no request here', same.filter((k) => k !== 'canvasWatch' && k !== 'gamePlay'));
 }
 
 // A body as lines, with nothing left out. A text of several lines is a list of them.

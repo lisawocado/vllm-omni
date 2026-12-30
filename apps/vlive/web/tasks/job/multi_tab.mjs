@@ -434,6 +434,8 @@ export function createMultiTabWebsite(WebsiteClass, initialTabId, onEnd) {
       }
       return out('nothing was done: unknown surface step', 'refused');
     },
+    sampleGameSurface: () => (typeof current.sampleGameSurface === 'function' ? current.sampleGameSurface() : Promise.resolve(null)),
+    releaseHeldInputs: () => (typeof current.releaseHeldInputs === 'function' ? current.releaseHeldInputs() : Promise.resolve(null)),
     close: () => current.close(),
   };
 }

@@ -74,19 +74,12 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
   const gameActive = Boolean(rawFixes?.gamePlay && job?.gameplay?.isActive?.(controls, job.__lastGameSample));
   const fixes = !gameActive && rawFixes?.gamePlay ? { ...rawFixes, gamePlay: false } : rawFixes;
   const { seen, met, pairs, typed, asSaid, written } = job;
-  const past = stepsOf(job, sessionHistory, plannedScope);
   const [inWriting, said] = [job.changed ? moments.HEARD_AND_CHANGED : moments.HEARD_AND_WRITTEN, moments.inEnglish(asSaid, written)];
   const line = typed || (written && (fixes.shown || job.changed) ? inWriting(said) : moments.HEARD);
   const [drawing] = fixes.map ? drawingsOn(controls).filter(({ out, isTold }) => !out && !isTold).sort((a, b) => b.w * b.h - a.w * a.h) : [];
   const [larger, drawn] = [drawing ? (drawing.tag ?? String(drawing.n)) : '', await drawFacts(ctxForControls(controls), job, drawing, signal)];
   if (signal.aborted) return null;
-  const { board } = boardOf(job, controls);
-  const shown = board ? [...controls.filter((one) => one !== drawing), board] : controls;
-  const note = job.elsewhere && job.askedAt === past.length ? elsewhereNote(job.elsewhere) : fixes.navigateFirst ? navHintFor(typed || written, controls, past) : '';
-  const now = moment({ job: line, written, spoken: !typed, past, controls, seen, met, pairs, larger, drawn, board, note, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope, latestObs: job.latestObs }, fixes);
-  for (const name of namesOn(controls)) met.add(name);
   const [screenshotUrl, drawExtra] = [screen.shown(), drawing ? [screen.drawing(drawing).url] : []];
-  const supportedOps = typeof screen.supportedOps === 'function' ? screen.supportedOps(fixes) : (typeof task.supportedOps === 'function' ? task.supportedOps(fixes, controls) : undefined);
   let [extraImages, gameExtras] = [drawExtra, null];
   if (gameActive) {
     const [frameObsId, viewKey] = [String(job.latestObs?.frame?.obsId || job.latestObs?.obsId || ''), typeof screen.viewSignature === 'function' ? screen.viewSignature() : '640x480'];
@@ -96,6 +89,13 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
     const coordinateTransform = typeof screen.coordinateTransform === 'function' ? screen.coordinateTransform(frameObsId) : undefined;
     gameExtras = { gameState: rec.gameState, ...(frameObsId && { frameObsId }), ...(coordinateTransform && { coordinateTransform }) };
   }
+  const past = stepsOf(job, sessionHistory, plannedScope);
+  const { board } = boardOf(job, controls);
+  const shown = board ? [...controls.filter((one) => one !== drawing), board] : controls;
+  const note = job.elsewhere && job.askedAt === past.length ? elsewhereNote(job.elsewhere) : fixes.navigateFirst ? navHintFor(typed || written, controls, past) : '';
+  const now = moment({ job: line, written, spoken: !typed, past, controls, seen, met, pairs, larger, drawn, board, note, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope, latestObs: job.latestObs }, fixes);
+  for (const name of namesOn(controls)) met.add(name);
+  const supportedOps = typeof screen.supportedOps === 'function' ? screen.supportedOps(fixes) : (typeof task.supportedOps === 'function' ? task.supportedOps(fixes, controls) : undefined);
   const ir = {
     jobText: typed || written || asSaid || '', asSaid: line, spoken: !typed, language: job.language || '',
     sound: job.sound ?? [], screenshotUrl, extraImages, controls, cells: screen.cells ?? [], past,

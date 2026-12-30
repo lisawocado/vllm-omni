@@ -352,7 +352,7 @@ export class Website extends Mv3Tab {
     return typeof result === 'string' ? result : '';
   }
 
-  async #ask(method, arg) {
+  async #ask(method, arg = null) {
     await this.#check();
     let timer;
     const late = new Promise((_, reject) => {
@@ -365,7 +365,7 @@ export class Website extends Mv3Tab {
     return Promise.race([work(), late]).finally(() => clearTimeout(timer));
   }
 
-  async #answer(method, arg) {
+  async #answer(method, arg = null) {
     // Every new page needs them again. On the same page they are there already and nothing happens.
     await chrome.scripting.executeScript({ target: { tabId: this.id }, files: ['page_reader.js', 'page_user.js'] });
     return this.runFunc((name, value) => globalThis.vlive[name](value), method, arg);
