@@ -40,6 +40,140 @@ globalThis.vlive.act ??= (() => {
   const DICTATION_OPENERS = new Set(['(', '[', '{', '“', '„', '«']);
   const CHALLENGE_DOM_TOKENS = new Set(['captcha', 'recaptcha', 'hcaptcha', 'turnstile', 'altcha', 'funcaptcha', 'arkose']);
   const KEYS = ['Enter', 'Escape', 'Tab', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+  const BASE_KEY_META = {
+    enter: { key: 'Enter', code: 'Enter', vk: 13, printable: false, isBaseKey: true },
+    return: { key: 'Enter', code: 'Enter', vk: 13, printable: false, isBaseKey: true },
+    numpadenter: { key: 'Enter', code: 'NumpadEnter', vk: 13, printable: false, isBaseKey: true },
+    escape: { key: 'Escape', code: 'Escape', vk: 27, printable: false, isBaseKey: true },
+    esc: { key: 'Escape', code: 'Escape', vk: 27, printable: false, isBaseKey: true },
+    tab: { key: 'Tab', code: 'Tab', vk: 9, printable: false, isBaseKey: true },
+    backspace: { key: 'Backspace', code: 'Backspace', vk: 8, printable: false, isBaseKey: true },
+    delete: { key: 'Delete', code: 'Delete', vk: 46, printable: false, isBaseKey: true },
+    arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37, printable: false, isBaseKey: true },
+    arrowup: { key: 'ArrowUp', code: 'ArrowUp', vk: 38, printable: false, isBaseKey: true },
+    arrowright: { key: 'ArrowRight', code: 'ArrowRight', vk: 39, printable: false, isBaseKey: true },
+    arrowdown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40, printable: false, isBaseKey: true },
+  };
+  const GAME_KEY_TABLE = { ...BASE_KEY_META, space: { key: ' ', code: 'Space', vk: 32, printable: true, isBaseKey: false }, ' ': { key: ' ', code: 'Space', vk: 32, printable: true, isBaseKey: false } };
+  for (let code = 97; code <= 122; code += 1) {
+    const ch = String.fromCharCode(code);
+    GAME_KEY_TABLE[ch] = { key: ch, code: `Key${ch.toUpperCase()}`, vk: code - 32, printable: true, isBaseKey: false };
+  }
+  for (let d = 0; d <= 9; d += 1) {
+    GAME_KEY_TABLE[String(d)] = { key: String(d), code: `Digit${d}`, vk: 48 + d, printable: true, isBaseKey: false };
+  }
+  for (const fnNum of [1, 2, 3, 4, 6, 7, 8, 9, 10, 11]) {
+    GAME_KEY_TABLE[`f${fnNum}`] = { key: `F${fnNum}`, code: `F${fnNum}`, vk: 111 + fnNum, printable: false, isBaseKey: false };
+  }
+  const MOD_MAP = { shift: ['Shift', 8], ctrl: ['Control', 2], control: ['Control', 2], alt: ['Alt', 1], option: ['Alt', 1], meta: ['Meta', 4], cmd: ['Meta', 4], command: ['Meta', 4], controlormeta: ['ControlOrMeta', 2] };
+  const BUTTON_NUM = { left: 0, middle: 1, right: 2 };
+  const BUTTON_MASK = { left: 1, right: 2, middle: 4 };
+  const clampHoldMs = (ms) => { const n = Math.round(Number(ms) || 0); return n <= 0 ? 0 : Math.max(20, Math.min(2000, n)); };
+  const heldDomKeys = new Map();
+  const heldDomPointers = new Map();
+  const activeHoldCancelers = new Set();
+
+  function releaseAllHeldInputs() {
+    for (const cancel of [...activeHoldCancelers]) cancel();
+    activeHoldCancelers.clear();
+    for (const { target, init } of [...heldDomKeys.values()]) {
+      const dst = target?.isConnected ? target : (document.body ?? target);
+      dst?.dispatchEvent?.(new KeyboardEvent('keyup', init));
+    }
+    heldDomKeys.clear();
+    for (const p of [...heldDomPointers.values()]) {
+      const dst = p.target?.isConnected ? p.target : (document.body ?? p.target);
+      dst?.dispatchEvent?.(new PointerEvent('pointerup', { ...p.mouse, button: p.buttonNum, buttons: 0 }));
+      dst?.dispatchEvent?.(new MouseEvent('mouseup', { ...p.at, button: p.buttonNum, buttons: 0 }));
+    }
+    heldDomPointers.clear();
+  }
+  globalThis.vlive.releaseAllHeldInputs = releaseAllHeldInputs;
+  globalThis.addEventListener?.('pagehide', releaseAllHeldInputs);
+  globalThis.addEventListener?.('visibilitychange', () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') releaseAllHeldInputs();
+  });
+
+  function waitHoldSlice(ms) {
+    let timer = null;
+    let done = false;
+    let finish;
+    const cancel = () => {
+      if (done) return;
+      done = true;
+      if (timer !== null) clearTimeout(timer);
+      activeHoldCancelers.delete(cancel);
+      finish?.(false);
+    };
+    return new Promise((resolve) => {
+      finish = resolve;
+      activeHoldCancelers.add(cancel);
+      timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        activeHoldCancelers.delete(cancel);
+        resolve(true);
+      }, ms);
+    });
+  }
+
+  const getActiveGameSample = () => (globalThis.vlive?.isGamePlay?.() ? (globalThis.vlive?.sampleGameSurface?.() ?? null) : null);
+  const isActiveGameMode = () => Boolean(getActiveGameSample()?.active);
+
+  function parseGameKeySpec(rawKey, gameActive) {
+    if (rawKey === undefined || rawKey === null) return { ok: false, reason: 'missing_key' };
+    const rawStr = String(rawKey);
+    const isSingleSpace = rawStr === ' ';
+    const trimmed = isSingleSpace ? 'space' : rawStr.trim();
+    if (!trimmed) return { ok: false, reason: 'missing_key' };
+    const parts = trimmed.split('+').map((p) => (p === '' ? '' : p.trim().toLowerCase())).filter(Boolean);
+    if (!parts.length) return { ok: false, reason: 'missing_key' };
+    const baseTok = parts.at(-1);
+    if (baseTok === 'f5' || baseTok === 'f12') return { ok: false, reason: 'disallowed_shortcut_chord' };
+    const modifiers = [];
+    let cdpModifiers = 0;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const m = MOD_MAP[parts[i]];
+      if (!m) return { ok: false, reason: 'disallowed_shortcut_chord' };
+      if (!modifiers.includes(m[0])) modifiers.push(m[0]);
+      cdpModifiers |= m[1];
+    }
+    const meta = GAME_KEY_TABLE[baseTok];
+    if (!meta) return { ok: false, reason: 'unsupported_key' };
+    const isUndoRedo = gameActive && modifiers.length === 1 && modifiers[0] === 'Control' && (baseTok === 'z' || baseTok === 'y');
+    if (!gameActive) {
+      if (modifiers.length > 0) return { ok: false, reason: 'disallowed_shortcut_chord' };
+      if (!meta.isBaseKey) return { ok: false, reason: 'unsupported_key' };
+    } else if (modifiers.length > 0 && !(modifiers.length === 1 && modifiers[0] === 'Shift') && !isUndoRedo) {
+      return { ok: false, reason: 'disallowed_shortcut_chord' };
+    }
+    const shiftLetter = modifiers.includes('Shift') && meta.key.length === 1 && isAsciiAlpha(meta.key);
+    return {
+      ok: true,
+      key: shiftLetter ? meta.key.toUpperCase() : meta.key,
+      code: meta.code,
+      vk: meta.vk,
+      modifiers,
+      cdpModifiers,
+      printable: meta.printable,
+      isBaseKey: meta.isBaseKey,
+      shiftKey: modifiers.includes('Shift'),
+      ctrlKey: modifiers.includes('Control') || modifiers.includes('ControlOrMeta'),
+      altKey: modifiers.includes('Alt'),
+      metaKey: modifiers.includes('Meta'),
+    };
+  }
+
+  function isEditableFocusEl(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    if (el.isContentEditable) return true;
+    return Boolean(fits(el, 'textarea, select, input:not([type=button], [type=submit], [type=reset], [type=checkbox], [type=radio], [type=image]), [role=textbox], [role=searchbox], [role=combobox], [contenteditable=""], [contenteditable="true"]'));
+  }
+
+  function isActivatableControlEl(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    return Boolean(fits(el, 'button, a[href], summary, [role=button], [role=link], input[type=button], input[type=submit], input[type=reset], input[type=image]'));
+  }
   const DELETES = { Backspace: 'delete', Delete: 'forwardDelete' };
   // Where in a thing a press can go to, the middle first.
   const SPOTS = [[0.5, 0.5], [0.1, 0.5], [0.9, 0.5], [0.5, 0.1], [0.5, 0.9], [0.1, 0.1], [0.9, 0.9]];
@@ -279,36 +413,157 @@ globalThis.vlive.act ??= (() => {
     });
   }
 
-  function clickAt(clientX, clientY, element, detail = 1, useCdp = false) {
-    const target = topAt(clientX, clientY) ?? element;
-    if (!target) return refused('there is nothing at that place');
-    if (useCdp) {
+  function finishClickEvents(target, buttonName, at, mouse, detail) {
+    if (buttonName === 'right') target.dispatchEvent(new MouseEvent('contextmenu', { ...at, buttons: 0 }));
+    else if (buttonName === 'middle') target.dispatchEvent(new MouseEvent('auxclick', { ...at, buttons: 0 }));
+    else {
       globalThis.addEventListener?.('click', stayHere, { once: true });
-      setTimeout(() => globalThis.removeEventListener?.('click', stayHere), 250);
-      return { target, cdp: { kind: 'click', x: clientX, y: clientY, clickCount: detail } };
+      target.dispatchEvent(new PointerEvent('click', mouse));
+      globalThis.removeEventListener?.('click', stayHere);
+      if (detail === 2) target.dispatchEvent(new MouseEvent('dblclick', at));
     }
-    const at = { clientX, clientY, bubbles: true, cancelable: true, composed: true, view: window, detail };
-    const mouse = { ...at, pointerId: 1, pointerType: 'mouse', isPrimary: true };
-    for (const type of ['pointerover', 'pointermove']) target.dispatchEvent(new PointerEvent(type, mouse));
-    for (const type of ['mouseover', 'mousemove']) target.dispatchEvent(new MouseEvent(type, at));
-    target.dispatchEvent(new PointerEvent('pointerdown', { ...mouse, buttons: 1 }));
-    if (target.dispatchEvent(new MouseEvent('mousedown', { ...at, buttons: 1 }))) enter(element ?? target);
-    target.dispatchEvent(new PointerEvent('pointerup', mouse));
-    target.dispatchEvent(new MouseEvent('mouseup', at));
-    globalThis.addEventListener?.('click', stayHere, { once: true });
-    target.dispatchEvent(new PointerEvent('click', mouse));
-    globalThis.removeEventListener?.('click', stayHere);
-    if (detail === 2) target.dispatchEvent(new MouseEvent('dblclick', at));
     return { target };
   }
 
-  function click(element, one, useCdp = false) {
+  function clickAt(clientX, clientY, element, detail = 1, useCdp = false, opts = {}) {
+    const target = topAt(clientX, clientY) ?? element;
+    if (!target) return refused('there is nothing at that place');
+    const gameActive = isActiveGameMode();
+    const buttonName = gameActive && ['left', 'right', 'middle'].includes(opts.button) ? opts.button : 'left';
+    const holdMs = gameActive ? clampHoldMs(opts.holdMs) : 0;
+    const buttonNum = BUTTON_NUM[buttonName] ?? 0;
+    const buttonsMask = BUTTON_MASK[buttonName] ?? 1;
+    if (useCdp) {
+      if (buttonName === 'left') {
+        globalThis.addEventListener?.('click', stayHere, { once: true });
+        setTimeout(() => globalThis.removeEventListener?.('click', stayHere), 250);
+      }
+      return {
+        target,
+        cdp: {
+          kind: 'click',
+          x: clientX,
+          y: clientY,
+          clickCount: detail,
+          ...(buttonName !== 'left' || gameActive ? { button: buttonName } : {}),
+          ...(holdMs > 0 ? { holdMs } : {}),
+        },
+      };
+    }
+    const at = { clientX, clientY, button: buttonNum, bubbles: true, cancelable: true, composed: true, view: window, detail };
+    const mouse = { ...at, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    for (const type of ['pointerover', 'pointermove']) target.dispatchEvent(new PointerEvent(type, mouse));
+    for (const type of ['mouseover', 'mousemove']) target.dispatchEvent(new MouseEvent(type, at));
+    target.dispatchEvent(new PointerEvent('pointerdown', { ...mouse, buttons: buttonsMask }));
+    if (target.dispatchEvent(new MouseEvent('mousedown', { ...at, buttons: buttonsMask }))) enter(element ?? target);
+    if (holdMs <= 0) {
+      target.dispatchEvent(new PointerEvent('pointerup', { ...mouse, buttons: 0 }));
+      target.dispatchEvent(new MouseEvent('mouseup', { ...at, buttons: 0 }));
+      return finishClickEvents(target, buttonName, at, mouse, detail);
+    }
+    return (async () => {
+      heldDomPointers.set(buttonsMask, { target, at, mouse, buttonNum });
+      try {
+        for (let elapsed = 0; elapsed < holdMs; ) {
+          const stepMs = Math.min(50, holdMs - elapsed);
+          if (!(await waitHoldSlice(stepMs))) return { target };
+          elapsed += stepMs;
+        }
+      } finally {
+        if (heldDomPointers.has(buttonsMask)) {
+          heldDomPointers.delete(buttonsMask);
+          target.dispatchEvent(new PointerEvent('pointerup', { ...mouse, buttons: 0 }));
+          target.dispatchEvent(new MouseEvent('mouseup', { ...at, buttons: 0 }));
+        }
+      }
+      return finishClickEvents(target, buttonName, at, mouse, detail);
+    })();
+  }
+
+  function click(element, one, useCdp = false, opts = {}) {
     const own = one?.n ? besideHeld?.(one.n) : undefined;
     const shapeSpot = middle?.(element);
     const spot = own ?? shapeSpot ?? freeSpot(element);
     if (!spot) return refused('something else that can be pressed lies on it');
-    const { refused: why, cdp } = clickAt(spot[0], spot[1], element, 1, useCdp);
-    return why ? { refused: why } : cdp ? { cdp } : {};
+    const out = clickAt(spot[0], spot[1], element, 1, useCdp, opts);
+    const mapOut = ({ refused: why, cdp }) => (why ? { refused: why } : cdp ? { cdp } : {});
+    return typeof out?.then === 'function' ? out.then(mapOut) : mapOut(out);
+  }
+
+  function hoverAt(clientX, clientY, fallbackEl = null, useCdp = false) {
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return refuseDrag('hover needs coordinates or a target control');
+    if (clientX < 0 || clientY < 0 || clientX > innerWidth || clientY > innerHeight) return refuseDrag('that place is outside the window', 'UNREACHABLE');
+    const target = topAt(clientX, clientY) ?? fallbackEl ?? document.body;
+    if (target && isPersonal(target)) return refuseDrag(ONLY_A_PERSON);
+    if (useCdp) return { cdp: { kind: 'hover', x: clientX, y: clientY } };
+    const at = { clientX, clientY, button: 0, buttons: 0, bubbles: true, cancelable: true, composed: true, view: window };
+    const mouse = { ...at, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    for (const type of ['pointerover', 'pointerenter', 'pointermove']) target.dispatchEvent(new PointerEvent(type, mouse));
+    for (const type of ['mouseover', 'mouseenter', 'mousemove']) target.dispatchEvent(new MouseEvent(type, at));
+    return { target };
+  }
+
+  async function withCanvasPurchaseGuard(enabled, run) {
+    if (!enabled) return run();
+    let blockedReason = '';
+    const origOpen = globalThis.open;
+    const PayReq = globalThis.PaymentRequest;
+    const origPayShow = PayReq?.prototype?.show;
+    const AnchorProto = globalThis.HTMLAnchorElement?.prototype;
+    const origAnchorClick = AnchorProto?.click;
+    const curOrigin = typeof location !== 'undefined' ? location.origin : '';
+    const isExternalHref = (rawHref) => {
+      const h = String(rawHref ?? '').trim();
+      if (!h || h.startsWith('#')) return false;
+      try {
+        const u = new URL(h, location.href);
+        return (u.protocol !== 'http:' && u.protocol !== 'https:') || (Boolean(curOrigin) && u.origin !== curOrigin);
+      } catch {
+        return true;
+      }
+    };
+    const onCaptureClick = (ev) => {
+      const pathEls = ev.composedPath?.() ?? [ev.target];
+      const link = pathEls.find((n) => n?.tagName === 'A' && n.href);
+      if (link && isExternalHref(link.getAttribute?.('href') || link.href)) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        blockedReason ||= 'cross_origin_navigation_blocked';
+      }
+    };
+    try {
+      globalThis.open = () => {
+        blockedReason ||= 'popup_window_blocked';
+        return null;
+      };
+      if (PayReq?.prototype && typeof origPayShow === 'function') {
+        PayReq.prototype.show = function blockedPaymentShow() {
+          blockedReason ||= 'payment_request_blocked';
+          const p = Promise.reject(new DOMException('Unconfirmed payment blocked', 'NotAllowedError'));
+          p.catch(() => {});
+          return p;
+        };
+      }
+      if (AnchorProto && typeof origAnchorClick === 'function') {
+        AnchorProto.click = function guardedAnchorClick(...a) {
+          if (isExternalHref(this?.getAttribute?.('href') || this?.href)) {
+            blockedReason ||= 'cross_origin_navigation_blocked';
+            return undefined;
+          }
+          return origAnchorClick.apply(this, a);
+        };
+      }
+      globalThis.addEventListener?.('click', onCaptureClick, true);
+      const out = await run();
+      await Promise.resolve();
+      if (blockedReason) return refuseDrag(`unconfirmed purchase, popup, or external navigation blocked (${blockedReason})`, 'REFUSED', 'drawing');
+      return out;
+    } finally {
+      globalThis.removeEventListener?.('click', onCaptureClick, true);
+      globalThis.open = origOpen;
+      if (PayReq?.prototype && typeof origPayShow === 'function') PayReq.prototype.show = origPayShow;
+      if (AnchorProto && typeof origAnchorClick === 'function') AnchorProto.click = origAnchorClick;
+    }
   }
 
   function choose(select, text) {
@@ -394,8 +649,8 @@ globalThis.vlive.act ??= (() => {
     return {};
   }
 
-  function keyStep(name, useCdp = false) {
-    return selectAllKey(name) ?? key(name, useCdp);
+  function keyStep(name, useCdp = false, step = null) {
+    return selectAllKey(name) ?? key(name, useCdp, step);
   }
 
   function classifyRefusalOutcome(effectiveStep, res) {
@@ -964,18 +1219,66 @@ globalThis.vlive.act ??= (() => {
   }
 
   // In a field these keys do what they do for a person. Anywhere else it is up to the page whether they do something.
-  function key(name, useCdp = false) {
-    const known = KEYS.find((one) => one.toLowerCase() === String(name).trim().toLowerCase());
-    if (!known) return refused('there is no such key');
-    const element = focused() ?? document.body;
-    if (isPersonal(element) && known !== 'Escape' && known !== 'Tab') return refused(ONLY_A_PERSON);
-    if (useCdp) {
-      if (known === 'Escape') globalThis.__vliveAgentEscapeAt = Date.now();
-      return { cdp: { kind: 'key', key: known } };
+  function key(name, useCdp = false, step = null) {
+    const gameActive = isActiveGameMode();
+    const spec = parseGameKeySpec(name, gameActive);
+    if (!spec.ok) {
+      return spec.reason === 'disallowed_shortcut_chord'
+        ? refuseDrag('disallowed shortcut chord', 'REFUSED')
+        : refused('there is no such key');
     }
-    const { goesOn, release } = press(element, known);
-    if (goesOn && known in DELETES) document.execCommand?.(DELETES[known]);
-    if (goesOn && known === 'Enter') {
+    let element = focused() ?? document.body;
+    if (isPersonal(element) && spec.code !== 'Escape' && spec.code !== 'Tab') return refused(ONLY_A_PERSON);
+    if (gameActive && isEditableFocusEl(element) && (spec.printable || spec.code === 'Space') && spec.cdpModifiers === 0) {
+      return refuseDrag('editable focus requires type', 'REFUSED');
+    }
+    if (gameActive && (!element || element === document.body || element === document.documentElement)) {
+      const gameEl = globalThis.vlive?.primaryGameElement?.();
+      if (gameEl) {
+        if (gameEl.tabIndex >= 0 || gameEl.getAttribute?.('tabindex') !== null) {
+          enter(gameEl);
+          globalThis.vlive?.syncCursor?.();
+        }
+        element = focused() && focused() !== document.body ? focused() : gameEl;
+      }
+    }
+    let hoverFirst = null;
+    if (gameActive && step && (Array.isArray(step.point) || (Number.isFinite(step.x) && Number.isFinite(step.y)))) {
+      const [px, py] = Array.isArray(step.point) ? step.point : [step.x, step.y];
+      if (!Number.isFinite(px) || !Number.isFinite(py) || px < 0 || py < 0 || px > innerWidth || py > innerHeight) {
+        return refuseDrag('that place is outside the window', 'UNREACHABLE');
+      }
+      const ptEl = topAt(px, py);
+      if (ptEl && isPersonal(ptEl)) return refused(ONLY_A_PERSON);
+      if (useCdp) hoverFirst = { x: px, y: py };
+      else {
+        const hv = hoverAt(px, py, element, false);
+        if (hv?.refused) return hv;
+      }
+    }
+    const holdMs = gameActive ? clampHoldMs(step?.holdMs) : 0;
+    if (useCdp) {
+      if (spec.code === 'Escape') globalThis.__vliveAgentEscapeAt = Date.now();
+      return {
+        cdp: {
+          kind: 'key',
+          key: spec.key,
+          code: spec.code,
+          vk: spec.vk,
+          modifiers: spec.cdpModifiers,
+          holdMs,
+          ...(hoverFirst ? { hoverFirst } : {}),
+        },
+      };
+    }
+    const init = {
+      key: spec.key, code: spec.code, shiftKey: spec.shiftKey, ctrlKey: spec.ctrlKey,
+      altKey: spec.altKey, metaKey: spec.metaKey, bubbles: true, cancelable: true, composed: true,
+    };
+    if (spec.code === 'Escape') globalThis.__vliveAgentEscapeAt = Date.now();
+    const goesOn = element.dispatchEvent(new KeyboardEvent('keydown', init));
+    if (goesOn && spec.cdpModifiers === 0 && spec.key in DELETES) document.execCommand?.(DELETES[spec.key]);
+    if (goesOn && spec.cdpModifiers === 0 && spec.key === 'Enter') {
       const button = element.form?.querySelector('button:not([type]), [type=submit], [type=image]');
       if (fits(element, '[type=button], [type=reset], [type=submit], [type=image]')) {
         if (click(element).refused) {
@@ -984,8 +1287,30 @@ globalThis.vlive.act ??= (() => {
       } else if (!fits(element, 'input')) document.execCommand?.('insertLineBreak');
       else if (!button?.disabled) element.form?.requestSubmit?.(button);
     }
-    release();
-    return {};
+    if (holdMs <= 0) {
+      if (spec.code === 'Escape') globalThis.__vliveAgentEscapeAt = 0;
+      element.dispatchEvent(new KeyboardEvent('keyup', init));
+      return {};
+    }
+    return (async () => {
+      heldDomKeys.set(spec.code, { target: element, init });
+      try {
+        for (let elapsed = 0; elapsed < holdMs; ) {
+          const stepMs = Math.min(50, holdMs - elapsed);
+          if (!(await waitHoldSlice(stepMs))) return {};
+          elapsed += stepMs;
+          if (spec.code === 'Escape') globalThis.__vliveAgentEscapeAt = Date.now();
+          if (elapsed < holdMs) element.dispatchEvent(new KeyboardEvent('keydown', { ...init, repeat: true }));
+        }
+      } finally {
+        if (spec.code === 'Escape') globalThis.__vliveAgentEscapeAt = 0;
+        if (heldDomKeys.has(spec.code)) {
+          heldDomKeys.delete(spec.code);
+          element.dispatchEvent(new KeyboardEvent('keyup', init));
+        }
+      }
+      return {};
+    })();
   }
 
   function areaFor(element, dy) {
@@ -1005,20 +1330,36 @@ globalThis.vlive.act ??= (() => {
     return {};
   }
 
-  function carryOut(step, one) {
+  async function carryOut(step, one) {
     const useCdp = step.__cdp === true;
+    const clickOpts = { button: step.button, holdMs: step.holdMs };
     switch (step.do) {
-      case 'click':
-        if (!one && Number.isFinite(step.x) && Number.isFinite(step.y)) return clickAt(step.x, step.y, undefined, 1, useCdp);
+      case 'click': {
+        if (!one && Number.isFinite(step.x) && Number.isFinite(step.y)) {
+          return clickAt(step.x, step.y, undefined, 1, useCdp, clickOpts);
+        }
         if (SELECT_KINDS.has(one.kind)) return refused(`a click doesn't choose anything in a ${one.kind}. Use "type" with the option as the text`);
         if (one.kind === 'slider') return refused(ONLY_A_NUMBER);
-        if (!one.isBack) return click(shownBy(one.element), one, useCdp);
+        if (!one.isBack) {
+          const guardCanvas = isActiveGameMode() && (one.isCanvas || one.element?.tagName === 'CANVAS') && step.__confirmedCommit !== true;
+          return withCanvasPurchaseGuard(guardCanvas, () => click(shownBy(one.element), one, useCdp, clickOpts));
+        }
         history.back();
         return {};
+      }
+      case 'hover': {
+        if (!isActiveGameMode()) return refuseDrag('hover is only supported on active game surfaces');
+        let [hx, hy] = Array.isArray(step.point) ? step.point : [step.x, step.y];
+        if ((!Number.isFinite(hx) || !Number.isFinite(hy)) && one?.element) {
+          const r = one.element.getBoundingClientRect();
+          [hx, hy] = [r.left + r.width / 2, r.top + r.height / 2];
+        }
+        return hoverAt(hx, hy, one?.element, useCdp);
+      }
       case 'type':
         return type(one, step.text, useCdp);
       case 'key':
-        return keyStep(step.key, useCdp);
+        return keyStep(step.key, useCdp, step);
       case 'dictate':
         return dictate(step.text, useCdp);
       case 'unsay':
@@ -1039,11 +1380,9 @@ globalThis.vlive.act ??= (() => {
     const agentAt = Number(globalThis.__vliveAgentEscapeAt ?? 0);
     if (agentAt > 0) {
       const age = Date.now() - agentAt;
-      if (age >= -50 && age <= AGENT_ESCAPE_GUARD_MS) {
-        globalThis.__vliveAgentEscapeAt = 0;
-        return;
-      }
+      if (age >= -50 && age <= AGENT_ESCAPE_GUARD_MS) return;
     }
+    releaseAllHeldInputs();
     globalThis.chrome?.runtime?.sendMessage?.('stop')?.catch?.(() => {});
   }
   if (globalThis.chrome?.runtime?.id || typeof globalThis.chrome?.runtime?.sendMessage === 'function') {
@@ -1234,22 +1573,36 @@ globalThis.vlive.act ??= (() => {
   }
   globalThis.vlive.takeActNotices = () => [...(globalThis.vlive.lastActNotices ?? [])];
 
+  function canRelaxGameKeyCursor(step) {
+    const sample = getActiveGameSample();
+    if (!sample?.active || (sample.dialogCount ?? 0) > 0) return false;
+    const cur = focused() ?? document.body;
+    if (isEditableFocusEl(cur) || isPersonal(cur) || isActivatableControlEl(cur) || cur?.closest?.('form')) return false;
+    const spec = parseGameKeySpec(step?.key, true);
+    if (!spec.ok) return false;
+    return spec.code !== 'Space' && spec.code !== 'Enter' && spec.code !== 'NumpadEnter';
+  }
+
   return async (step) => {
+    const gameActive = isActiveGameMode();
+    const holdBudget = gameActive ? clampHoldMs(step?.holdMs) : 0;
     // A busy page gets to a step only later, and by then the person may have said stop.
-    if (Date.now() > step.until) return refused('the page was busy');
+    if (Date.now() > (step.until ?? Infinity) + holdBudget) return refused('the page was busy');
     const useCdp = step.__cdp === true;
     const one = thing(step.on);
     const isPress = step.do === 'click' || step.do === 'type';
-    const isFreePoint = step.do === 'click' && !one && !step.on && Number.isFinite(step.x) && Number.isFinite(step.y) && (isPoint?.() || isMapped?.());
+    const [fx, fy] = Array.isArray(step.point) && !Number.isFinite(step.x) ? step.point : [step.x, step.y];
+    const isFreePoint = step.do === 'click' && !one && !step.on && Number.isFinite(fx) && Number.isFinite(fy) && (isPoint?.() || isMapped?.() || gameActive);
     if (!one && step.on) return refused('that is not on the page now');
     if (!one && isPress && !isFreePoint) return refused('a step on a website needs a thing from the list');
     if (isFreePoint) {
-      if (step.x < 0 || step.y < 0 || step.x > innerWidth || step.y > innerHeight) return refused('that place is outside the window');
-      const target = topAt(step.x, step.y);
+      if (fx < 0 || fy < 0 || fx > innerWidth || fy > innerHeight) return refused('that place is outside the window');
+      const target = topAt(fx, fy);
       if (target && isPersonal(target)) return refused(ONLY_A_PERSON);
+      const guardCanvas = (gameActive || target?.tagName === 'CANVAS') && step.__confirmedCommit !== true;
       before();
       const { res: freeOut, notices, telemetry } = await withActNoticeObserver(
-        () => clickAt(step.x, step.y, undefined, 1, useCdp),
+        () => withCanvasPurchaseGuard(guardCanvas, () => clickAt(fx, fy, undefined, 1, useCdp, { button: step.button, holdMs: step.holdMs })),
         resolveSubmitContext(step, null, target),
       );
       if (freeOut?.refused) return freeOut;
@@ -1287,7 +1640,9 @@ globalThis.vlive.act ??= (() => {
       first = `scrolled ${one.out === 'below' ? 'down' : 'up'} to it, then `;
     }
     if (isPress && !one.element.isConnected) return refused('it is no longer on the page');
-    if (one ? isPress && !isAsListed(one) : step.do === 'key' && !isCursorThere()) return refused('the page has changed since you looked');
+    if (one ? isPress && !isAsListed(one) : step.do === 'key' && !isCursorThere() && !canRelaxGameKeyCursor(step)) {
+      return refused('the page has changed since you looked');
+    }
     if (isPress && !one.isBack && one.kind !== 'cell' && one.kind !== 'drawing' && placeOf(shownBy(one.element))?.out !== '') return refused('something else lies over it now');
     before();
     const { res: actOut, notices, telemetry } = await withActNoticeObserver(
