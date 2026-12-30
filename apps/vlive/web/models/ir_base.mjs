@@ -59,15 +59,29 @@ export function normalizeAdapterCapabilities(baseCaps = {}, overrideCaps = null)
   return Object.freeze({ ...c, mediaIn: Object.freeze(mediaIn), mediaOut: Object.freeze(mediaOut), visionPointing: pointing, pixelGrounder: pointing });
 }
 
-export function negotiateRoleMedia(ir = {}, capsIn = {}, _role = 'planner') {
+export function negotiateRoleMedia(ir = {}, capsIn = {}, role = 'planner', opts = {}) {
   if (!ir || typeof ir !== 'object') return ir;
+  const transport = opts?.transport || 'http';
   const caps = Array.isArray(capsIn?.mediaIn) ? capsIn : normalizeAdapterCapabilities(capsIn);
   const [hasImg, hasVid, hasAud] = [caps.mediaIn.includes('image'), caps.mediaIn.includes('video'), caps.mediaIn.includes('audio')];
+  const singleImage = role === 'grounder' || Boolean(caps.singleImageOnly) || Boolean(caps.pixelGrounder && !caps.multiImage);
+  const hasVideoFrames = Array.isArray(ir.videoFrames) && ir.videoFrames.length > 0;
+  const foldVideo = hasVideoFrames && (!hasVid || (transport !== 'realtime_duplex' && hasImg));
   let patch = null;
-  if (Array.isArray(ir.videoFrames) && ir.videoFrames.length > 0 && !hasVid) {
-    patch = hasImg
-      ? { screenshotUrl: ir.screenshotUrl || ir.videoFrames.at(-1), extraImages: [...(ir.extraImages ?? []), ...(ir.screenshotUrl ? ir.videoFrames : ir.videoFrames.slice(0, -1))], videoFrames: [] }
-      : { screenshotUrl: '', extraImages: [], videoFrames: [] };
+  if (foldVideo) {
+    if (hasImg) {
+      const imgs = [...new Set([ir.screenshotUrl, ...[...ir.videoFrames].reverse(), ...(ir.extraImages ?? [])].filter(Boolean))];
+      patch = { screenshotUrl: imgs[0] ?? '', extraImages: singleImage ? [] : imgs.slice(1), videoFrames: [] };
+    } else {
+      patch = { screenshotUrl: '', extraImages: [], videoFrames: [] };
+    }
+  } else if (hasImg && Array.isArray(ir.extraImages) && ir.extraImages.length > 0) {
+    if (singleImage) {
+      patch = { extraImages: [] };
+    } else {
+      const deduped = [...new Set(ir.extraImages.filter((u) => Boolean(u) && u !== ir.screenshotUrl))];
+      if (deduped.length !== ir.extraImages.length) patch = { extraImages: deduped };
+    }
   }
   if (!hasImg && (ir.screenshotUrl || ir.extraImages?.length)) patch = { ...(patch ?? {}), screenshotUrl: '', extraImages: [] };
   if (!hasAud && !caps.audioTranscription && Array.isArray(ir.sound) && ir.sound.length > 0) patch = { ...(patch ?? {}), sound: [] };
@@ -169,7 +183,9 @@ export function deriveRoutingContext(ir = {}, ctx = {}) {
   const turnPhase = ir.turnPhase || ctx.turnPhase || (ctx.awaitingConfirm || formStr.includes('yes') ? 'confirm' : jt.startsWith('The page has just told the user:') ? 'page_prompt' : isMid ? 'mid_job' : 'initial');
   const envCaps = ctx.envCaps ?? ir.envCaps ?? resolveEnvironmentCapabilities(ctx.environment ?? ir.environment ?? ctx.screen?.environment ?? (ir.taskKind === 'computer' ? { kind: 'desktop' } : null));
   const coverage = OBSERVATION_COVERAGES.includes(ir.coverage) ? ir.coverage : 'full';
-  const requiredMedia = ['text', ...(ir.videoFrames?.length ? ['video'] : []), ...((ir.screenshotUrl || ir.extraImages?.length) ? ['image'] : []), ...((!ctx.silent && !ir.silent && ir.sound?.length) ? ['audio'] : [])];
+  const isHttp = (ctx?.transport ?? ir?.transport) === 'http';
+  const hasVisual = Boolean(ir.screenshotUrl || ir.extraImages?.length || (isHttp && ir.videoFrames?.length));
+  const requiredMedia = ['text', ...((ir.videoFrames?.length && !isHttp) ? ['video'] : []), ...(hasVisual ? ['image'] : []), ...((!ctx.silent && !ir.silent && ir.sound?.length) ? ['audio'] : [])];
   const pageCaps = {
     hasCanvas: controls.some((c) => !c.out && (c.kind === 'drawing' || c.kind === 'canvas' || c.kind === 'corners' || String(c.kind ?? '').startsWith('drawn'))),
     hasSelect: controls.some((c) => !c.out && (c.kind === 'dropdown' || c.kind === 'list')),

@@ -133,10 +133,11 @@ function endpointSig(target, toOn, coordSpace, controls) {
 }
 
 function resolvePlanKeyChord(plan) {
+  const normKey = (k) => (k === ' ' ? 'Space' : String(k ?? '').trim());
   if (Array.isArray(plan?.keys) && plan.keys.length) {
-    return plan.keys.map((k) => String(k ?? '').trim()).filter(Boolean).join('+');
+    return plan.keys.map(normKey).filter(Boolean).join('+');
   }
-  return String(plan?.key ?? '').trim();
+  return normKey(plan?.key);
 }
 
 export function planSignature(plan, controls = []) {
@@ -154,7 +155,10 @@ export function planSignature(plan, controls = []) {
   const extra = plan.value !== undefined || plan.direction || plan.scale !== undefined
     ? `|${plan.value ?? ''}:${plan.direction ?? ''}:${plan.scale ?? ''}`
     : '';
-  return `${plan.op}|${tid}|${textSig}|${keySig}|${Math.sign(Number(plan.dy) || 0)}${surf}${extra}`;
+  const gameExtra = (plan.button && plan.button !== 'left') || plan.holdMs || plan.burst?.length
+    ? `|${plan.button ?? 'left'}:${plan.holdMs ?? 0}:${plan.burst?.length ?? 0}`
+    : '';
+  return `${plan.op}|${tid}|${textSig}|${keySig}|${Math.sign(Number(plan.dy) || 0)}${surf}${extra}${gameExtra}`;
 }
 
 function canonicalPlanKey(p, controls = []) {
@@ -169,6 +173,8 @@ function canonicalPlanKey(p, controls = []) {
     url: String(p?.url ?? ''),
     text: String(p?.text ?? ''),
     key: resolvePlanKeyChord(p),
+    button: p?.button ?? 'left',
+    holdMs: Number(p?.holdMs) || 0,
     value: p?.value ?? null,
     scale: p?.scale ?? null,
     direction: String(p?.direction ?? ''),
@@ -290,6 +296,7 @@ export function isExtraOpAdvertised(op, ir = {}, ctx = {}) {
   if (Array.isArray(list)) return list.includes(op);
   if (list instanceof Set) return list.has(op);
   const fx = ir?.fixes ?? ctx?.fixes ?? null;
+  if (op === 'hover') return Boolean(fx?.gamePlay && ir?.gameState?.active === true);
   if (op === 'drag' || op === 'zoom') return Boolean(fx?.dragZoom);
   if (['open_tab', 'switch_tab', 'navigate', 'back', 'forward'].includes(op)) return Boolean(fx?.multiTab);
   return true;
@@ -297,10 +304,12 @@ export function isExtraOpAdvertised(op, ir = {}, ctx = {}) {
 
 export function isOpSupported(op, ir = {}, ctx = {}) {
   const { envSets, callerSets } = collectSupportedOpSets(ir, ctx);
-  if (!META_TERMINAL_OPS.has(op) && envSets.some((s) => !s.has(op))) return false;
+  const fx = ir?.fixes ?? ctx?.fixes ?? null;
+  const allowGameHover = op === 'hover' && Boolean(fx?.gamePlay && (ir?.gameState?.active ?? ctx?.gameState?.active));
+  if (!META_TERMINAL_OPS.has(op) && envSets.some((s) => !s.has(op) && !(allowGameHover && s.has('click')))) return false;
   if (callerSets.some((s) => !s.has(op))) return false;
   if (envSets.length || callerSets.length) return true;
-  const fx = ir?.fixes ?? ctx?.fixes ?? null;
+  if (op === 'hover') return fx && Object.hasOwn(fx, 'gamePlay') ? Boolean(fx.gamePlay && ir?.gameState?.active !== false) : true;
   if (op === 'drag' || op === 'zoom') {
     if (fx && Object.hasOwn(fx, 'dragZoom')) return Boolean(fx.dragZoom) && (op === 'zoom' || isDragDecoderInstalled());
     if (ctx?.instructions && String(ctx.instructions).includes('{"do": "click"') && !String(ctx.instructions).includes('{"do": "drag"')) return false;
@@ -313,7 +322,18 @@ export function isOpSupported(op, ir = {}, ctx = {}) {
   return true;
 }
 
-function validateAndMapTargetSpec(rawSpec, transform, activeObsId, plan) {
+function gameplayStepExtras(plan, obs, opts) {
+  const btn = plan?.button === 'right' || plan?.button === 'middle' ? plan.button : '';
+  const rawHold = Math.round(Number(plan?.holdMs) || 0), holdMs = rawHold <= 0 ? 0 : Math.max(20, Math.min(2000, rawHold));
+  const afterMs = Number.isFinite(Number(plan?.afterMs)) && Number(plan.afterMs) > 0 ? Math.min(300, Math.round(Number(plan.afterMs))) : 0;
+  const burst = !opts?.__inBurst && Array.isArray(plan?.burst) && plan.burst.length > 0
+    ? plan.burst.slice(0, 3).map((sub) => planToJobStep(sub, obs, { ...opts, __inBurst: true }))
+    : null;
+  return { ...(btn && { button: btn }), ...(holdMs > 0 && { holdMs }), ...(afterMs > 0 && { afterMs }), ...(burst?.length && { burst }) };
+}
+
+function validateAndMapTargetSpec(rawSpec, transform, activeObsId, plan, extras = {}) {
+  const resolvedKey = (plan.op === 'key' || plan.op === 'hotkey') ? resolvePlanKeyChord(plan) : '';
   const fail = (reason) => ({
     do: plan.op, blockedReason: `nothing was done: ${reason}`, verificationStatus: VERIFICATION_STATUS.REFUSED,
     targetSpec: rawSpec, ...(plan.risk && { risk: String(plan.risk) }), ...(plan.rationale && { why: plan.rationale }),
@@ -329,7 +349,7 @@ function validateAndMapTargetSpec(rawSpec, transform, activeObsId, plan) {
     const [cx, cy] = rawSpec.kind === 'region' ? [Math.round(rawSpec.x + rawSpec.w / 2), Math.round(rawSpec.y + rawSpec.h / 2)] : [Math.round(rawSpec.x), Math.round(rawSpec.y)];
     if (cx < 0 || cy < 0) return fail('mapped_point_out_of_bounds');
     return {
-      do: plan.op, x: cx, y: cy, targetSpec: rawSpec,
+      do: plan.op, x: cx, y: cy, targetSpec: rawSpec, ...extras, ...(resolvedKey && { key: resolvedKey }),
       ...(rawSpec.kind === 'region' && { region: { x: rawSpec.x, y: rawSpec.y, w: rawSpec.w, h: rawSpec.h } }),
       ...((plan.op === 'type' || plan.op === 'tell') && { text: String(plan.text ?? '') }),
       ...(plan.risk && { risk: String(plan.risk) }), ...(plan.rationale && { why: plan.rationale }),
@@ -346,7 +366,7 @@ function validateAndMapTargetSpec(rawSpec, transform, activeObsId, plan) {
     if (rw <= 0 || rh <= 0 || rx < 0 || ry < 0 || rx + rw > width || ry + rh > height) return fail('mapped_point_out_of_bounds');
   }
   return {
-    do: plan.op, x: cx, y: cy, targetSpec: rawSpec,
+    do: plan.op, x: cx, y: cy, targetSpec: rawSpec, ...extras, ...(resolvedKey && { key: resolvedKey }),
     ...(rawSpec.kind === 'region' && { region: { x: mapped.x, y: mapped.y, w: mapped.w, h: mapped.h } }),
     ...((plan.op === 'type' || plan.op === 'tell') && { text: String(plan.text ?? '') }),
     ...(plan.risk && { risk: String(plan.risk) }), ...(plan.rationale && { why: plan.rationale }),
@@ -379,18 +399,19 @@ export function planToJobStep(plan, obsOrControls = [], opts = {}) {
       });
     }
   }
+  const extras = gameplayStepExtras(plan, obsOrControls, opts);
   const transform = opts?.coordinateTransform ?? opts?.coordTransform ?? obs?.coordinateTransform ?? obs?.coordTransform ?? null;
   const activeObsId = String(opts?.activeObsId ?? opts?.frameObsId ?? obs?.frameObsId ?? obs?.frame?.obsId ?? (obs?.recordType === 'observation' ? obs.obsId : '') ?? '');
   const rawSpec = plan.targetSpec ?? (transform && plan.targetId == null && Array.isArray(plan.point)
     ? createTargetSpec({ kind: 'point', x: plan.point[0], y: plan.point[1], coordSpace: plan.coordSpace || transform.fromSpace || 'view', frameObsId: activeObsId || transform.frameObsId || '' })
     : null);
   if (rawSpec && (rawSpec.kind === 'point' || rawSpec.kind === 'region')) {
-    return guardUnsupported(validateAndMapTargetSpec(rawSpec, transform, activeObsId, plan));
+    return guardUnsupported(validateAndMapTargetSpec(rawSpec, transform, activeObsId, plan, extras));
   }
-  const keepPoint = plan.targetId == null || plan.op === 'zoom' || controls.find((c) => c.n === plan.targetId)?.kind === 'slider';
+  const keepPoint = plan.targetId == null || plan.op === 'zoom' || plan.op === 'key' || plan.op === 'hover' || controls.find((c) => c.n === plan.targetId)?.kind === 'slider';
   const resolvedKey = (plan.op === 'key' || plan.op === 'hotkey') ? resolvePlanKeyChord(plan) : '';
   const step = canonicalizePointStep({
-    do: plan.op, ...(plan.targetId != null && { on: plan.targetId }), ...(plan.targetSpec && { targetSpec: plan.targetSpec }),
+    do: plan.op, ...extras, ...(plan.targetId != null && { on: plan.targetId }), ...(plan.targetSpec && { targetSpec: plan.targetSpec }),
     ...(plan.surfaceId && { surfaceId: String(plan.surfaceId) }), ...(plan.url && { url: String(plan.url) }),
     ...(keepPoint && plan.point && { point: plan.point, coordSpace: plan.coordSpace || 'view' }),
     ...(plan.from != null && { from: plan.from }), ...(plan.to != null && { to: plan.to }), ...(plan.toOn != null && { toOn: plan.toOn }),
@@ -416,6 +437,7 @@ export function planToWireText(plan, controls = [], opts = {}) {
     ...(s.row !== undefined && { row: s.row }), ...(s.column !== undefined && { column: s.column }),
     ...(s.table !== undefined && { table: s.table }), ...(s.what !== undefined && { what: s.what }),
     ...(s.text != null && { text: s.text }), ...(s.dy != null && { dy: s.dy }), ...(s.key != null && { key: s.key }),
+    ...(s.button && { button: s.button }), ...(s.holdMs && { holdMs: s.holdMs }), ...(s.burst && { burst: s.burst }),
   };
   return opts?.actionFirst ? JSON.stringify(s.why && opts.includeWhy ? { ...wire, why: s.why } : wire) : `${s.why ? `${s.why}\n` : ''}${JSON.stringify(wire)}`;
 }

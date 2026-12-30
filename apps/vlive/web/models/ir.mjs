@@ -85,23 +85,39 @@ export const asObservation = (ir = {}) => {
     frameObsId: ir.frameObsId || ir.frame?.obsId || '', frameConsumed: Boolean(ir.frameConsumed || ir.frame?.consumed),
     singleUseObservation: Boolean(ir.singleUseObservation || ir.envCaps?.singleUseObservation || ir.environment?.singleUseObservation),
     coordinateTransform: coordTransform, coordTransform, environment: ir.environment ?? null, envCaps: ir.envCaps ?? null,
-    turnIntent: null, turnPhase: '', pageCaps: null, stepState: null, targetQuery: '', targetLabel: '',
+    turnIntent: null, turnPhase: '', pageCaps: null, stepState: null, gameState: ir.gameState ?? null, targetQuery: '', targetLabel: '',
     proposals: [], critiques: [], fixes: {}, supportedOps: null, view: VIEW_BOX,
     ...ir, coordinateTransform: coordTransform, coordTransform, jobText: cleanSpokenJobLine(ir.jobText ?? ''), irKind: 'observation',
   };
 };
 
+const normPlanKey = (k) => (k === ' ' ? 'Space' : String(k ?? '').trim());
+const clampPlanHoldMs = (ms) => { const n = Math.round(Number(ms) || 0); return n <= 0 ? 0 : Math.max(20, Math.min(2000, n)); };
+const normPlanButton = (btn, lowOp) => {
+  const b = String(btn ?? (lowOp === 'right_click' ? 'right' : lowOp === 'middle_click' ? 'middle' : '')).trim().toLowerCase();
+  return b === 'right' || b === 'middle' || b === 'left' ? b : 'left';
+};
+
 export const asPlan = (ir = {}) => {
-  const key = ir.key !== undefined && String(ir.key).trim() !== ''
-    ? String(ir.key).trim()
-    : Array.isArray(ir.keys) ? ir.keys.map((k) => String(k ?? '').trim()).filter(Boolean).join('+') : '';
+  const rawOp = String(ir.op ?? 'wait').trim(), lowOp = rawOp.toLowerCase();
+  const op = lowOp === 'right_click' || lowOp === 'middle_click' || lowOp === 'left_click' ? 'click'
+    : (lowOp === 'mouse_move' || lowOp === 'cursor_move' ? 'hover' : (rawOp || 'wait'));
+  const button = normPlanButton(ir.button ?? ir.btn, lowOp);
+  const holdMs = clampPlanHoldMs(ir.holdMs ?? ir.durationMs ?? ir.ms);
+  const afterMs = Number.isFinite(Number(ir.afterMs)) && Number(ir.afterMs) > 0 ? Math.min(300, Math.round(Number(ir.afterMs))) : 0;
+  const key = ir.key !== undefined && normPlanKey(ir.key) !== ''
+    ? normPlanKey(ir.key)
+    : Array.isArray(ir.keys) ? ir.keys.map(normPlanKey).filter(Boolean).join('+') : '';
+  const burst = Array.isArray(ir.burst) && ir.burst.length > 0
+    ? ir.burst.slice(0, 3).filter((s) => s && typeof s === 'object').map((s) => asPlan({ ...s, burst: null }))
+    : null;
   return {
     op: 'wait', targetId: null, targetLabel: '', point: null, coordSpace: ir.point ? 'view' : null,
     targetSpec: ir.targetSpec ? createTargetSpec(ir.targetSpec) : null,
-    from: null, to: null, value: undefined, scale: undefined, direction: '', text: '', dy: 0, key, place: null,
+    from: null, to: null, value: undefined, scale: undefined, direction: '', text: '', dy: 0, key, button: 'left', holdMs: 0, burst: null, place: null,
     needsGrounding: false, noMutationRequired: false, verificationStatus: '', confidence: 1, risk: '',
     unsupported: false, blockedReason: '', surfaceId: '', url: '', rationale: '',
-    ...ir, key, ...(ir.targetSpec && { targetSpec: createTargetSpec(ir.targetSpec) }), irKind: 'plan',
+    ...ir, op, key, button, holdMs, ...(afterMs > 0 && { afterMs }), burst, ...(ir.targetSpec && { targetSpec: createTargetSpec(ir.targetSpec) }), irKind: 'plan',
   };
 };
 export const asVerify = (ir = {}) => ({ verdict: 'reject', issues: [], suggestedPlan: null, confidence: 1, ...ir, irKind: 'verify' });
