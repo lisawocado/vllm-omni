@@ -46,10 +46,18 @@ export function normalizeKeyName(rawKey, rawKeys = null) {
 
 export function normalizeActionStep(step) {
   if (!step || typeof step !== 'object') return step;
-  if (step.do !== 'key' && step.do !== 'hotkey') return step;
+  const holdMs = Number.isFinite(Number(step.holdMs)) && Number(step.holdMs) >= 20 ? Math.min(2000, Math.round(Number(step.holdMs))) : undefined;
+  const rawBtn = typeof step.button === 'string' ? step.button.trim().toLowerCase() : '';
+  const button = rawBtn === 'right' || rawBtn === 'middle' ? rawBtn : undefined;
+  if (step.do !== 'key' && step.do !== 'hotkey') {
+    const needXY = (step.do === 'click' || step.do === 'hover') && (step.on === undefined || step.on === null || step.on === '') && (step.x === undefined || step.y === undefined) && Array.isArray(step.point) && step.point.length >= 2 && Number.isFinite(Number(step.point[0])) && Number.isFinite(Number(step.point[1]));
+    if (needXY || (holdMs !== undefined && holdMs !== step.holdMs) || (button && button !== step.button)) return { ...step, ...(needXY && { x: Number(step.point[0]), y: Number(step.point[1]) }), ...(holdMs !== undefined && { holdMs }), ...(button && { button }) };
+    return step;
+  }
   const key = normalizeKeyName(step.key, step.keys);
   if (!key) return { ...step, do: 'key', key: '', invalidReason: 'missing_key', blockedReason: step.blockedReason || 'nothing was done: missing_key' };
-  return step.do === 'key' && step.key === key && !step.invalidReason ? step : { ...step, do: 'key', key };
+  const changed = step.do !== 'key' || step.key !== key || Boolean(step.invalidReason) || (holdMs !== undefined && holdMs !== step.holdMs);
+  return changed ? { ...step, do: 'key', key, ...(holdMs !== undefined && { holdMs }) } : step;
 }
 
 export function resolveNavProtectedCommit(step, target, controls, canPressFn, targetsOfFn) {
@@ -87,28 +95,36 @@ function numberOf(given, fixes, controls) {
   return isNumber ? n : word;
 }
 
-function parseOne(step, why, fixes, controls) {
-  const on = numberOf(step.on, fixes, controls);
+function parseOne(step, why, fixes, controls, inBurst = false) {
+  const [fx, list] = Array.isArray(fixes) ? [controls ?? {}, fixes] : [fixes ?? {}, controls];
+  const on = numberOf(step.on, fx, list);
   const { row, column, table, what } = step;
-  const isPlaced = fixes.map && [row, column, what].some((one) => one !== undefined && one !== null && one !== '');
-  const sliderClickAt =
-    (Array.isArray(fixes) ? controls?.dragZoom : fixes?.dragZoom) &&
-    step.do === 'click' &&
-    Array.isArray(step.at) &&
-    step.at.length === 2 &&
-    step.at.every(Number.isFinite)
-      ? { x: step.at[0], y: step.at[1] }
-      : {};
+  const isPair = (pt) => Array.isArray(pt) && pt.length === 2 && pt.every(Number.isFinite);
+  const isPlaced = fx.map && [row, column, what].some((one) => one !== undefined && one !== null && one !== '');
+  const sliderClickAt = fx.dragZoom && step.do === 'click' && isPair(step.at) ? { x: step.at[0], y: step.at[1] } : {};
   const place = isPlaced
     ? { ...Object.fromEntries(Object.entries({ row, column, table, what }).filter(([, one]) => one !== undefined && one !== null)), ...sliderClickAt }
     : sliderClickAt;
   const known = on !== undefined || isPlaced;
+  const gpOn = Boolean(fx.gamePlay);
+  const rawBtn = gpOn && typeof step.button === 'string' ? step.button.trim().toLowerCase() : '';
+  const button = rawBtn === 'right' || rawBtn === 'middle' ? rawBtn : '';
+  const holdMs = gpOn && Number.isFinite(Number(step.holdMs)) && Number(step.holdMs) >= 20 ? Math.min(2000, Math.round(Number(step.holdMs))) : 0;
+  const gpExtra = { ...(button && { button }), ...(holdMs && { holdMs }) };
   switch (step.do) {
-    case 'click':
-      if (!step.on && fixes.point && Array.isArray(step.at) && step.at.length === 2 && step.at.every(Number.isFinite)) {
-        return canonicalizePointStep({ do: 'click', x: step.at[0], y: step.at[1], why }, controls, true);
+    case 'click': {
+      const pt = isPair(step.at) ? step.at : (gpOn && isPair(step.point) ? step.point : (gpOn && Number.isFinite(step.x) && Number.isFinite(step.y) ? [step.x, step.y] : null));
+      if (!step.on && (fx.point || gpOn) && pt) {
+        return canonicalizePointStep({ do: 'click', x: pt[0], y: pt[1], ...gpExtra, why }, list, true);
       }
-      return known ? { do: 'click', on, ...place, why } : null;
+      return known ? { do: 'click', on, ...place, ...gpExtra, why } : null;
+    }
+    case 'hover': {
+      if (!gpOn) return null;
+      const pt = isPair(step.at) ? step.at : isPair(step.point) ? step.point : (Number.isFinite(step.x) && Number.isFinite(step.y) ? [step.x, step.y] : null);
+      if (!step.on && pt) return { do: 'hover', x: pt[0], y: pt[1], why };
+      return known ? { do: 'hover', on, ...place, why } : null;
+    }
     case 'type':
       return known && step.text !== undefined ? { do: 'type', on, text: String(step.text), ...place, why } : null;
     case 'scroll':
@@ -135,7 +151,12 @@ function parseOne(step, why, fixes, controls) {
     case 'key':
     case 'hotkey': {
       const key = normalizeKeyName(step.key, step.keys);
-      return key ? { do: 'key', key, why } : { do: 'key', key: '', invalidReason: 'missing_key', blockedReason: 'nothing was done: missing_key', why };
+      if (!key) return { do: 'key', key: '', invalidReason: 'missing_key', blockedReason: 'nothing was done: missing_key', why };
+      const pt = gpOn ? (isPair(step.point) ? [step.point[0], step.point[1]] : isPair(step.at) ? [step.at[0], step.at[1]] : null) : null;
+      const burst = gpOn && !inBurst && Array.isArray(step.burst)
+        ? step.burst.slice(0, 3).map((sub) => (sub && typeof sub === 'object' ? parseOne(sub, '', fx, list, true) : null)).filter((sub) => sub && ['key', 'hover', 'click'].includes(sub.do))
+        : [];
+      return { do: 'key', key, ...(pt && { point: pt }), ...(holdMs && { holdMs }), ...(burst.length && { burst }), why };
     }
     case 'done':
       return { do: 'done', why };
@@ -214,18 +235,23 @@ function cleanWhyPrefix(prefix) {
 }
 
 function contiguousSteps(text) {
-  const raw = String(text);
-  const found = [];
-  let openAt = -1;
+  const [raw, found, opens] = [String(text), [], []];
   for (let i = 0; i < raw.length; i += 1) {
-    if (raw[i] === '{') openAt = i;
-    else if (raw[i] === '}' && openAt >= 0) {
-      const piece = raw.slice(openAt, i + 1);
-      try {
-        const step = JSON.parse(piece);
-        if (typeof step?.do === 'string') found.push({ step, from: openAt, to: i + 1 });
-      } catch { /* non-JSON braces */ }
-      openAt = -1;
+    if (raw[i] === '{') {
+      opens.push(i);
+      if (opens.length > 8) opens.shift();
+    } else if (raw[i] === '}' && opens.length > 0) {
+      for (let k = 0; k < opens.length; k += 1) {
+        try {
+          const step = JSON.parse(raw.slice(opens[k], i + 1));
+          if (typeof step?.do === 'string') {
+            while (found.length && found.at(-1).from >= opens[k]) found.pop();
+            found.push({ step, from: opens[k], to: i + 1 });
+            opens.length = k;
+            break;
+          }
+        } catch { /* non-JSON or inner braces */ }
+      }
     }
   }
   if (!found.length) return { items: [], why: '' };
@@ -269,13 +295,19 @@ function extractCovers(now) {
 
 export function told(step, controls, fixes) {
   if (!step) return doing.NO_STEP;
-  canonicalizePointStep(step, controls, true);
+  if (step.do === 'key') {
+    const probed = canonicalizePointStep(step, controls, false);
+    if (probed?.blockedReason) step.blockedReason = probed.blockedReason;
+  } else {
+    canonicalizePointStep(step, controls, true);
+  }
   if (step.spot) return doing.clickInside(step.spot.what, step.spot.name);
   const target = step.goal ?? aimed(controls, step);
   const covers = target && isDrawn(target.kind) ? extractCovers(target.now) : '';
   const isLost = !target && !step.on && [step.row, step.column].some((one) => one !== undefined);
   const meant = isLost && doing.lostCell(step);
   const what = target ? (covers ? doing.covering(target.kind, covers) : called(target)) : meant || nameless(step.on, fixes);
+  const holdSuffix = step.holdMs >= 20 ? ` (hold ${Math.round(step.holdMs)}ms)` : '';
   switch (step.do) {
     case 'open_tab':
       return doing.openTab(step.url ?? step.to ?? '');
@@ -287,14 +319,21 @@ export function told(step, controls, fixes) {
       return doing.goBack();
     case 'forward':
       return doing.goForward();
-    case 'click':
-      return step.on || meant ? doing.click(what) : doing.clickAt(Math.round(step.x), Math.round(step.y));
+    case 'click': {
+      const base = step.on || meant ? doing.click(what) : doing.clickAt(Math.round(step.x), Math.round(step.y));
+      const withBtn = (step.button === 'right' || step.button === 'middle') && base.startsWith('click ') ? `${step.button}-${base}` : base;
+      return `${withBtn}${holdSuffix}`;
+    }
+    case 'hover':
+      return step.on || meant ? `hover over ${what}` : `hover at ${Math.round(step.x)},${Math.round(step.y)}`;
     case 'type':
       return doing.type(step.text, what);
     case 'scroll':
       return Math.abs(step.dy) < 1 ? doing.WAIT : doing.scroll(step.dy < 0, what);
-    case 'key':
-      return doing.press(step.key);
+    case 'key': {
+      const kp = Array.isArray(step.point) && step.point.length === 2 ? step.point : (Number.isFinite(step.x) && Number.isFinite(step.y) ? [step.x, step.y] : null);
+      return `${doing.press(step.key)}${kp ? ` at ${Math.round(kp[0])},${Math.round(kp[1])}` : ''}${holdSuffix}`;
+    }
     case 'drag': {
       const start = step.on ? what : step.from ? `${Math.round(step.from[0])},${Math.round(step.from[1])}` : doing.THE_PAGE;
       const toCtrl = step.toOn !== undefined ? aimed(controls, { on: step.toOn }) : undefined;

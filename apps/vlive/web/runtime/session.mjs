@@ -4,6 +4,7 @@
 import { CHUNK_MS, errorOf, SAMPLE_RATE } from '../lib/protocol.mjs';
 import * as modelRegistry from '../models/index.mjs';
 import { activeModel, question } from '../models/index.mjs';
+import { isRetryableRealtimeError, negotiateVisualTransport, SERVER_BUSY } from './duplex_guard.mjs';
 import * as liveLoop from './live_loop.mjs';
 import { Microphone, NO_MICROPHONE } from './microphone.mjs';
 import { createSessionGraph, resolveTopology } from './model_graph.mjs';
@@ -16,7 +17,6 @@ const MAX_UNSENT_BYTES = 256 * 1024;
 const OPEN_TIMEOUT_MS = 30_000;
 const CLOSE_TIMEOUT_MS = 1000;
 const LIST_TIMEOUT_MS = 30_000; // A small card with several users needs more than ten seconds for a list of steps.
-const SERVER_BUSY = 'The server is busy with another session. Close that one, or press Start again in a minute.';
 
 function realtimeUrl(server, model) {
   const base = new URL(typeof server === 'string' ? server : server.href);
@@ -348,8 +348,8 @@ export class Session {
         this.agent.handle(event);
       } else if (event.type === 'error') {
         this.#clearOpenTimer();
-        const { code, message } = errorOf(event);
-        this.end(code === 'resource_exhausted' ? SERVER_BUSY : `The server refused the session: ${message}`);
+        const err = errorOf(event);
+        this.end(isRetryableRealtimeError(err, event) ? SERVER_BUSY : `The server refused the session: ${err.message}`);
       } else if (event.type === 'session.created') {
         this.#clearOpenTimer();
         this.#begin(event.session?.capabilities ?? {});
@@ -366,8 +366,7 @@ export class Session {
       return;
     }
     const requiresVideo = Array.isArray(capabilities?.required_input_modalities) && capabilities.required_input_modalities.includes('video');
-    const visualTransport = liveLoop.negotiateVisualTransport?.(capabilities, runAdapter?.capabilities)
-      ?? (capabilities.supports_image_input ? 'still_image' : 'none');
+    const visualTransport = negotiateVisualTransport(capabilities, runAdapter?.capabilities);
     this.visualTransport = visualTransport;
     if (requiresVideo && visualTransport !== 'audio_paired_video_frames') {
       this.end('This model cannot send the live video frames required by this server.');
@@ -398,7 +397,8 @@ export class Session {
     this.ready = true;
     this.note('session_ready', this.run);
     this.status('Listening');
-    this.agent.setCapabilities?.(capabilities, runAdapter?.capabilities);
+    if (typeof this.agent.setCapabilities === 'function') this.agent.setCapabilities(capabilities, runAdapter?.capabilities);
+    else this.agent.handle?.({ type: 'session.created', session: { capabilities } });
     if (this.#waiting) this.agent.restarted(() => this.#replay());
     else this.agent.start?.();
   }

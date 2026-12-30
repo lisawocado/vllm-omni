@@ -49,6 +49,7 @@ globalThis.vlive ??= (() => {
   let isMapped = false;
   let isFullText = false;
   let isPoint = false;
+  let isGamePlayEnabled = false;
 
   // Per-scan WeakMap caches avoid O(N^2) layout/style reflows on large pages and clear at `endScan()` so live queries stay fresh.
   let caches = null;
@@ -792,7 +793,193 @@ globalThis.vlive ??= (() => {
     return { rows, lefts, count: cells.length };
   }
 
+  const GAME_BOARD_TOKENS = new Set([
+    'game', 'board', 'grid', 'puzzle', 'mines', 'mine', 'minesweeper', 'wordle', 'sudoku',
+    'chess', 'checkers', 'solitaire', 'tile', 'tiles', 'arena', 'tictactoe', 'gobang', 'othello',
+  ]);
+  const EXITING_TILE_TOKENS = new Set(['exiting', 'removing', 'removed', 'ghost', 'hidden', 'fade-out', 'tile-merged-old']);
+  const HUD_CUE_TOKENS = new Set([
+    'score', 'best', 'high', 'highscore', 'level', 'lvl', 'lives', 'life', 'hp', 'health', 'turn', 'move', 'moves',
+    'row', 'wave', 'round', 'flags', 'mines', 'streak', 'combo', 'coins', 'gold', 'stage',
+  ]);
+  const HUD_PHRASES = ['game over', 'you win', 'you won', 'victory', 'paused', '分数', '得分', '最高', '关卡', '生命'];
+  const HUD_SENSITIVE_TOKENS = new Set([
+    'password', 'passcode', 'pin', 'cvv', 'cvc', 'otp', 'secret', 'token', 'apikey', 'card', 'ssn', 'iban',
+    '密码', '口令', '验证码', 'パスワード', '暗証番号', '비밀번호', 'contraseña', 'clave',
+  ]);
+
+  function splitIdentTokens(str) {
+    const s = String(str ?? '').toLowerCase();
+    const out = [];
+    let cur = '';
+    for (const ch of s) {
+      if (isAsciiAlnum(ch)) cur += ch;
+      else if (cur) { out.push(cur); cur = ''; }
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  function hasGameBoardCue(el) {
+    for (let cur = el, depth = 0; cur && cur !== document.body && depth < 3; cur = parentOf(cur), depth += 1) {
+      const attrs = [cur.id, typeof cur.className === 'string' ? cur.className : '', cur.getAttribute?.('aria-label'), cur.getAttribute?.('data-testid')];
+      if (attrs.some((v) => v && splitIdentTokens(v).some((t) => GAME_BOARD_TOKENS.has(t)))) return true;
+    }
+    return false;
+  }
+
+  function isExitingOverlayNode(el, stopAt) {
+    for (let cur = el; cur && cur !== stopAt && cur !== document.body; cur = parentOf(cur)) {
+      if (!isShown(cur) || cur.getAttribute?.('aria-hidden') === 'true') return true;
+      const st = styleOf(cur);
+      const op = st.opacity === '' ? 1 : Number(st.opacity);
+      if (st.display === 'none' || st.visibility === 'hidden' || (Number.isFinite(op) && op <= 0.02)) return true;
+      const cls = typeof cur.className === 'string' ? cur.className : '';
+      if (cls && splitIdentTokens(cls).some((t) => EXITING_TILE_TOKENS.has(t))) return true;
+    }
+    return false;
+  }
+
+  function isDisqualifiedGameContainer(box) {
+    if (!box || fits(box, 'form, table, nav, header, footer, ul, ol, dl, select, a[href], button')) return true;
+    if (closestOf(box, 'form, table, nav, select, svg, [role=listbox], [role=menu], [role=menubar], [role=dialog]')) return true;
+    return Boolean(box.querySelector?.('input:not([type=button]), select, textarea, form, table'));
+  }
+
+  function isCalendarDayGrid(cells, cols) {
+    if (cols !== 7 || cells.length < 21) return false;
+    const days = cells.map((c) => Number(clean(wordsOf(c)))).filter((n) => Number.isInteger(n) && n >= 1 && n <= 31);
+    return new Set(days).size >= 20;
+  }
+
+  function pickTopmostTile(a, b) {
+    if (!a) return b;
+    const za = parseInt(styleOf(a).zIndex, 10) || 0;
+    const zb = parseInt(styleOf(b).zIndex, 10) || 0;
+    if (zb !== za) return zb > za ? b : a;
+    const pos = a.compareDocumentPosition ? a.compareDocumentPosition(b) : 0;
+    return pos & 4 ? b : a;
+  }
+
+  function uniformSlotGridOf(container, maxCellPx) {
+    const kids = partsOf(container).filter(isShown);
+    const firstLen = kids[0] ? childrenOf(kids[0]).length : 0;
+    const isRows = kids.length > 1 && firstLen > 1 && kids.every((row) => childrenOf(row).length === firstLen) && areLines(kids);
+    const cells = (isRows ? kids.flatMap((row) => childrenOf(row)) : kids).filter(isShown);
+    if (
+      cells.length < 6 ||
+      cells.length > 256 ||
+      cells.some((cell) => fits(cell, 'a[href], option, li a, p, h1, h2, h3, br, label') || wordsOf(cell).length > 24 || cell.querySelector?.('a[href], input:not([type=button]), select, textarea, p, ul, ol'))
+    ) {
+      return null;
+    }
+    const boxes = cells.map(rectOf);
+    const usual = (side) => boxes.map((one) => one[side]).sort((a, b) => a - b)[Math.floor(boxes.length / 2)];
+    const [width, height] = [usual('width'), usual('height')];
+    const isLike = (one) => Math.abs(one.width - width) <= 0.22 * width + 3 && Math.abs(one.height - height) <= 0.22 * height + 3;
+    if (Math.min(width, height) < 12 || Math.max(width, height) > maxCellPx || width > 4 * height || height > 4 * width || !boxes.every(isLike)) return null;
+    const grid = bucketGrid(cells, boxes, width / 2, height / 2, 2, 2, 0.7);
+    if (!grid || grid.rows.length > 16 || grid.lefts.length > 16) return null;
+    return { ...grid, cellWidth: width, cellHeight: height, cells, boxes };
+  }
+
+  function resolveSingleSlotWinner(slotCell) {
+    const kids = childrenOf(slotCell).filter((k) => !isExitingOverlayNode(k, slotCell) && clean(k.getAttribute?.('aria-label') || k.textContent || ''));
+    if (kids.length <= 1) {
+      const allKids = childrenOf(slotCell);
+      if (allKids.length > 1 && kids.length === 1 && allKids.some((k) => isExitingOverlayNode(k, slotCell))) return kids[0];
+      return slotCell;
+    }
+    const sr = rectOf(slotCell);
+    const overlapping = kids.filter((k) => {
+      const kr = rectOf(k);
+      return kr.width >= 0.4 * sr.width && kr.height >= 0.4 * sr.height;
+    });
+    if (overlapping.length < 2) return slotCell;
+    return overlapping.reduce((best, cur) => pickTopmostTile(best, cur), null) ?? slotCell;
+  }
+
+  function overlayGameBoardOf(box) {
+    if (!isGamePlayEnabled || isDisqualifiedGameContainer(box)) return null;
+    const layers = childrenOf(box).filter(isShown);
+    if (layers.length >= 2 && layers.length <= 6) {
+      let slotLayer = null;
+      let slotGrid = null;
+      for (const layer of layers) {
+        const g = uniformSlotGridOf(layer, 420);
+        if (g && (!slotGrid || g.count > slotGrid.count)) {
+          slotLayer = layer;
+          slotGrid = g;
+        }
+      }
+      if (slotLayer && slotGrid && !isCalendarDayGrid(slotGrid.cells, slotGrid.lefts.length)) {
+        const boardRect = rectOf(box);
+        const rows = slotGrid.rows.map((r) => r.map((c) => (c ? resolveSingleSlotWinner(c) : c)));
+        const rowCenters = slotGrid.rows.map((r) => {
+          const sample = r.find(Boolean);
+          const rr = sample ? rectOf(sample) : boardRect;
+          return rr.top + rr.height / 2;
+        });
+        const colCenters = Array.from({ length: slotGrid.lefts.length }, (_, ci) => {
+          const sample = slotGrid.rows.map((r) => r[ci]).find(Boolean);
+          const cr = sample ? rectOf(sample) : boardRect;
+          return cr.left + cr.width / 2;
+        });
+        const winners = rows.map((r) => r.map(() => null));
+        for (const layer of layers) {
+          if (layer === slotLayer) continue;
+          const candidates = childrenOf(layer).flatMap((child) => {
+            const grand = childrenOf(child);
+            return grand.length > 1 && !clean(child.getAttribute?.('aria-label') || '') && wordsOf(child).length > 8 ? grand : [child];
+          });
+          for (const tile of candidates) {
+            if (isExitingOverlayNode(tile, layer)) continue;
+            const txt = clean(tile.getAttribute?.('aria-label') || tile.textContent || '');
+            const tr = rectOf(tile);
+            if (!txt || txt.length > 16 || tr.width < 8 || tr.height < 8) continue;
+            const cx = tr.left + tr.width / 2;
+            const cy = tr.top + tr.height / 2;
+            if (cx < boardRect.left - 8 || cx > boardRect.right + 8 || cy < boardRect.top - 8 || cy > boardRect.bottom + 8) continue;
+            let bestR = 0;
+            let bestDy = Infinity;
+            for (let ri = 0; ri < rowCenters.length; ri += 1) {
+              const dy = Math.abs(cy - rowCenters[ri]);
+              if (dy < bestDy) { bestDy = dy; bestR = ri; }
+            }
+            let bestC = 0;
+            let bestDx = Infinity;
+            for (let ci = 0; ci < colCenters.length; ci += 1) {
+              const dx = Math.abs(cx - colCenters[ci]);
+              if (dx < bestDx) { bestDx = dx; bestC = ci; }
+            }
+            if (bestDx <= slotGrid.cellWidth * 0.85 && bestDy <= slotGrid.cellHeight * 0.85) {
+              winners[bestR][bestC] = pickTopmostTile(winners[bestR][bestC], tile);
+            }
+          }
+        }
+        for (let ri = 0; ri < rows.length; ri += 1) {
+          for (let ci = 0; ci < slotGrid.lefts.length; ci += 1) {
+            if (winners[ri][ci]) rows[ri][ci] = winners[ri][ci];
+          }
+        }
+        return { rows, lefts: slotGrid.lefts, count: slotGrid.count, isGameBoard: true };
+      }
+    }
+    const direct = uniformSlotGridOf(box, 420);
+    if (!direct || isCalendarDayGrid(direct.cells, direct.lefts.length)) return null;
+    const isSquareish = Math.abs(direct.cellWidth - direct.cellHeight) <= 0.35 * Math.max(direct.cellWidth, direct.cellHeight) + 6;
+    const compactCells = direct.cells.every((c) => clean(wordsOf(c)).length <= 4);
+    const qualifies = hasGameBoardCue(box) || Math.max(direct.cellWidth, direct.cellHeight) > 170 || (isSquareish && compactCells && direct.count >= 9);
+    if (!qualifies) return null;
+    const rows = direct.rows.map((r) => r.map((c) => (c ? resolveSingleSlotWinner(c) : c)));
+    return { rows, lefts: direct.lefts, count: direct.count, isGameBoard: true };
+  }
+
   function boardOf(box) {
+    if (isGamePlayEnabled) {
+      const gameBoard = overlayGameBoardOf(box);
+      if (gameBoard) return gameBoard;
+    }
     const kids = partsOf(box).filter(isShown);
     const { length } = kids[0] ? childrenOf(kids[0]) : [];
     const isRows = kids.length > 1 && length > 1 && kids.every((row) => childrenOf(row).length === length) && areLines(kids);
@@ -849,7 +1036,9 @@ globalThis.vlive ??= (() => {
       if (!board) continue;
       const blank = document.createElement('i');
       const rows = board.rows.map((row) => Array.from({ length: board.lefts.length }, (_, index) => row[index] ?? blank));
-      const grid = gridOf(element, board.isSheet || rows[0].every(wordsOf) ? 'table' : 'board', rows, board.names);
+      const gridKind = board.isGameBoard ? 'board' : (board.isSheet || rows[0].every(wordsOf) ? 'table' : 'board');
+      const grid = gridOf(element, gridKind, rows, board.isGameBoard ? [] : board.names);
+      if (board.isGameBoard) grid.isGameBoard = true;
       for (const row of grid.rows) row.cells = row.cells.filter(({ element: cell }) => cell !== blank);
       grids.push(grid);
       gridRoots.add(element);
@@ -1092,7 +1281,14 @@ globalThis.vlive ??= (() => {
     for (const element of drawingsOn()) {
       const spot = placeOf(element) ?? spotOf(element);
       if (!spot) continue;
-      const drawing = { element, kind: 'drawing', name: cut(headingOver(element) || clean(element.ariaLabel) || clean(element.getAttribute('title')), MOST_NAME), value: '', now: '', of: '', place: '', hot: true, ...spot, rect: rectOf(element), cut: cutOff(element) };
+      const isCanvasEl = fits(element, 'canvas');
+      const drawing = {
+        element,
+        kind: 'drawing',
+        name: cut(headingOver(element) || clean(element.ariaLabel) || clean(element.getAttribute('title')), MOST_NAME),
+        value: '', now: '', of: '', place: '', hot: true, ...spot, rect: rectOf(element), cut: cutOff(element),
+        ...(isGamePlayEnabled && isCanvasEl ? { isCanvas: true } : {}),
+      };
       insert(drawing);
       if (!(typeof SVGElement !== 'undefined' && element instanceof SVGElement)) continue;
       const words = [...element.querySelectorAll('text')].filter((one) => isShown(one) && clean(one.textContent)).map((one) => ({ element: one, name: clean(one.textContent), rect: rectOf(one) }));
@@ -1576,6 +1772,7 @@ globalThis.vlive ??= (() => {
       const list = Array.isArray(fixes) ? fixes : Object.keys(fixes || {}).filter((k) => fixes[k]);
       isDragZoomEnabled = list.includes('dragZoom');
       isStructuredIOEnabled = list.includes('structuredIO');
+      isGamePlayEnabled = list.includes('gamePlay');
       const out = rawLook(list);
       if ((isStructuredIOEnabled || isDragZoomEnabled) && Array.isArray(out?.controls)) {
         const byId = new Map(listed.map((one) => [idOf(one.element), one]));
@@ -2184,15 +2381,224 @@ globalThis.vlive ??= (() => {
     ...(one.kind !== 'scroll area' && restless.has(element) && { restless: true }),
   });
 
+  let lumaScratchCanvas = null;
+  function readCanvasLuma16x16(canvas) {
+    try {
+      const is2d = Boolean(canvas.getContext?.('2d'));
+      const isWebGl = !is2d || canvas.dataset?.webgl === 'true' || canvas.__isWebGl === true;
+      lumaScratchCanvas ??= Object.assign(document.createElement('canvas'), { width: 16, height: 16 });
+      const ctx = lumaScratchCanvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return { luma16x16: null, uniformReadback: true, isWebGl };
+      ctx.clearRect(0, 0, 16, 16);
+      ctx.drawImage(canvas, 0, 0, 16, 16);
+      const rgba = ctx.getImageData(0, 0, 16, 16).data;
+      const luma = new Array(256);
+      let [lo, hi] = [255, 0];
+      for (let i = 0; i < 256; i += 1) {
+        const o = i * 4;
+        const v = (77 * rgba[o] + 150 * rgba[o + 1] + 29 * rgba[o + 2]) >> 8;
+        luma[i] = v;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      return { luma16x16: luma, uniformReadback: hi - lo <= 2, isWebGl };
+    } catch {
+      return { luma16x16: null, uniformReadback: true, isWebGl: true };
+    }
+  }
+
+  function hasEmailLikeAt(s) {
+    for (let i = 1; i + 1 < s.length; i += 1) {
+      if (s[i] === '@' && !isWhitespaceCp(s.codePointAt(i - 1)) && !isWhitespaceCp(s.codePointAt(i + 1))) return true;
+    }
+    return false;
+  }
+
+  function hasLongDigitRun(s, minRun = 8) {
+    let run = 0;
+    for (const ch of s) {
+      if (digitValueOf(ch) >= 0) {
+        run += 1;
+        if (run >= minRun) return true;
+      } else {
+        run = 0;
+      }
+    }
+    return false;
+  }
+
+  function isSafeHudString(raw) {
+    const s = clean(raw);
+    if (!s || s.length > 60 || hasEmailLikeAt(s) || hasLongDigitRun(s, 8)) return false;
+    const low = s.toLowerCase();
+    const toks = splitIdentTokens(low);
+    if (toks.some((t) => HUD_SENSITIVE_TOKENS.has(t))) return false;
+    for (const w of HUD_SENSITIVE_TOKENS) if (!isAsciiAlpha(w[0]) && s.includes(w)) return false;
+    return true;
+  }
+
+  const HUD_CLOCK_WORDS = new Set(['time', 'timer', 'clock', 'elapsed', 'am', 'pm', 's', 'sec', 'min']);
+  function isClockOrTimerHud(s, toks) {
+    let hasColonClock = false;
+    for (let i = 1; i + 1 < s.length; i += 1) {
+      if (s[i] === ':' && digitValueOf(s[i - 1]) >= 0 && digitValueOf(s[i + 1]) >= 0) {
+        hasColonClock = true;
+        break;
+      }
+    }
+    const wordOnly = toks.filter((t) => [...t].some((ch) => isAsciiAlpha(ch)));
+    if (hasColonClock && wordOnly.every((w) => HUD_CLOCK_WORDS.has(w))) return true;
+    return wordOnly.length > 0 && wordOnly.every((w) => HUD_CLOCK_WORDS.has(w));
+  }
+
+  function isRestlessSubtree(el) {
+    if (restless.has(el)) return true;
+    for (const child of el.querySelectorAll?.('*') ?? []) {
+      if (restless.has(child)) return true;
+    }
+    return false;
+  }
+
+  function collectSanitizedGameHud(boardOrCanvasEl) {
+    const out = [];
+    const seen = new Set();
+    const candidates = [
+      ...document.querySelectorAll('[role=status], [aria-live], output, [id*="score" i], [class*="score" i], [id*="hud" i], [class*="hud" i], [class*="best" i], [class*="lives" i], [class*="level" i], [class*="mines" i]'),
+    ];
+    for (const el of candidates) {
+      if (out.length >= 4) break;
+      if (!el || !isShown(el) || isPersonal(el) || isRestlessSubtree(el) || (boardOrCanvasEl && holds(boardOrCanvasEl, el))) continue;
+      if (closestOf(el, 'form, dialog, [role=dialog]') || el.querySelector?.('input, textarea, select')) continue;
+      const text = clean(el.innerText ?? el.textContent ?? '');
+      if (!text || text.length > 60 || seen.has(text)) continue;
+      const low = text.toLowerCase();
+      const toks = splitIdentTokens(low);
+      if (isClockOrTimerHud(text, toks)) continue;
+      const isStatusRole = el.matches?.('[role=status], [aria-live], output');
+      const hasCue = isStatusRole || toks.some((t) => HUD_CUE_TOKENS.has(t)) || HUD_PHRASES.some((p) => low.includes(p));
+      if (!hasCue || !isSafeHudString(text)) continue;
+      seen.add(text);
+      out.push(text);
+    }
+    return out;
+  }
+
+  function countOpenDialogs() {
+    let count = 0;
+    for (const el of document.querySelectorAll('dialog[open], [role=dialog], [role=alertdialog]')) {
+      if (el.tagName !== 'DIALOG' && el.getAttribute?.('aria-hidden') === 'true') continue;
+      if (isShown(el)) count += 1;
+    }
+    return count;
+  }
+
+  function primaryGameElement() {
+    if (!isGamePlayEnabled) return null;
+    let bestCanvas = null;
+    let bestArea = 0;
+    for (const c of document.querySelectorAll('canvas')) {
+      if (!isShown(c) || closestOf(c, 'a[href], button, form')) continue;
+      const r = rectOf(c);
+      if (r.width >= 120 && r.height >= 120 && r.width * r.height > bestArea) {
+        bestCanvas = c;
+        bestArea = r.width * r.height;
+      }
+    }
+    if (bestCanvas) return bestCanvas;
+    const gameGrid = gridsOn().find((g) => g.kind === 'board' && g.isGameBoard);
+    return gameGrid?.element ?? null;
+  }
+
+  function sampleGameSurface(precomputedGrids = null) {
+    const dialogCount = countOpenDialogs();
+    if (!isGamePlayEnabled) {
+      return { active: false, boardSig: '', boardLines: [], gameHud: [], rect: null, luma16x16: null, uniformReadback: false, dialogCount };
+    }
+    const ownScan = !caches;
+    if (ownScan) beginScan();
+    try {
+      let bestCanvas = null;
+      let bestCanvasRect = null;
+      let bestArea = 0;
+      for (const c of document.querySelectorAll('canvas')) {
+        if (!isShown(c) || closestOf(c, 'a[href], button, form')) continue;
+        const r = rectOf(c);
+        if (r.width >= 120 && r.height >= 120 && r.width * r.height > bestArea) {
+          bestCanvas = c;
+          bestCanvasRect = r;
+          bestArea = r.width * r.height;
+        }
+      }
+      const grids = precomputedGrids ?? gridsOn();
+      const gameGrid = grids.find((g) => g.kind === 'board' && g.isGameBoard) ?? null;
+      if (!bestCanvas && !gameGrid) {
+        return { active: false, boardSig: '', boardLines: [], gameHud: [], rect: null, luma16x16: null, uniformReadback: false, dialogCount };
+      }
+      const boardLines = [];
+      const sigRows = [];
+      if (gameGrid) {
+        const colCount = gameGrid.columns.length;
+        for (const row of gameGrid.rows) {
+          const vals = Array.from({ length: colCount }, (_, ci) => {
+            const hit = row.cells.find((c) => c.column === ci);
+            return hit ? (shownIn(hit.element) || '.') : '.';
+          });
+          boardLines.push(`r${row.name}: ${vals.join(' | ')}`);
+          sigRows.push(vals.join('\t'));
+        }
+      }
+      if (bestCanvas && bestCanvasRect) {
+        const { luma16x16, uniformReadback, isWebGl } = readCanvasLuma16x16(bestCanvas);
+        const rect = {
+          x: Math.round(bestCanvasRect.left), y: Math.round(bestCanvasRect.top),
+          w: Math.round(bestCanvasRect.width), h: Math.round(bestCanvasRect.height),
+          isCanvas: true, isWebGl,
+        };
+        return {
+          active: true,
+          boardSig: sigRows.join('\n'),
+          boardLines,
+          gameHud: collectSanitizedGameHud(bestCanvas),
+          rect,
+          luma16x16,
+          uniformReadback,
+          dialogCount,
+        };
+      }
+      const gr = rectOf(gameGrid.element);
+      const rect = {
+        x: Math.round(gr.left), y: Math.round(gr.top),
+        w: Math.round(gr.width), h: Math.round(gr.height),
+        isCanvas: false, isWebGl: false,
+      };
+      return {
+        active: true,
+        boardSig: sigRows.join('\n'),
+        boardLines,
+        gameHud: collectSanitizedGameHud(gameGrid.element),
+        rect,
+        luma16x16: null,
+        uniformReadback: false,
+        dialogCount,
+      };
+    } finally {
+      if (ownScan) endScan();
+    }
+  }
+
   function look(fixes = []) {
     beginScan();
     try {
+      const list = Array.isArray(fixes) ? fixes : Object.keys(fixes || {}).filter((k) => fixes[k]);
       isStepping = false;
-      isMapped = fixes.includes('map') || fixes.includes('richReader');
-      isFullText = fixes.includes('fullText') || isMapped;
-      isPoint = fixes.includes('point') || isMapped;
+      isGamePlayEnabled = list.includes('gamePlay');
+      const baseMapped = list.includes('map') || list.includes('richReader');
       cursor = focused();
       findRestless();
+      const hasActiveGame = isGamePlayEnabled && Boolean(primaryGameElement());
+      isMapped = baseMapped || hasActiveGame;
+      isFullText = list.includes('fullText') || baseMapped;
+      isPoint = list.includes('point') || isMapped;
       const { things, areas } = read();
       const grids = isMapped ? mapOf(things) : [];
       tellApart(things);
@@ -2210,15 +2616,21 @@ globalThis.vlive ??= (() => {
       let n = 0;
       for (const one of listed) {
         one.n = one.hot ? (n += 1) : 0;
-        if (one.n && fixes.includes('letters')) one.tag = letterFor(n);
+        if (one.n && list.includes('letters')) one.tag = letterFor(n);
         if (one.hot) Object.assign(one, guardOf(one, one.name));
       }
       listedCells = [];
       for (const grid of grids) n = numbered(grid, n);
       if (isMapped) for (const one of listed) if (!one.hot && SILENT_KINDS.has(one.kind)) one.silent = n += 1;
+      const gameSample = isGamePlayEnabled ? sampleGameSurface(grids) : null;
       const closed = stillClosed();
       const now = [`address ${location.host}${location.pathname}`, windowOver() && 'a window lies over the page and has to be closed first', closed];
-      const page = { kind: 'page', name: document.title, now: now.filter(Boolean).join('; '), isClosed: Boolean(closed), n: 0, value: '', of: '', place: '', out: '', x: 0, y: 0, w: 0, h: 0, drawn: [...namesOf(things), ...listedCells.map(({ name }) => name).filter(Boolean)] };
+      const page = {
+        kind: 'page', name: document.title, now: now.filter(Boolean).join('; '), isClosed: Boolean(closed),
+        n: 0, value: '', of: '', place: '', out: '', x: 0, y: 0, w: 0, h: 0,
+        drawn: [...namesOf(things), ...listedCells.map(({ name }) => name).filter(Boolean)],
+        ...(gameSample?.active ? { primaryGameRect: gameSample.rect, gameHud: gameSample.gameHud } : {}),
+      };
       return { width: innerWidth, height: innerHeight, controls: [page, ...listed.map(plain), ...listedCells.map(plainCell)] };
     } finally {
       endScan();
@@ -2410,6 +2822,9 @@ globalThis.vlive ??= (() => {
     editorAt,
     isMapped: () => isMapped,
     isPoint: () => isPoint,
+    isGamePlay: () => isGamePlayEnabled,
+    sampleGameSurface: () => sampleGameSurface(),
+    primaryGameElement,
     isAsListed,
     before,
     result,
@@ -2420,6 +2835,7 @@ globalThis.vlive ??= (() => {
     parentOf,
     focused,
     isCursorThere,
+    syncCursor: () => (cursor = focused()),
     isScrolled,
     isOff,
     isPersonal,

@@ -2,15 +2,18 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 export * from './ir.mjs';
+export * from './gameplay_codec.mjs';
+import { decodeGameplayPlanFields, encodeGameplayPlannerContent, encodeQwenGameplayParts, wrapMolmoGameplayCodec } from './gameplay_codec.mjs';
 import {
   asIntent, asPlan, asSpeech, decodeVerifierText, isExtraOpAdvertised, isOpSupported, markDragDecoderInstalled,
   normalizePointToView, parseJsonLoose, PERSONAL_REFUSAL, resolvePointToControl, UNSUPPORTED_DRAG_RESULT,
 } from './ir.mjs';
 import { convertPeerPointToAdapterSpace } from './molmo_history.mjs';
-import { molmoweb2 } from './molmoweb2.mjs';
+import { molmoweb2 as rawMolmoweb2 } from './molmoweb2.mjs';
 import * as qwenRoleCalls from './qwen_omni/calls.mjs';
 import * as qwenRoleWords from './qwen_omni/index.mjs';
 import { audioPart, createRequestBuilder as createRoleBuilder } from './request.mjs';
+const molmoweb2 = wrapMolmoGameplayCodec(rawMolmoweb2);
 export { molmoweb2 };
 
 const CONFIRM_CHOICE_SCHEMA = Object.freeze({
@@ -34,9 +37,8 @@ function resolveTarget(rawOn, controls = [], letters = true) {
   return byName.length === 1 ? byName[0].n : null;
 }
 
-const resolveKeyField = (obj = {}) => (Array.isArray(obj.keys) && obj.keys.length
-  ? obj.keys.map((k) => String(k ?? '').trim()).filter(Boolean).join('+')
-  : String(obj.key ?? '').trim());
+const normKeyTok = (k) => (k === ' ' ? 'Space' : String(k ?? '').trim());
+const resolveKeyField = (obj = {}) => (Array.isArray(obj.keys) && obj.keys.length ? obj.keys.map(normKeyTok).filter(Boolean).join('+') : normKeyTok(obj.key));
 
 function formatQwenProposalSummary(p, ir) {
   if (!p) return 'wait';
@@ -60,7 +62,7 @@ function summarizePastEntry(s) {
 const qwenRoleCodec = {
   id: 'qwen_omni',
   label: 'Qwen3-Omni (XML & Letter Marks)',
-  capabilities: { silentWorker: false, visionPointing: false, pixelGrounder: false, actionFirst: false },
+  capabilities: { silentWorker: false, visionPointing: false, pixelGrounder: false, actionFirst: false, multiImage: true },
   encode(role, ir = {}, ctx = {}) {
     const model = ctx.model || 'Qwen/Qwen3-Omni-30B-A3B-Instruct';
     const wantSilent = Boolean(ctx.silent || ir.silent) || !ir.sound?.length;
@@ -93,12 +95,10 @@ const qwenRoleCodec = {
     const baseInstr = ctx.instructions || (qwenRoleWords.rules(fixes, false, '') + qwenRoleWords.examples(fixes, []));
     const tabInstr = isExtraOpAdvertised('open_tab', ir, ctx) && !baseInstr.includes('Multi-tab & cross-site actions') ? `\n\n${qwenRoleWords.moments.MULTI_TAB_RULE}` : '';
     const dragInstr = isExtraOpAdvertised('drag', ir, ctx) && !baseInstr.includes('"drag"') ? qwenRoleWords.dragZoomRule({ letters: fixes.letters, dragZoom: true }) : '';
+    const { after, instrHint } = encodeQwenGameplayParts(ir, promptText);
     return qwenRoleReq.question(model, {
-      silent: wantSilent,
-      instructions: `${baseInstr}${dragInstr}${tabInstr}`,
-      ...(ctx.begins && { begins: ctx.begins }),
-      after: [...(ir.screenshotUrl ? [{ type: 'image_url', image_url: { url: ir.screenshotUrl } }] : []), ...(ir.extraImages ?? []).map((url) => ({ type: 'image_url', image_url: { url } })), { type: 'text', text: promptText }],
-      maxTokens: ctx.maxTokens ?? (ctx.conciseAction ? 220 : 260),
+      silent: wantSilent, instructions: `${baseInstr}${dragInstr}${tabInstr}${instrHint}`, ...(ctx.begins && { begins: ctx.begins }),
+      after, maxTokens: ctx.maxTokens ?? (ctx.conciseAction ? 220 : 260),
     }, wantSilent ? [] : (ir.sound ?? []), 16000);
   },
   decode(role, raw, ir = {}) {
@@ -146,26 +146,26 @@ const qwenRoleCodec = {
     const place = placeEntries.length ? Object.fromEntries(placeEntries) : null, targetCtrl = targetId != null ? (ir.controls ?? []).find((c) => c.n === targetId) : null;
     const isDrawingStep = (op === 'click' || op === 'type') && !at && (Boolean(obj.what) || targetCtrl?.kind === 'drawing' || targetCtrl?.kind === 'corners');
     const needsGrounding = !isSurfOp && (Boolean(obj.needsGrounding) || isDrawingStep || ((op === 'click' || op === 'type') && targetId == null && !at && !(place && (place.row !== undefined || place.column !== undefined))));
-    return asPlan({
+    return decodeGameplayPlanFields(obj, asPlan({
       op, targetId,
       targetLabel: obj.what || obj.target || obj.targetLabel || (isDrawingStep ? (targetCtrl?.name || ir.jobText) : '') || (typeof obj.on === 'string' && targetId == null ? obj.on : ''),
       point: at ? [Number(at[0]), Number(at[1])] : null, coordSpace: obj.coordSpace || (at ? 'view' : null),
       ...(url && { url }), ...(surfaceId && { surfaceId }),
       ...(from && { from }), ...(to != null && { to }), ...(value !== undefined && { value }), ...(scale !== undefined && { scale }), ...(direction && { direction }), ...(typeof obj.risk === 'string' && obj.risk && { risk: obj.risk }),
       place, text: obj.text ?? '', dy: Number(obj.dy) || 0, key: resolveKeyField(obj), rationale: obj.rationale || why, needsGrounding,
-    });
+    }), ir);
   },
 };
 
 function buildJsonPlannerOps(ir, ctx) {
-  const candidates = [...BASE_JSON_OPS, ...(isExtraOpAdvertised('drag', ir, ctx) ? ['drag'] : []), ...(isExtraOpAdvertised('zoom', ir, ctx) ? ['zoom'] : []), ...(isExtraOpAdvertised('open_tab', ir, ctx) ? TAB_JSON_OPS : [])];
+  const candidates = [...BASE_JSON_OPS, ...(isExtraOpAdvertised('hover', ir, ctx) ? ['hover'] : []), ...(isExtraOpAdvertised('drag', ir, ctx) ? ['drag'] : []), ...(isExtraOpAdvertised('zoom', ir, ctx) ? ['zoom'] : []), ...(isExtraOpAdvertised('open_tab', ir, ctx) ? TAB_JSON_OPS : [])];
   return candidates.filter((op) => isOpSupported(op, ir, ctx));
 }
 
 const openAiJsonCodec = {
   id: 'openai_json',
   label: 'OpenAI Native JSON Schema',
-  capabilities: { silentWorker: true, visionPointing: false, pixelGrounder: false, actionFirst: true },
+  capabilities: { silentWorker: true, visionPointing: false, pixelGrounder: false, actionFirst: true, multiImage: true },
   encode(role, ir = {}, ctx = {}) {
     const model = ctx.model || 'gpt-4o-mini';
     if (role === 'verifier') {
@@ -220,16 +220,16 @@ const openAiJsonCodec = {
       critiques: (ir.critiques ?? []).map(({ verdict, issues }) => ({ verdict, issues })),
       ...((ir.past ?? []).length > 0 && { past: ir.past.map(summarizePastEntry) }),
       ...((ir.hints ?? []).length > 0 && { hints: ir.hints }),
-      ...((Array.isArray(ir.supportedOps) || hasTabs) && { supportedOps: allowedOps }),
+      ...((Array.isArray(ir.supportedOps) || hasTabs || allowedOps.includes('hover')) && { supportedOps: allowedOps }),
     };
-    const content = [...(ir.screenshotUrl ? [{ type: 'image_url', image_url: { url: ir.screenshotUrl } }] : []), { type: 'text', text: JSON.stringify(payload) }];
+    const { content, sysHint } = encodeGameplayPlannerContent(ir, payload);
     const actionFirst = Boolean(ctx.conciseAction || (ctx.actionFirst ?? openAiJsonCodec.capabilities.actionFirst));
     const opsEnum = allowedOps.map((o) => `"${o}"`).join('|');
     const surfFields = hasTabs ? ',"url":"","surfaceId":"","to":""' : '';
-    const sys = actionFirst
+    const baseSys = actionFirst
       ? `Choose the next browser step as pure action-first JSON (emit "op" and target fields first; omit "rationale" unless needed): {"op":${opsEnum},"targetId":1,"targetLabel":"","text":"","key":""${surfFields},"needsGrounding":false}.`
       : `Choose the next browser step as pure JSON: {"op":${opsEnum},"targetId":1,"targetLabel":"","text":"","key":""${surfFields},"needsGrounding":false,"rationale":""}.`;
-    return { model, temperature: 0, max_tokens: ctx.maxTokens ?? (ctx.conciseAction ? 120 : 200), messages: [{ role: 'system', content: sys }, { role: 'user', content }] };
+    return { model, temperature: 0, max_tokens: ctx.maxTokens ?? (ctx.conciseAction ? 120 : 200), messages: [{ role: 'system', content: `${baseSys}${sysHint}` }, { role: 'user', content }] };
   },
   decode(role, raw, ir = {}) {
     const text = String(raw ?? '').trim(), obj = parseJsonLoose(text);
@@ -247,24 +247,25 @@ const openAiJsonCodec = {
       return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: obj?.targetLabel || ir.targetQuery || ir.targetLabel || '', point: vp ? [Math.round(vp[0]), Math.round(vp[1])] : null, coordSpace: vp ? 'view' : null, ...(obj?.targetSpec && { targetSpec: obj.targetSpec }), needsGrounding: !vp && !obj?.targetSpec, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
     }
     if (!obj) return asPlan({ op: 'wait', rationale: text, needsGrounding: true });
-    const vp = obj.point ? normalizePointToView(obj.point, obj.coordSpace || 'view') : null, hit = vp ? resolvePointToControl(vp, ir.controls ?? []) : { control: null, sensitive: false };
+    const rawPt = obj.point ?? obj.at;
+    const vp = Array.isArray(rawPt) ? normalizePointToView(rawPt, obj.coordSpace || 'view') : null, hit = vp ? resolvePointToControl(vp, ir.controls ?? []) : { control: null, sensitive: false };
     const isCoordDragAct = String(obj.action || '').toLowerCase() === 'left_click_drag';
     const op = isCoordDragAct ? 'drag' : (obj.op || obj.do || 'wait'), isSurfOp = TAB_JSON_OPS.includes(String(op));
     if (isCoordDragAct || (op === 'drag' && !isOpSupported('drag', ir))) return asPlan({ op: 'drag', rationale: obj.rationale ?? '', unsupported: true, blockedReason: UNSUPPORTED_DRAG_RESULT });
-    const targetId = isSurfOp ? null : (obj.targetId ?? hit.control?.n ?? resolveTarget(obj.on, ir.controls ?? [], true));
+    const targetId = isSurfOp ? null : (obj.targetId ?? (op === 'key' ? null : hit.control?.n) ?? resolveTarget(obj.on, ir.controls ?? [], true));
     const url = typeof obj.url === 'string' && obj.url.trim() ? obj.url.trim() : ((op === 'open_tab' || op === 'navigate') && typeof obj.to === 'string' ? obj.to.trim() : '');
     const surfaceId = typeof obj.surfaceId === 'string' && obj.surfaceId.trim() ? obj.surfaceId.trim() : '';
     const rawTo = obj.to != null && obj.to !== '' ? obj.to : (op === 'drag' && (Array.isArray(obj.value) || (typeof obj.value === 'string' && obj.value.trim() && !Number.isFinite(Number(obj.value)))) ? obj.value : null);
     const normTo = rawTo == null ? null : isSurfOp ? String(rawTo) : Array.isArray(rawTo) && rawTo.length >= 2 ? [Number(rawTo[0]), Number(rawTo[1])] : (resolveTarget(rawTo, ir.controls ?? [], true) ?? rawTo);
     const numVal = rawTo !== obj.value && obj.value !== undefined && obj.value !== null && obj.value !== '' && Number.isFinite(Number(obj.value)) ? Number(obj.value) : undefined;
-    return asPlan({
+    return decodeGameplayPlanFields(obj, asPlan({
       op, targetId, targetLabel: obj.targetLabel ?? '', point: vp ? [Math.round(vp[0]), Math.round(vp[1])] : null, coordSpace: vp ? 'view' : null,
       ...(url && { url }), ...(surfaceId && { surfaceId }), ...(normTo != null && { to: normTo }), ...(numVal !== undefined && { value: numVal }), ...(typeof obj.direction === 'string' && obj.direction && { direction: obj.direction }),
       ...(typeof obj.risk === 'string' && obj.risk && { risk: obj.risk }),
       text: obj.text ?? '', dy: Number(obj.dy) || 0, key: resolveKeyField(obj), rationale: obj.rationale ?? '',
       needsGrounding: !isSurfOp && (Boolean(obj.needsGrounding) || ((op === 'click' || op === 'type') && targetId == null && !vp)),
       blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '',
-    });
+    }), ir);
   },
 };
 
@@ -277,7 +278,7 @@ const minicpmRoleCodec = {
   ...openAiJsonCodec,
   id: 'minicpm_o',
   label: 'MiniCPM-o 5.5 (OpenAI JSON)',
-  capabilities: { silentWorker: false, visionPointing: true, pixelGrounder: true, actionFirst: true, mediaIn: Object.freeze(['text', 'image', 'audio', 'video']), mediaOut: Object.freeze(['text', 'audio']) },
+  capabilities: { silentWorker: false, visionPointing: true, pixelGrounder: true, multiImage: true, actionFirst: true, mediaIn: Object.freeze(['text', 'image', 'audio', 'video']), mediaOut: Object.freeze(['text', 'audio']) },
   encode(role, ir = {}, ctx = {}) {
     const req = openAiJsonCodec.encode(role, ir, { ...ctx, model: ctx.model || DEFAULT_MINICPM_MODEL });
     return { ...req, chat_template_kwargs: { enable_thinking: false, ...(req.chat_template_kwargs ?? {}) } };

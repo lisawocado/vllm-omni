@@ -2,9 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Zero-regex structured DOM OutcomeIR builders, causal ReceiptRecord & lost-ack reconciliation, drag endpoint checks, live watch, and progress lease.
-import {
-  createReceiptRecord, LOST_ACK_MESSAGE, normalizeNotice, registerGraphHook, VERIFICATION_STATUS,
-} from '../../lib/records.mjs';
+import { createReceiptRecord, LOST_ACK_MESSAGE, normalizeNotice, registerGraphHook, VERIFICATION_STATUS } from '../../lib/records.mjs';
 import { extractNumbers, normalizeTokens, numericValuesEqual } from '../../lib/text.mjs';
 
 export const OUTCOME_CODES = Object.freeze({
@@ -12,10 +10,8 @@ export const OUTCOME_CODES = Object.freeze({
   SELECT_NEEDS_VALUE: 'SELECT_NEEDS_VALUE', ALREADY_SET: 'ALREADY_SET', MODIFIER_SELECT_ALL: 'MODIFIER_SELECT_ALL',
   UNREACHABLE: 'UNREACHABLE', REFUSED: 'REFUSED', VALIDATION_ERROR: 'VALIDATION_ERROR', HTTP_ERROR: 'HTTP_ERROR', UNKNOWN: 'UNKNOWN',
 });
-
 export const [MAX_LIVE_WATCH_POLLS, MAX_LEASE_STEPS, MAX_STALL_STEPS] = [15, 120, 10];
 const SCREEN_WATCH_STATE = new WeakMap();
-
 const VALID_CODES = new Set(Object.values(OUTCOME_CODES));
 const REFUSED_CODES = new Set([OUTCOME_CODES.REFUSED, OUTCOME_CODES.SELECT_NEEDS_VALUE, OUTCOME_CODES.UNREACHABLE]);
 const NOOP_CODES = new Set([OUTCOME_CODES.NO_CHANGE, OUTCOME_CODES.ALREADY_SET, OUTCOME_CODES.SCROLL_AT_BOUND, OUTCOME_CODES.PENDING_NAVIGATION]);
@@ -29,6 +25,7 @@ export function createStateDelta(raw = {}) {
   const d = raw && typeof raw === 'object' ? raw : {};
   return {
     urlChanged: Boolean(d.urlChanged), scrollChanged: Boolean(d.scrollChanged), valueChanged: Boolean(d.valueChanged), domMutated: Boolean(d.domMutated),
+    ...(d.visualMutated !== undefined && { visualMutated: Boolean(d.visualMutated) }), ...(typeof d.visualDigest === 'string' && d.visualDigest && { visualDigest: d.visualDigest }),
     target: typeof d.target === 'string' ? d.target : '', before: typeof d.before === 'string' ? d.before : '', after: typeof d.after === 'string' ? d.after : '',
     appeared: Array.isArray(d.appeared) ? d.appeared.map(String) : [], disappeared: Array.isArray(d.disappeared) ? d.disappeared.map(String) : [],
   };
@@ -373,7 +370,7 @@ function hashStep(acc, str) {
   return h;
 }
 
-export function stateFingerprint(controls = [], cells = []) {
+export function stateFingerprint(controls = [], cells = [], visualDigest = '') {
   let [h1, h2, count] = [2166136261, (2166136261 ^ 0x9e3779b9) >>> 0, 0];
   const feed = (item) => {
     if (!item || typeof item !== 'object' || item.restless) return;
@@ -382,6 +379,8 @@ export function stateFingerprint(controls = [], cells = []) {
   };
   if (Array.isArray(controls)) for (const c of controls) feed(c);
   if (Array.isArray(cells)) for (const cell of cells) feed(cell);
+  const vis = typeof visualDigest === 'string' ? visualDigest.trim() : '';
+  if (vis) [h1, h2] = [hashStep(h1, `vis\x1f${vis}\x1e`), hashStep(h2, `${count}:vis\x1f${vis}\x1e`)];
   return `${count}:${h1.toString(36)}_${h2.toString(36)}`;
 }
 
@@ -396,7 +395,8 @@ export function checkProgressLease(job, controls = [], cells = [], stuckText = '
   if (job.leaseGoal !== undefined && job.leaseGoal !== goalKey) job.stallSteps = 0;
   job.leaseGoal = goalKey;
 
-  const [past, fp] = [Array.isArray(job.past) ? job.past : [], stateFingerprint(controls, cells)];
+  const vis = job?.gameplay?.visualDigest ?? job?.lastVisualDigest ?? '';
+  const [past, fp] = [Array.isArray(job.past) ? job.past : [], stateFingerprint(controls, cells, vis)];
   if (job.visitedStates.size === 0 && past.length === 0) { job.visitedStates.add(fp); return ''; }
   const delta = past.length - job.leaseTracked;
   if (delta <= 0) return '';

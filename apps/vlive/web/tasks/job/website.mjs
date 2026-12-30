@@ -9,7 +9,9 @@ import { attachStructuredOutcome, guardDragEndpoints } from './structured_io.mjs
 // website. Nothing here asks for more.
 // Some pages never end loading, because of a picture or a counter that doesn't answer. Chrome runs nothing in a page before its
 // text is there, so this is only for what comes after that, and only once for every page.
+import { extractLuma16x16, isUniformLuma } from '../../lib/luma.mjs';
 import { Mv3Tab, NOT_IN_FRONT } from '../../lib/mv3_tab.mjs';
+import { buildGameCdpPlan, clampHoldMs, createCaptureThrottle, createCdpInputTracker } from './game_input_cdp.mjs';
 
 const MOST_LOAD_MS = 5000;
 // A page that shows a message of its own, or is busy with itself, runs nothing for anybody. What is asked of it takes at most 5
@@ -17,12 +19,9 @@ const MOST_LOAD_MS = 5000;
 const MOST_ANSWER_MS = 10000;
 // Then a step is out of date. A page that was busy doesn't carry it out any more, so nothing comes long after a stop.
 const STEP_LIMIT_MS = 500;
+const CAPTURE_MIN_GAP_MS = 556;
 const NO_ANSWER = 'This page doesn’t answer. If it shows a message, close it. Then press Start to go on.';
 const ONLY_A_PERSON_REFUSAL = 'nothing was done: only the person types a password, a code or the number of a card';
-const CDP_KEY_META = Object.freeze({
-  Enter: ['Enter', 13], Escape: ['Escape', 27], Tab: ['Tab', 9], Backspace: ['Backspace', 8],
-  Delete: ['Delete', 46], ArrowUp: ['ArrowUp', 38], ArrowDown: ['ArrowDown', 40], ArrowLeft: ['ArrowLeft', 37], ArrowRight: ['ArrowRight', 39],
-});
 
 const isPersonalControl = (ctrl) =>
   Boolean(ctrl && (ctrl.isPersonal === true || ctrl.personal === true || ctrl.kind === 'password field'));
@@ -87,16 +86,30 @@ export class Website extends Mv3Tab {
   #fixes = [];
   #site = '';
   #slow = '';
+  #captureThrottle;
+  #cdpTracker;
+  #decodeLuma;
+  #holdAbort = null;
 
   constructor(id, onEnd, options = {}) {
     super(id);
     this.onEnd = onEnd;
     this.cdpSend = typeof options?.cdpSend === 'function' ? options.cdpSend : null;
     this.useDebugger = options?.useDebugger === true;
+    this.#captureThrottle = createCaptureThrottle(options?.captureMinGapMs ?? CAPTURE_MIN_GAP_MS, options?.nowFn);
+    this.#cdpTracker = createCdpInputTracker({ sleepFn: options?.sleepFn });
+    this.#decodeLuma = typeof options?.decodeLuma === 'function' ? options.decodeLuma : extractLuma16x16;
+  }
+
+  get captureStats() { return this.#captureThrottle.stats; }
+  #isGameSurfaceActive() {
+    const p = this.controls?.[0];
+    return Boolean(this.#fixes.includes('gamePlay') && (p?.primaryGameRect || p?.gameHud?.length || this.controls?.some((c) => !c.out && (c.kind === 'board' || (c.kind === 'drawing' && c.isCanvas && c.w >= 120 && c.h >= 120)))));
   }
 
   async open(fixes) {
     this.#fixes = fixes;
+    this.#captureThrottle.reset();
     const tab = await chrome.tabs.get(this.id);
     this.windowId = tab.windowId;
     this.#site = originOf(tab.url);
@@ -111,7 +124,7 @@ export class Website extends Mv3Tab {
     const { width, height, controls } = await this.#ask('look', this.#fixes);
     this.controls = controls;
     const image = new Image();
-    image.src = await chrome.tabs.captureVisibleTab(this.windowId, { format: 'png' });
+    image.src = await this.#captureThrottle.capture(() => chrome.tabs.captureVisibleTab(this.windowId, { format: 'png' }));
     // Another tab may have come to the front in the meantime. Its picture is nobody's business.
     await this.#check();
     await image.decode();
@@ -119,84 +132,67 @@ export class Website extends Mv3Tab {
     return { picture: withMarks(image, controls, scale), scale, part: { x: 0, y: 0, width, height }, controls };
   }
 
+  async sampleGameSurface() {
+    const sample = await this.#ask('sampleGameSurface');
+    if (!sample?.active || !sample.uniformReadback || !sample.rect) return { ...sample, visualSensing: sample?.active ? 'in_page' : 'none' };
+    const cdp = await this.#resolveCdpTransport();
+    if (cdp) {
+      const clip = { x: Math.max(0, sample.rect.x), y: Math.max(0, sample.rect.y), width: Math.max(1, sample.rect.w), height: Math.max(1, sample.rect.h), scale: 1 };
+      const shot = await Promise.resolve(cdp.send('Page.captureScreenshot', { format: 'png', clip })).catch(() => null);
+      if (shot?.data) {
+        const [dataUrl, luma] = [`data:image/png;base64,${shot.data}`, await Promise.resolve(this.#decodeLuma(`data:image/png;base64,${shot.data}`)).catch(() => null)];
+        return { ...sample, ...(luma ? { luma16x16: luma, uniformReadback: isUniformLuma(luma) } : {}), screenshotDataUrl: dataUrl, visualSensing: 'cdp' };
+      }
+    }
+    const tabUrl = await this.#captureThrottle.capture(() => chrome.tabs.captureVisibleTab(this.windowId, { format: 'png' })).catch(() => '');
+    const tabLuma = tabUrl ? await Promise.resolve(this.#decodeLuma(tabUrl, sample.rect)).catch(() => null) : null;
+    return { ...sample, ...(tabLuma ? { luma16x16: tabLuma, uniformReadback: isUniformLuma(tabLuma) } : {}), ...(tabUrl ? { screenshotDataUrl: tabUrl } : {}), visualSensing: 'degraded' };
+  }
+
   #findControl(ref) {
-    if (ref === undefined || ref === null || !Array.isArray(this.controls)) return null;
-    return this.controls.find((c) => c.n === ref || (c.tag && c.tag === ref)) ?? null;
+    return ref === undefined || ref === null || !Array.isArray(this.controls) ? null : (this.controls.find((c) => c.n === ref || (c.tag && c.tag === ref)) ?? null);
   }
 
   async #resolveCdpTransport() {
-    if (typeof this.cdpSend === 'function') {
-      return { send: (method, params = {}) => this.cdpSend(method, params), strict: true };
-    }
+    if (typeof this.cdpSend === 'function') return { send: (method, params = {}) => this.cdpSend(method, params), strict: true };
     const dbg = globalThis.chrome?.debugger;
     if (this.useDebugger !== true || typeof dbg?.sendCommand !== 'function') return null;
-    if (typeof dbg.getTargets === 'function') {
-      const targets = await Promise.resolve(dbg.getTargets()).catch(() => null);
-      if (Array.isArray(targets) && !targets.some((t) => t?.tabId === this.id && t?.attached)) return null;
-    }
-    return {
-      send: (method, params = {}) => dbg.sendCommand({ tabId: this.id }, method, params),
-      strict: false,
-    };
+    const targets = typeof dbg.getTargets === 'function' ? await Promise.resolve(dbg.getTargets()).catch(() => null) : null;
+    if (Array.isArray(targets) && !targets.some((t) => t?.tabId === this.id && t?.attached)) return null;
+    return { send: (method, params = {}) => dbg.sendCommand({ tabId: this.id }, method, params), strict: false };
   }
 
-  #fallbackCdpPlan(step) {
-    if (!step || typeof step !== 'object') return null;
-    const ctrl = this.#findControl(step.on);
-    if (step.do === 'click') {
-      const x = Number.isFinite(step.x) ? step.x : ctrl?.x;
-      const y = Number.isFinite(step.y) ? step.y : ctrl?.y;
-      return Number.isFinite(x) && Number.isFinite(y) ? { kind: 'click', x, y, clickCount: 1 } : null;
-    }
-    if (step.do === 'drag') {
-      const toCtrl = this.#findControl(step.toOn);
-      const [x1, y1] = Array.isArray(step.from) ? step.from : [ctrl?.x, ctrl?.y];
-      const [x2, y2] = Array.isArray(step.to) ? step.to : [toCtrl?.x, toCtrl?.y];
-      return [x1, y1, x2, y2].every(Number.isFinite) ? { kind: 'drag', x1, y1, x2, y2, steps: 6 } : null;
-    }
-    if ((step.do === 'type' || step.do === 'dictate') && typeof step.text === 'string' && step.text.length > 0) {
-      return { kind: 'insertText', text: step.text };
-    }
-    if (step.do === 'key' && typeof step.key === 'string' && step.key) {
-      const canonical = Object.keys(CDP_KEY_META).find((k) => k.toLowerCase() === step.key.trim().toLowerCase());
-      return canonical ? { kind: 'key', key: canonical } : null;
-    }
-    return null;
-  }
-
-  async #dispatchCdpKey(send, keyName) {
-    const [code, vk] = CDP_KEY_META[keyName] ?? [keyName, 0];
-    const isEscape = keyName === 'Escape';
-    const keyOpts = vk ? { windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk } : {};
-    if (isEscape) await this.runFunc((ts) => { globalThis.__vliveAgentEscapeAt = ts; }, Date.now()).catch(() => {});
-    try {
-      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: keyName, code, ...keyOpts });
-      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: keyName, code, ...keyOpts });
-    } finally {
-      if (isEscape) await this.runFunc(() => { globalThis.__vliveAgentEscapeAt = 0; }).catch(() => {});
-    }
+  #normalizeCdpPlan(rawPlan, step) {
+    const built = buildGameCdpPlan(step, (r) => this.#findControl(r), { gameSurfaceActive: this.#isGameSurfaceActive() });
+    if (!rawPlan) return built;
+    if (rawPlan.kind === 'key' && !rawPlan.code && built?.kind === 'key') return { ...built, ...rawPlan, code: built.code, vk: built.vk, modifiers: rawPlan.modifiers ?? built.modifiers, holdMs: rawPlan.holdMs ?? built.holdMs };
+    if (rawPlan.kind === 'click') return { button: built?.button || 'left', clickCount: 1, holdMs: built?.holdMs || 0, ...rawPlan };
+    return rawPlan;
   }
 
   async #runCdp(transport, cdp) {
     const { send, strict } = transport;
+    if (cdp.kind === 'refused') return { refused: `nothing was done: ${cdp.reason}` };
+    const isEscape = cdp.kind === 'key' && (cdp.code === 'Escape' || cdp.key === 'Escape');
+    const abortCtrl = new AbortController();
+    this.#holdAbort = abortCtrl;
+    let sentCount = 0;
+    const counted = { send: (m, p) => { sentCount += 1; return send(m, p); } };
     try {
-      if (cdp.kind === 'click') {
-        const clickCount = cdp.clickCount ?? 1;
-        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cdp.x, y: cdp.y, button: 'none', buttons: 0 });
-        await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cdp.x, y: cdp.y, button: 'left', buttons: 1, clickCount });
-        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cdp.x, y: cdp.y, button: 'left', buttons: 0, clickCount });
-        return null;
-      }
+      await this.#cdpTracker.runPlan(counted, cdp, {
+        signal: abortCtrl.signal,
+        onEscapeTick: (ts) => this.runFunc((t) => { globalThis.__vliveAgentEscapeAt = t; }, ts).catch(() => {}),
+      });
       if (cdp.kind === 'drag') {
-        const steps = Math.max(1, Number(cdp.steps) || 6);
-        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cdp.x1, y: cdp.y1, button: 'none', buttons: 0 });
-        await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cdp.x1, y: cdp.y1, button: 'left', buttons: 1, clickCount: 1 });
-        for (let i = 1; i <= steps; i += 1) {
-          const x = cdp.x1 + ((cdp.x2 - cdp.x1) * i) / steps;
-          const y = cdp.y1 + ((cdp.y2 - cdp.y1) * i) / steps;
-          await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left', buttons: 1 });
+        if (sentCount === 0) {
+          const steps = Math.max(1, Number(cdp.steps) || 6);
+          await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cdp.x1, y: cdp.y1, button: 'none', buttons: 0 });
+          await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cdp.x1, y: cdp.y1, button: 'left', buttons: 1, clickCount: 1 });
+          for (let i = 1; i <= steps; i += 1) {
+            await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cdp.x1 + ((cdp.x2 - cdp.x1) * i) / steps, y: cdp.y1 + ((cdp.y2 - cdp.y1) * i) / steps, button: 'left', buttons: 1 });
+          }
+          await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cdp.x2, y: cdp.y2, button: 'left', buttons: 0, clickCount: 1 });
         }
-        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cdp.x2, y: cdp.y2, button: 'left', buttons: 0, clickCount: 1 });
         if (cdp.sliderValue !== undefined) {
           await this.runFunc((x, y, val) => {
             const v = globalThis.vlive;
@@ -207,30 +203,25 @@ export class Website extends Mv3Tab {
             else if (s.type !== 'range' && s.getAttribute?.('aria-valuenow') !== val) s.setAttribute?.('aria-valuenow', val);
           }, cdp.x2, cdp.y2, cdp.sliderValue).catch(() => {});
         }
-        return null;
-      }
-      if (cdp.kind === 'insertText') {
-        await send('Input.insertText', { text: cdp.text });
+      } else if (cdp.kind === 'insertText') {
         if (cdp.dictate) {
           const fin = await this.runFunc((had, txt) => globalThis.vlive?.finishCdpDictate?.(had, txt), cdp.had, cdp.text).catch(() => null);
           if (fin?.refused) return { refused: fin.refused };
         } else {
-          await this.runFunc(() => {
-            const el = globalThis.vlive?.focused?.();
-            if (el && 'value' in el) el.dispatchEvent(new Event('change', { bubbles: true }));
-          }).catch(() => {});
+          await this.runFunc(() => { const el = globalThis.vlive?.focused?.(); if (el && 'value' in el) el.dispatchEvent(new Event('change', { bubbles: true })); }).catch(() => {});
         }
-        if (cdp.pressEnter) await this.#dispatchCdpKey(send, 'Enter');
-        return null;
-      }
-      if (cdp.kind === 'key') {
-        await this.#dispatchCdpKey(send, cdp.key);
-        return null;
+        if (cdp.pressEnter) {
+          const enterPlan = buildGameCdpPlan({ do: 'key', key: 'Enter' });
+          if (enterPlan?.kind === 'key') await this.#cdpTracker.runPlan({ send }, enterPlan);
+        }
       }
       return null;
     } catch (err) {
       if (!strict) return { fallback: true };
       throw err;
+    } finally {
+      if (this.#holdAbort === abortCtrl) this.#holdAbort = null;
+      if (isEscape) await this.runFunc(() => { globalThis.__vliveAgentEscapeAt = 0; }).catch(() => {});
     }
   }
 
@@ -274,14 +265,15 @@ export class Website extends Mv3Tab {
       return attachStructuredOutcome({ result: prose, over: false, driverReceipt }, this.#fixes, mergedDetail);
     };
     const cdpTransport = await this.#resolveCdpTransport();
-    let did = await this.#ask('act', { ...step, until: Date.now() + STEP_LIMIT_MS, ...(cdpTransport ? { __cdp: true } : {}) });
+    const stepLimit = STEP_LIMIT_MS + clampHoldMs(step?.holdMs);
+    let did = await this.#ask('act', { ...step, until: Date.now() + stepLimit, ...(cdpTransport ? { __cdp: true } : {}) });
     if (did.refused) return withOutcome(did.refused, did);
     if (cdpTransport) {
-      const cdpPlan = did.cdp ?? (!did.cdpHandled ? this.#fallbackCdpPlan(step) : null);
+      const cdpPlan = this.#normalizeCdpPlan(did.cdp, !did.cdpHandled ? step : null);
       if (cdpPlan) {
         const cdpRes = await this.#runCdp(cdpTransport, cdpPlan);
         if (cdpRes?.fallback) {
-          did = await this.#ask('act', { ...step, until: Date.now() + STEP_LIMIT_MS });
+          did = await this.#ask('act', { ...step, until: Date.now() + stepLimit });
           if (did.refused) return withOutcome(did.refused, did);
         } else if (cdpRes?.refused) {
           return withOutcome(cdpRes.refused, cdpRes);
@@ -307,7 +299,16 @@ export class Website extends Mv3Tab {
     return withOutcome(cleanDid.first + (await this.#ask('result', cleanDid)), cleanDid);
   }
 
+  async releaseHeldInputs() {
+    this.#holdAbort?.abort?.();
+    const cdp = await this.#resolveCdpTransport().catch(() => null);
+    if (cdp?.send) await this.#cdpTracker.releaseAll(cdp.send).catch(() => {});
+    await this.runFunc(() => globalThis.vlive?.releaseAllHeldInputs?.()).catch(() => {});
+  }
+
   close() {
+    this.#captureThrottle.reset();
+    this.releaseHeldInputs().catch(() => {});
     this.clearListeners();
     return this.setBadge('');
   }
@@ -332,22 +333,23 @@ export class Website extends Mv3Tab {
 
   async #guardPoint(arg) {
     if (!arg || arg.on || !Number.isFinite(arg.x) || !Number.isFinite(arg.y)) return '';
+    const isHoverOnly = arg.do === 'hover';
     await chrome.scripting.executeScript({ target: { tabId: this.id }, files: ['page_reader.js', 'page_user.js'] });
     const [{ result } = {}] = await chrome.scripting.executeScript({
       target: { tabId: this.id },
-      func: (x, y) => {
+      func: (x, y, hoverOnly) => {
         const v = globalThis.vlive;
         for (let cur = v?.topAt?.(x, y); cur; cur = v?.parentOf?.(cur)) {
           if (v.isPersonal?.(cur)) return 'nothing was done: only the person types a password, a code or the number of a card';
-          if (v.fits?.(cur, v.USED) && cur.matches?.('button, a[href], [role="button"], input[type="submit"]')) {
+          if (!hoverOnly && v.fits?.(cur, v.USED) && cur.matches?.('button, a[href], [role="button"], input[type="submit"]')) {
             return 'nothing was done: use the letter of that button from the list so it can be checked';
           }
         }
         return '';
       },
-      args: [arg.x, arg.y],
+      args: [arg.x, arg.y, isHoverOnly],
     });
-    return result || '';
+    return typeof result === 'string' ? result : '';
   }
 
   async #ask(method, arg) {

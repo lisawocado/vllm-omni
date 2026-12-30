@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+// Slice-1 planner request, moment assembly, and standing projection for `tasks/job/loop.mjs`,
+// gating `[NOW, BEFORE]` frames and `ir.gameState` strictly on `fixes.gamePlay && job.gameplay.isActive(...)` (`P1`).
+import { isSensitiveControl, sanitizeObservationControls } from '../../lib/observation_store.mjs';
+import { VERIFICATION_STATUS } from '../../lib/records.mjs';
+import { begun, examples, moments, rules } from '../../models/index.mjs';
+import { bindStepPlanSource, boardOf, drawFacts } from './drawing_session.mjs';
+import { elsewhereNote, isQuestion } from './guard.mjs';
+import { drawingsOn, mapExamples, mapRules } from './map/index.mjs';
+import { checked, moment, namesOn } from './moment.mjs';
+import { navHintFor, pairWords } from './questions.mjs';
+import { aimed } from './steps.mjs';
+
+export const textPart = (words) => ({ type: 'text', text: words });
+export const picturePart = (url) => ({ type: 'image_url', image_url: { url } });
+
+export function safeStepWhy(step, controls) {
+  const foc = controls?.find((c) => c && c.n !== 0 && (c.isFocused === true || String(c.now ?? '').includes('has the cursor')));
+  const t = aimed(controls, step) ?? ((step?.do === 'key' || step?.do === 'hotkey') ? foc : null);
+  if (!t || !(t.redacted || isSensitiveControl(t))) return step?.why;
+  let why = String(step?.why ?? '');
+  if (step?.text) why = why.replaceAll(String(step.text), '[REDACTED]');
+  if ((step?.do === 'key' || step?.do === 'hotkey') && step?.key) why = why.replaceAll(String(step.key), '[REDACTED]');
+  return why;
+}
+
+export const stepsOf = (job, sessionHistory = null, scope = null) => {
+  const { past, isBare, since = 0, episodicGraph, executionGraph } = job;
+  const gpActive = Boolean(job.gameplay?.isActive?.(job.latestObs?.controls ?? [], job.__lastGameSample));
+  return Object.assign(isBare ? past.map(({ why, ...step }) => step) : [...past], {
+    turnSince: since, ...(episodicGraph && { episodicGraph }), ...(executionGraph && { executionGraph }),
+    ...(sessionHistory && { sessionHistory }), ...(scope && { scope }),
+    ...(gpActive && { gameplay: job.gameplay, gameSample: job.__lastGameSample, gameState: job.gameState }),
+  });
+};
+
+export const readScopeOf = (screen, job) => ({
+  envInstanceId: String(screen?.envInstanceId ?? screen?.source?.envInstanceId ?? 'web:default'),
+  surfaceKey: String(screen?.surfaceKey ?? screen?.source?.surfaceKey ?? screen?.source?.surfaceId ?? 'tab:active'),
+  docGeneration: Number(screen?.docGeneration ?? screen?.source?.docGeneration ?? screen?.source?.windowGeneration ?? job?.latestObs?.docGeneration ?? 1) || 1,
+  taskRevision: Number(job?.taskRevision ?? 1) || 1,
+});
+
+export function buildAgentStanding(job, endedText) {
+  if (!job) return null;
+  const isPlainDone = job.ending === endedText || job.ending === 'Done, as far as I can see. Please look at the page.';
+  const unv = [VERIFICATION_STATUS.CONFIRMED_FAILURE, VERIFICATION_STATUS.UNKNOWN, VERIFICATION_STATUS.ATTEMPTED_UNVERIFIED].includes(job.verification?.status);
+  const submitted = job.pressed.length || unv ? [] : (job.executionGraph?.decisions() ?? []).filter((d) => d.verdict === 'authorized' && d.operation?.isCommit).flatMap((d) => {
+    const ev = job.executionGraph.deriveOperationEvidence(d.operationId);
+    return ev.dispatches.length && ev.receipt?.status === 'ok' ? [`${d.operation.said || d.operation.actionKind} (${ev.receipt.stateDelta?.prose || ev.receipt.code})`] : [];
+  });
+  return {
+    job: job.typed || job.written || job.asSaid || '', state: job.state, ending: job.ending,
+    question: job.asks?.words ?? '', answer: job.state === 'done' && job.ending && !isPlainDone ? job.ending : '',
+    steps: job.past.map(({ said, result }) => `${said} (${result})`),
+    pressed: job.pressed.map((about) => `${about} (the page changed)`), submitted, waited: Boolean(job.waited),
+  };
+}
+
+export function buildInWritingPrompt({ screen, fixes, sessionHistory, job }) {
+  const [scope, controls] = [readScopeOf(screen, job), job.latestObs?.controls ?? sanitizeObservationControls(screen.controls ?? [])];
+  const [past, line] = [stepsOf(job, sessionHistory, scope), job.typed || job.written];
+  const effFixes = fixes?.gamePlay && !job?.gameplay?.isActive?.(controls, job.__lastGameSample) ? { ...fixes, gamePlay: false } : fixes;
+  return moment({ job: line, written: line, spoken: false, past, controls, seen: job.seen, met: job.met, pairs: job.pairs, board: boardOf(job, controls).board, executionGraph: job.executionGraph, sessionHistory, scope, latestObs: job.latestObs }, effFixes);
+}
+
+export async function buildPlannerRequest({ screen, task, sessionHistory, graph, ctxForControls, job, signal, sanitizedControls = null, maxTokens = 220 }) {
+  const [plannedSource, plannedScope] = [bindStepPlanSource.capture(screen, job), readScopeOf(screen, job)];
+  job.__plannedScope = plannedScope;
+  const controls = sanitizedControls ?? job.latestObs?.controls ?? sanitizeObservationControls(screen.controls ?? []);
+  const rawFixes = task.fixes;
+  const gameActive = Boolean(rawFixes?.gamePlay && job?.gameplay?.isActive?.(controls, job.__lastGameSample));
+  const fixes = !gameActive && rawFixes?.gamePlay ? { ...rawFixes, gamePlay: false } : rawFixes;
+  const { seen, met, pairs, typed, asSaid, written } = job;
+  const past = stepsOf(job, sessionHistory, plannedScope);
+  const [inWriting, said] = [job.changed ? moments.HEARD_AND_CHANGED : moments.HEARD_AND_WRITTEN, moments.inEnglish(asSaid, written)];
+  const line = typed || (written && (fixes.shown || job.changed) ? inWriting(said) : moments.HEARD);
+  const [drawing] = fixes.map ? drawingsOn(controls).filter(({ out, isTold }) => !out && !isTold).sort((a, b) => b.w * b.h - a.w * a.h) : [];
+  const [larger, drawn] = [drawing ? (drawing.tag ?? String(drawing.n)) : '', await drawFacts(ctxForControls(controls), job, drawing, signal)];
+  if (signal.aborted) return null;
+  const { board } = boardOf(job, controls);
+  const shown = board ? [...controls.filter((one) => one !== drawing), board] : controls;
+  const note = job.elsewhere && job.askedAt === past.length ? elsewhereNote(job.elsewhere) : fixes.navigateFirst ? navHintFor(typed || written, controls, past) : '';
+  const now = moment({ job: line, written, spoken: !typed, past, controls, seen, met, pairs, larger, drawn, board, note, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope, latestObs: job.latestObs }, fixes);
+  for (const name of namesOn(controls)) met.add(name);
+  const [screenshotUrl, drawExtra] = [screen.shown(), drawing ? [screen.drawing(drawing).url] : []];
+  const supportedOps = typeof screen.supportedOps === 'function' ? screen.supportedOps(fixes) : (typeof task.supportedOps === 'function' ? task.supportedOps(fixes, controls) : undefined);
+  let [extraImages, gameExtras] = [drawExtra, null];
+  if (gameActive) {
+    const [frameObsId, viewKey] = [String(job.latestObs?.frame?.obsId || job.latestObs?.obsId || ''), typeof screen.viewSignature === 'function' ? screen.viewSignature() : '640x480'];
+    const rec = job.gameplay.recordObservation({ frameUrl: screenshotUrl, frameObsId, viewKey, sample: job.__lastGameSample ?? null, controls });
+    [job.__gameplayStateSig, job.lastVisualDigest, job.gameState] = [rec.gameplayStateSig, rec.visualDigest, rec.gameState];
+    extraImages = [...(rec.extraImages ?? []), ...drawExtra];
+    const coordinateTransform = typeof screen.coordinateTransform === 'function' ? screen.coordinateTransform(frameObsId) : undefined;
+    gameExtras = { gameState: rec.gameState, ...(frameObsId && { frameObsId }), ...(coordinateTransform && { coordinateTransform }) };
+  }
+  const ir = {
+    jobText: typed || written || asSaid || '', asSaid: line, spoken: !typed, language: job.language || '',
+    sound: job.sound ?? [], screenshotUrl, extraImages, controls, cells: screen.cells ?? [], past,
+    turnIntent: job.turnIntent ?? null, supportedOps, fixes, ...(gameExtras ?? {}),
+  };
+  if (gameActive && typeof graph?.scheduleHint === 'function') {
+    const h = job.gameplay.nextHintSignal(signal);
+    graph.scheduleHint({ ir, signal: h.signal, generation: h.generation, onHint: (txt, gen) => job.gameplay?.setMacroHint?.(txt, gen) });
+  }
+  const parts = {
+    sound: job.sound, ir, graphRole: 'planner', directPlan: true,
+    instructions: rules(fixes, fixes.tell && isQuestion(written, fixes), fixes.map ? mapRules(shown) : '') + examples(fixes, fixes.map ? mapExamples(shown) : [], shown),
+    after: [picturePart(screenshotUrl), ...extraImages.map(picturePart), textPart(now)], maxTokens,
+  };
+  const begins = fixes.begin ? begun(checked({ written, controls, seen, past, pairs, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope }, fixes), past) : '';
+  const request = { ...parts, silent: Boolean(typed), ...(begins && { begins }), ...(pairWords.isConcise?.(fixes, job, past, written, isQuestion) && { conciseAction: true }) };
+  return { request, ir, controls, past, plannedSource };
+}
