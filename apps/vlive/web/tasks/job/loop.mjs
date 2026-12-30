@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import { createFramePayloadStore, isSensitiveControl, sanitizeObservationControls } from '../../lib/observation_store.mjs';
-import { LOST_ACK_MESSAGE, MAX_SESSION_JOBS, SCREENSHOT_TTL_OBSERVATIONS, VERIFICATION_STATUS } from '../../lib/records.mjs';
-import { begun, examples, moments, rules } from '../../models/index.mjs';
+import { lumaDigest } from '../../lib/luma.mjs';
+import { createFramePayloadStore, latestReceiptsByAttempt, sanitizeObservationControls } from '../../lib/observation_store.mjs';
+import { createReceiptRecord, LOST_ACK_MESSAGE, MAX_SESSION_JOBS, SCREENSHOT_TTL_OBSERVATIONS } from '../../lib/records.mjs';
+import { moments } from '../../models/index.mjs';
 import { Listening } from '../../runtime/listening.mjs';
 import { agreed, asWritten, listen, NO_ANSWER, writeDown } from './conversation.mjs';
-import { bindAgentPlanSource, bindStepPlanSource, boardOf, drawFacts, placedStep } from './drawing_session.mjs';
+import { bindAgentPlanSource, bindStepPlanSource, boardOf, placedStep } from './drawing_session.mjs';
 import {
-  createExecutionGraph, createSessionHistoryView, finalizeJobVerification,
+  authorizeOperation, createExecutionGraph, createSessionHistoryView, finalizeJobVerification,
   reconcileBeforeRetry, recordScreenObservation, runAuthorizedStep, syncJobIntent,
 } from './execution_graph.mjs';
 import { remember } from './facts/index.mjs';
 import { entriesOn } from './facts/mail.mjs';
-import { elsewhereNote, heldStep, isQuestion, isSame, normalizeCarefulStep, parseModelStep, STUCK } from './guard.mjs';
-import { drawingsOn, mapExamples, mapRules } from './map/index.mjs';
-import { asSeen, checked, moment, namesOn } from './moment.mjs';
-import { findPage, isAllSeen, navHintFor, pairWords } from './questions.mjs';
+import { createGameplayTracker, MAX_GAME_LEASE_STEPS } from './gameplay.mjs';
+import { heldStep, isSame, normalizeCarefulStep, parseModelStep, STUCK } from './guard.mjs';
+import { buildAgentStanding, buildInWritingPrompt, buildPlannerRequest, safeStepWhy, textPart } from './loop_prompt.mjs';
+import { asSeen, namesOn } from './moment.mjs';
+import { findPage, isAllSeen, pairWords } from './questions.mjs';
 import { createEpisodicGraph } from './relational.mjs';
 import { isLost, NOT_KNOWN } from './replies.mjs';
 import { aimed, normalizeActionStep, told } from './steps.mjs';
@@ -27,25 +29,13 @@ export { sessionUpdate } from '../../runtime/listening.mjs';
 const [MOST_STEPS, MOST_WHEN_LONG, MOST_TOKENS, TRIES, PREFETCH_TTL_MS] = [15, 30, 220, 2, 4000];
 const ENDED = 'The page has ended the job.';
 const moreLeft = (steps) => `I stopped here after ${steps} steps. Please say what is left to do.`;
-const text = (words) => ({ type: 'text', text: words });
-// A planner's reason never repeats what it wanted typed into a personal field.
-const safeWhy = (step, controls) => { const t = aimed(controls, step); return t && step.text && (t.redacted || isSensitiveControl(t)) ? String(step.why).replaceAll(String(step.text), '[REDACTED]') : step.why; };
-const picture = (url) => ({ type: 'image_url', image_url: { url } });
-const stepsOf = ({ past, isBare, since = 0, episodicGraph, executionGraph }, sessionHistory = null, scope = null) =>
-  Object.assign(isBare ? past.map(({ why, ...step }) => step) : [...past], {
-    turnSince: since,
-    ...(episodicGraph && { episodicGraph }),
-    ...(executionGraph && { executionGraph }),
-    ...(sessionHistory && { sessionHistory }),
-    ...(scope && { scope }),
-  });
 let jobSeq = 0;
 
 // Job state grouped into three distinct regions (intake, history/guards, careful/verification) so patches stay disjoint.
 const newJob = (typed, sound, episodicGraph = null, frameStore = null) => ({
   jobId: `job_${++jobSeq}`, executionGraph: createExecutionGraph({ frameStore }), taskRevision: 1, currentIntent: null, latestObs: null, verification: null,
   typed, sound, episodicGraph, ...asWritten(), changed: false, isLast: true, state: 'running', ending: '',
-  stepsTaken: 0, midAside: false, lastTalk: '',
+  stepsTaken: 0, midAside: false, lastTalk: '', gameplay: null, authoritySource: 'none',
   past: [], since: 0, seen: {}, met: new Set(), pairs: undefined, entries: new Set(),
   asks: null, pressed: [], acted: false, told: [], checked: false, warned: false, left: false, waited: false,
   saidDone: false, elsewhere: null, askedAt: -1, askedAfter: undefined, parts: [], listed: '', openTold: [],
@@ -53,17 +43,11 @@ const newJob = (typed, sound, episodicGraph = null, frameStore = null) => ({
   unopened: [], drawn: [], board: null, closeUps: 0,
 });
 
-const readScopeOf = (screen, job) => ({
-  envInstanceId: String(screen?.envInstanceId ?? screen?.source?.envInstanceId ?? 'web:default'),
-  surfaceKey: String(screen?.surfaceKey ?? screen?.source?.surfaceKey ?? screen?.source?.surfaceId ?? 'tab:active'),
-  docGeneration: Number(screen?.docGeneration ?? screen?.source?.docGeneration ?? screen?.source?.windowGeneration ?? job?.latestObs?.docGeneration ?? 1) || 1,
-  taskRevision: Number(job?.taskRevision ?? 1) || 1,
-});
-
 export class Agent extends Listening {
   #job = null; #said = null; #prefetched = null; #inFlightLook = null; #rawLook = null; #hookedLook = null;
   #taking = 0; #pageEpoch = 0; #frameStore = createFramePayloadStore(SCREENSHOT_TTL_OBSERVATIONS);
   #episodicGraph = createEpisodicGraph(); #sessionHistory = createSessionHistoryView(MAX_SESSION_JOBS, { frameStore: this.#frameStore });
+  onDuplexToolCall = (call) => this.#handleDuplexToolCall(call);
 
   get episodicGraph() { return this.#episodicGraph; }
   get executionGraph() { return this.#job?.executionGraph ?? null; }
@@ -71,19 +55,42 @@ export class Agent extends Listening {
   get lastVerification() { return this.#job?.verification ?? null; }
   resetEpisodicGraph() { this.#episodicGraph.reset(); }
 
-  stop() { this.#prefetched = null; this.#frameStore.clear(); super.stop(); }
-
-  handle(event) {
-    super.handle(event);
-    if (this.task.fixes.prefetch && event.type === 'input_audio_buffer.speech_started') this.#startPrefetch();
+  stop() {
+    this.#prefetched = null; this.#frameStore.clear();
+    if (this.#job?.gameplay) void this.#job.gameplay.stop(() => this.screen?.releaseHeldInputs?.());
+    else void this.screen?.releaseHeldInputs?.();
+    if (this.#job) this.#job.authoritySource = 'none';
+    super.stop();
   }
+
+  #ensureGameplay(curJob) {
+    if (!curJob || !this.task?.fixes?.gamePlay) return null;
+    return (curJob.gameplay ??= createGameplayTracker({
+      fixes: this.task.fixes,
+      sampleSurface: () => (typeof this.screen?.sampleGameSurface === 'function' ? this.screen.sampleGameSurface() : Promise.resolve(null)),
+      authorizeStep: async (rawStep) => {
+        syncJobIntent(curJob);
+        const [norm, obs] = [normalizeActionStep(rawStep), curJob.latestObs ?? recordScreenObservation(curJob, this.screen, this.#pageEpoch, [], { gameSurfaceActive: true, gameplayStateSig: curJob.__gameplayStateSig || '', gameTempo: curJob.gameplay?.tempo || 'turn_based' })];
+        const prop = curJob.executionGraph.appendProposal({ turnId: `${curJob.jobId}:r${curJob.taskRevision}`, intentId: curJob.currentIntent?.intentId, sourceObsId: obs?.obsId, proposedStep: norm, said: told(norm, obs?.controls ?? [], this.task.fixes) });
+        return curJob.executionGraph.appendDecision(authorizeOperation({ proposal: prop, intent: curJob.currentIntent, observation: obs, graph: curJob.executionGraph, taskRevision: curJob.taskRevision, screen: this.screen }));
+      },
+      executeStep: (rawStep) => { const n = normalizeActionStep(rawStep); return this.#takeTracked(curJob, n, told(n, curJob.latestObs?.controls ?? [], this.task.fixes)); },
+    }));
+  }
+
+  async #handleDuplexToolCall(call) {
+    if (!this.task?.fixes?.gamePlay) return { ok: false, status: 'refused', result: 'gamePlay is disabled' };
+    const curJob = (this.#job ??= newJob('', [], this.#episodicGraph, this.#frameStore)), gp = this.#ensureGameplay(curJob);
+    const out = await gp.handleDuplexActCall(call);
+    return ((curJob.authoritySource = gp.authoritySource), out);
+  }
+
+  handle(event) { super.handle(event); if (this.task.fixes.prefetch && event.type === 'input_audio_buffer.speech_started') this.#startPrefetch(); }
 
   #ensureLookHook() {
     if (!this.screen?.look || this.screen.look === this.#hookedLook) return;
-    const raw = this.screen.look.bind(this.screen);
-    this.#rawLook = raw;
-    this.#hookedLook = () => (this.task.fixes.prefetch ? this.#lookFresh() : raw());
-    this.screen.look = this.#hookedLook;
+    const raw = (this.#rawLook = this.screen.look.bind(this.screen));
+    this.screen.look = this.#hookedLook = () => (this.task.fixes.prefetch ? this.#lookFresh() : raw());
   }
 
   #runRawLook() {
@@ -96,9 +103,7 @@ export class Agent extends Listening {
   #startPrefetch() {
     this.#ensureLookHook();
     if (this.#taking > 0) return void (this.#prefetched = null);
-    if (this.#inFlightLook && this.#prefetched) return;
-    const [startedAt, epoch] = [Date.now(), this.#pageEpoch];
-    this.#prefetched = { promise: this.#runRawLook().then(() => true, () => false), startedAt, epoch };
+    if (!this.#inFlightLook || !this.#prefetched) this.#prefetched = { promise: this.#runRawLook().then(() => true, () => false), startedAt: Date.now(), epoch: this.#pageEpoch };
   }
 
   #bindAdaptiveTerse() {
@@ -106,17 +111,13 @@ export class Agent extends Listening {
     if (!fixes || fixes.__adaptiveTerse || !fixes.terse) return;
     const wrapped = { ...fixes };
     Object.defineProperty(wrapped, '__adaptiveTerse', { value: true });
-    Object.defineProperty(wrapped, 'terse', {
-      enumerable: true, configurable: true,
-      get: () => Boolean(parseModelStep.isSimpleTerse(this.#job, this.screen?.controls)),
-    });
+    Object.defineProperty(wrapped, 'terse', { enumerable: true, configurable: true, get: () => Boolean(parseModelStep.isSimpleTerse(this.#job, this.screen?.controls)) });
     this.task = { ...this.task, fixes: wrapped };
   }
 
   async #lookFresh() {
     this.#ensureLookHook();
-    const cached = this.#prefetched;
-    this.#prefetched = null;
+    const cached = this.#prefetched; this.#prefetched = null;
     const isFresh = () => cached && this.#taking === 0 && cached.epoch === this.#pageEpoch;
     if (isFresh() && Date.now() - cached.startedAt <= PREFETCH_TTL_MS && (await cached.promise) && isFresh()) return;
     if (this.#inFlightLook) await this.#inFlightLook.catch(() => {});
@@ -124,60 +125,47 @@ export class Agent extends Listening {
   }
 
   async #takeTracked(job, step, said) {
-    this.#taking += 1;
-    this.#prefetched = null;
+    this.#taking += 1; this.#prefetched = null;
     try { return await this.#take(job, step, said); } finally { this.#taking -= 1; this.#pageEpoch += 1; this.#prefetched = null; }
   }
 
   continues(soon) { return soon && Boolean(this.#job?.isLast) && !this.#job.asks && !this.#job.typed; }
-
-  said(continued) {
-    this.#bindAdaptiveTerse();
-    if (this.task.fixes.prefetch) this.#ensureLookHook();
-    return this.#begin('', this.recorded(), continued);
-  }
-
+  said(continued) { this.#bindAdaptiveTerse(); if (this.task.fixes.prefetch) this.#ensureLookHook(); return this.#begin('', this.recorded(), continued); }
   typed(wordsIn) {
     const words = wordsIn.trim();
     if (!words) return undefined;
-    this.#bindAdaptiveTerse();
-    this.#prefetched = null;
-    this.interrupt();
-    this.note('typed', { text: words });
+    this.#bindAdaptiveTerse(); this.#prefetched = null; this.interrupt(); this.note('typed', { text: words });
     return this.#begin(words, [], false);
   }
 
   #archiveJob(prev) {
-    if (prev?.executionGraph?.records().length) {
-      this.#sessionHistory.recordJob(prev.jobId, prev.executionGraph, { utterance: prev.typed || prev.written || prev.asSaid, summary: prev.ending, verification: prev.verification });
-    }
+    if (prev?.executionGraph?.records().length) this.#sessionHistory.recordJob(prev.jobId, prev.executionGraph, { utterance: prev.typed || prev.written || prev.asSaid, summary: prev.ending, verification: prev.verification });
   }
 
   #ctx(controlsOverride = null) {
     bindAgentPlanSource(this, () => this.#job);
     const screen = controlsOverride ? new Proxy(this.screen, { get: (t, k) => (k === 'controls' ? controlsOverride : typeof t[k] === 'function' ? t[k].bind(t) : t[k]), set: (t, k, v) => ((t[k] = v), true) }) : this.screen;
     return {
-      screen, task: this.task, fixes: this.task.fixes, episodicGraph: this.#episodicGraph,
-      executionGraph: this.#job?.executionGraph ?? null, sessionHistory: this.#sessionHistory,
-      note: (kind, fields) => this.note(kind, fields),
-      put: (parts, signal) => this.#put(parts, signal),
-      inWriting: (job) => this.#inWriting(job),
-      asSeen, namesOn,
-      clearSaid: () => (this.#said = null),
-      work: (job, signal, opts) => this.#lease(job, signal, opts),
-      start: (job, signal, words) => this.#start(job, signal, words),
+      screen, task: this.task, fixes: this.task.fixes, episodicGraph: this.#episodicGraph, executionGraph: this.#job?.executionGraph ?? null,
+      sessionHistory: this.#sessionHistory, note: (kind, fields) => this.note(kind, fields), put: (parts, signal) => this.#put(parts, signal),
+      inWriting: (job) => this.#inWriting(job), asSeen, namesOn, clearSaid: () => (this.#said = null),
+      work: (job, signal, opts) => this.#lease(job, signal, opts), start: (job, signal, words) => this.#start(job, signal, words),
       replaceJob: (typed, sound) => (this.#archiveJob(this.#job), (this.#job = newJob(typed, sound, this.#episodicGraph, this.#frameStore))),
     };
   }
   async #lease(job, signal, opts, end = '') {
-    for (end = await this.#work(job, signal, opts); told.canRenew(job, end, this.task.fixes, signal, moreLeft); ) end = await this.#work(job, signal, { isSeen: false, resumed: true });
+    const canGameRenew = (e) => !this.task.fixes.progressBudget && Boolean(this.task.fixes.gamePlay && job.gameplay?.isActive(this.screen.controls ?? [], job.__lastGameSample)) && !signal.aborted && !job.leaseEnd && !job.asks && job.state !== 'done' && e === moreLeft(this.task.fixes.long ? MOST_WHEN_LONG : MOST_STEPS) && job.past.length < MAX_GAME_LEASE_STEPS;
+    for (end = await this.#work(job, signal, opts); told.canRenew(job, end, this.task.fixes, signal, moreLeft) || canGameRenew(end); ) end = await this.#work(job, signal, { isSeen: false, resumed: true });
     return job.leaseEnd || end;
   }
 
   #begin(typed, sound, continued) {
-    const signal = this.newTurn();
-    const asked = this.#job?.asks;
-    const isTalk = this.task.fixes.talk && Boolean(this.#job);
+    if (this.task?.fixes?.gamePlay && (this.isDuplexActActive || this.#job?.gameplay?.authoritySource === 'duplex_act')) {
+      const cur = (this.#job ??= newJob(typed, sound, this.#episodicGraph, this.#frameStore));
+      this.#ensureGameplay(cur)?.claimAuthority('duplex_act');
+      return ((cur.authoritySource = 'duplex_act'), Promise.resolve(''));
+    }
+    const [signal, asked, isTalk] = [this.newTurn(), this.#job?.asks, this.task.fixes.talk && Boolean(this.#job)];
     if (asked) asked.heard.push(...sound);
     if (isTalk) this.#hear(typed, sound, continued);
     else if (!asked) {
@@ -191,15 +179,13 @@ export class Agent extends Listening {
   }
 
   async #follow(before, typed, signal) {
-    let job = before;
-    const asked = before.asks;
+    let [job, asked] = [before, before.asks];
     if (asked) {
       const yes = await agreed(this.#ctx(), asked, typed, signal);
       if (signal.aborted) return '';
       before.asks = null;
       if (yes) return this.#lease(before, signal, { asked });
-      this.#archiveJob(before);
-      job = this.#job = newJob(typed, typed ? [] : asked.heard, this.#episodicGraph, this.#frameStore);
+      this.#archiveJob(before); job = this.#job = newJob(typed, typed ? [] : asked.heard, this.#episodicGraph, this.#frameStore);
     }
     return this.#start(job, signal);
   }
@@ -227,7 +213,10 @@ export class Agent extends Listening {
     if (this.task.fixes.midAside && !resumed && !asked) job.stepsTaken = 0;
     job.state = 'running';
     syncJobIntent(job);
-    const rawEnding = await this.#steps(job, signal, asked, isSeen, resumed);
+    let rawEnding = '';
+    try { rawEnding = await this.#steps(job, signal, asked, isSeen, resumed); } finally {
+      if (job.gameplay?.authoritySource === 'http_loop') { job.gameplay.releaseAuthority('http_loop'); job.authoritySource = job.gameplay.authoritySource; }
+    }
     (job.episodicGraph ?? this.#episodicGraph)?.syncExecutionGraph?.(job.executionGraph);
     const { ending, state } = finalizeJobVerification(job, rawEnding, ENDED);
     if (ending) { Object.assign(job, { ending, state }); this.#archiveJob(job); }
@@ -237,11 +226,35 @@ export class Agent extends Listening {
   async #lookPage(job, needLook, signal) {
     if (needLook) await this.screen.look();
     if (signal.aborted || (await pairWords.shouldSkip?.(job, () => this.#ctx(), signal))) return null;
-    const obs = recordScreenObservation(job, this.screen, this.#pageEpoch);
+    let gpMeta = null;
+    if (this.task.fixes.gamePlay) {
+      const gp = this.#ensureGameplay(job);
+      const sample = typeof this.screen.sampleGameSurface === 'function' ? await this.screen.sampleGameSurface() : null;
+      job.__lastGameSample = sample;
+      if (gp.isActive(this.screen.controls ?? [], sample)) {
+        if (this.isDuplexActActive || !gp.claimAuthority('http_loop')) { job.authoritySource = gp.authoritySource; return null; }
+        job.authoritySource = 'http_loop';
+        if (!job.__probedGameTempo) { job.__probedGameTempo = true; await gp.probeTempo({ signal, hasCdp: Boolean(this.screen.hasCdp) }); if (signal.aborted) return null; }
+        const hud = Array.isArray(sample?.gameHud) ? sample.gameHud : (this.screen.controls?.find((c) => c?.n === 0)?.gameHud ?? []);
+        const boardSig = sample?.boardSig || (Array.isArray(sample?.boardLines) ? sample.boardLines.join('\n') : '');
+        const vis = sample?.luma16x16 && !sample?.uniformReadback ? lumaDigest(sample.luma16x16) : (gp.visualDigest || job.lastVisualDigest || '');
+        [job.lastVisualDigest, job.__gameplayStateSig] = [vis, `${boardSig}|${vis}|${hud.join('|')}`];
+        gpMeta = { gameSurfaceActive: true, gameplayStateSig: job.__gameplayStateSig, gameTempo: gp.tempo };
+      }
+    }
+    const obs = recordScreenObservation(job, this.screen, this.#pageEpoch, [], gpMeta);
     const controls = obs?.controls ?? sanitizeObservationControls(this.screen.controls ?? []);
     if (obs && job.executionGraph) {
       for (const r of job.executionGraph.receipts()) {
         if (r.status === 'unknown') reconcileBeforeRetry({ graph: job.executionGraph, operationId: r.operationId, freshObservation: obs });
+      }
+      if (obs.gameSurfaceActive && obs.gameplayStateSig) {
+        for (const r of latestReceiptsByAttempt(job.executionGraph.receipts())) {
+          const ev = r.status === 'unknown' ? job.executionGraph.deriveOperationEvidence(r.operationId) : null;
+          if (ev && !ev.decision?.operation?.isCommit && ev.sourceObs?.gameplayStateSig && ev.sourceObs.gameplayStateSig !== obs.gameplayStateSig) {
+            job.executionGraph.appendReceipt(createReceiptRecord({ attemptId: r.attemptId, operationId: r.operationId, status: 'noop', code: 'RECONCILED_GAME_STATE', stateDelta: { changed: false, structured: true, reconciled: true } }));
+          }
+        }
       }
     }
     (job.episodicGraph ?? this.#episodicGraph)?.syncExecutionGraph?.(job.executionGraph);
@@ -253,6 +266,12 @@ export class Agent extends Listening {
   async #decideStep(baseCtx, job, controls, agreedYes, isFirst, signal) {
     const { fixes } = this.task;
     const ctx = this.#ctx(controls);
+    const gameActive = Boolean(fixes.gamePlay && job.gameplay?.isActive(controls, job.__lastGameSample));
+    if (!agreedYes && gameActive && !fixes.progressBudget && job.past.length > 0) {
+      const hud = job.__lastGameSample?.gameHud ?? controls.find((c) => c?.n === 0)?.gameHud ?? [];
+      const lease = job.gameplay.checkLease({ stateSig: job.__gameplayStateSig, hud, actionDelta: Boolean(job.__lastGameActionDelta), stuckText: STUCK, moreLeftFn: moreLeft });
+      if (lease.halt) return { ends: (job.leaseEnd = lease.ending) };
+    }
     if (!agreedYes && fixes.progressBudget && (this.screen.checkProgressLease?.(job, controls, STUCK, moreLeft) ?? told.checkLease(job, controls, this.screen.cells, STUCK, moreLeft))) return { ends: job.leaseEnd };
     if (fixes.pairs && !agreedYes && job.pairs === undefined) await pairWords(ctx, job, signal);
     if (fixes.careful && !agreedYes && (job.past.length ? job.isAway || isAllSeen(job) : isFirst)) await findPage(ctx, job, signal);
@@ -272,7 +291,8 @@ export class Agent extends Listening {
     const step = normalizeActionStep(!agreedYes && !why ? await normalizeCarefulStep(aim, controls, ctx, job, signal) : aim);
     if (signal.aborted) return { aborted: true };
     const said = told(step, controls, fixes);
-    const held = agreedYes ? null : why ? { result: why } : await heldStep(ctx, job, step, said, signal);
+    const blockedMove = !agreedYes && !why && gameActive ? job.gameplay.isMoveBlocked(step, job.__gameplayStateSig) : null;
+    const held = agreedYes ? null : why ? { result: why } : blockedMove?.blocked ? { result: blockedMove.prose } : await heldStep(ctx, job, step, said, signal);
     syncJobIntent(job);
     if (signal.aborted) return { aborted: true };
     const stepUnchanged = step && rawWish && step.do === rawWish.do && step.on === rawWish.on && step.text === rawWish.text && step.key === normalizeActionStep(rawWish).key && step.x === rawWish.x && step.y === rawWish.y;
@@ -296,15 +316,31 @@ export class Agent extends Listening {
       if (signal.aborted) return { ends: '' };
       const there = current && aimed(batchControls, current);
       const from = there && { from: [there.x, there.y] };
+      const gameActive = Boolean(fixes.gamePlay && job.gameplay?.isActive(batchControls, job.__lastGameSample));
       const auth = await runAuthorizedStep({
         job, screen: this.screen, pageEpoch: this.#pageEpoch, current, curSaid, curHeld, agreedYes, index, signal, notKnownText: NOT_KNOWN,
-        onWish: (does) => this.note('wish', { steps: [{ does }] }), takeFn: (normStep) => this.#takeTracked(job, normStep ?? current, curSaid),
+        onWish: (does) => this.note('wish', { steps: [{ does }] }),
+        takeFn: async (normStep) => {
+          const effStep = normStep ?? current;
+          if (!gameActive) return this.#takeTracked(job, effStep, curSaid);
+          const beforeSample = job.__lastGameSample ?? (await this.screen.sampleGameSurface?.());
+          const rawOut = await this.#takeTracked(job, effStep, curSaid);
+          const afterSample = (await job.gameplay.settleAfterAction({ signal })) ?? (await this.screen.sampleGameSurface?.());
+          job.__lastGameSample = afterSample;
+          const resolvedOut = job.gameplay.resolveStepOutcome(effStep, rawOut, beforeSample, afterSample);
+          if (resolvedOut?.stateDelta?.visualDigest) job.lastVisualDigest = resolvedOut.stateDelta.visualDigest;
+          job.__lastGameActionDelta = Boolean(resolvedOut?.changed || resolvedOut?.stateDelta?.visualMutated || beforeSample?.boardSig !== afterSample?.boardSig);
+          return resolvedOut;
+        },
       });
       if (auth.breakBatch) break;
       if (auth.ends !== undefined) return { ends: auth.ends };
       const { outcome, receipt, effectiveHeld, transportDropped, haltLostAck } = auth;
+      if (gameActive && !effectiveHeld && Array.isArray(current.burst) && current.burst.length > 0 && !signal.aborted) {
+        await job.gameplay.runBurst(current.burst, { signal, singleUseObservation: Boolean(this.screen?.envCaps?.singleUseObservation), getDocGeneration: () => Number(this.screen?.docGeneration ?? 1), releaseHeldInputs: () => this.screen?.releaseHeldInputs?.() });
+      }
       const [{ result, over }, safeSaid] = [outcome, auth.decision?.operation?.said || curSaid];
-      job.acted ||= !effectiveHeld && ['click', 'type', 'key'].includes(current.do);
+      job.acted ||= !effectiveHeld && ['click', 'type', 'key', 'hover'].includes(current.do);
       if (!transportDropped) {
         job.past.push({
           said: safeSaid, result, held: Boolean(effectiveHeld),
@@ -357,74 +393,26 @@ export class Agent extends Listening {
     }
   }
 
-  get standing() {
-    const job = this.#job;
-    if (!job) return null;
-    const isPlainDone = job.ending === ENDED || job.ending === 'Done, as far as I can see. Please look at the page.';
-    const unverifiedCommit = [VERIFICATION_STATUS.CONFIRMED_FAILURE, VERIFICATION_STATUS.UNKNOWN, VERIFICATION_STATUS.ATTEMPTED_UNVERIFIED].includes(job.verification?.status);
-    const submitted = job.pressed.length || unverifiedCommit
-      ? []
-      : (job.executionGraph?.decisions() ?? [])
-          .filter((d) => d.verdict === 'authorized' && d.operation?.isCommit)
-          .flatMap((d) => {
-            const ev = job.executionGraph.deriveOperationEvidence(d.operationId);
-            return ev.dispatches.length && ev.receipt?.status === 'ok'
-              ? [`${d.operation.said || d.operation.actionKind} (${ev.receipt.stateDelta?.prose || ev.receipt.code})`]
-              : [];
-          });
-    return {
-      job: job.typed || job.written || job.asSaid || '', state: job.state, ending: job.ending,
-      question: job.asks?.words ?? '', answer: job.state === 'done' && job.ending && !isPlainDone ? job.ending : '',
-      steps: job.past.map(({ said, result }) => `${said} (${result})`),
-      pressed: job.pressed.map((about) => `${about} (the page changed)`), submitted, waited: Boolean(job.waited),
-    };
-  }
-
-  #inWriting(job) {
-    const { seen, met, pairs } = job;
-    const scope = readScopeOf(this.screen, job);
-    const controls = job.latestObs?.controls ?? sanitizeObservationControls(this.screen.controls ?? []);
-    const [past, line] = [stepsOf(job, this.#sessionHistory, scope), job.typed || job.written];
-    return moment({ job: line, written: line, spoken: false, past, controls, seen, met, pairs, board: boardOf(job, controls).board, executionGraph: job.executionGraph, sessionHistory: this.#sessionHistory, scope, latestObs: job.latestObs }, this.task.fixes);
-  }
+  get standing() { return buildAgentStanding(this.#job, ENDED); }
+  #inWriting(job) { return buildInWritingPrompt({ screen: this.screen, fixes: this.task.fixes, sessionHistory: this.#sessionHistory, job }); }
 
   async #next(job, signal, sanitizedControls = null) {
-    const [{ screen, task }, plannedSource] = [this, bindStepPlanSource.capture(this.screen, job)];
-    const plannedScope = readScopeOf(screen, job);
-    job.__plannedScope = plannedScope;
-    const controls = sanitizedControls ?? job.latestObs?.controls ?? sanitizeObservationControls(screen.controls ?? []);
-    const { fixes } = task;
-    const { seen, met, pairs, typed, asSaid, written } = job;
-    const past = stepsOf(job, this.#sessionHistory, plannedScope);
-    const [inWriting, said] = [job.changed ? moments.HEARD_AND_CHANGED : moments.HEARD_AND_WRITTEN, moments.inEnglish(asSaid, written)];
-    const line = typed || (written && (fixes.shown || job.changed) ? inWriting(said) : moments.HEARD);
-    const [drawing] = fixes.map ? drawingsOn(controls).filter(({ out, isTold }) => !out && !isTold).sort((a, b) => b.w * b.h - a.w * a.h) : [];
-    const [larger, drawn] = [drawing ? (drawing.tag ?? String(drawing.n)) : '', await drawFacts(this.#ctx(controls), job, drawing, signal)];
-    if (signal.aborted) return undefined;
-    const { board } = boardOf(job, controls);
-    const shown = board ? [...controls.filter((one) => one !== drawing), board] : controls;
-    const note = job.elsewhere && job.askedAt === past.length ? elsewhereNote(job.elsewhere) : fixes.navigateFirst ? navHintFor(typed || written, controls, past) : '';
-    const now = moment({ job: line, written, spoken: !typed, past, controls, seen, met, pairs, larger, drawn, board, note, executionGraph: job.executionGraph, sessionHistory: this.#sessionHistory, scope: plannedScope, latestObs: job.latestObs }, fixes);
-    for (const name of namesOn(controls)) met.add(name);
-    const [screenshotUrl, extraImages] = [screen.shown(), drawing ? [screen.drawing(drawing).url] : []];
-    const supportedOps = typeof screen.supportedOps === 'function' ? screen.supportedOps() : (typeof task.supportedOps === 'function' ? task.supportedOps(fixes) : undefined);
-    const ir = { jobText: typed || written || asSaid || '', asSaid: line, spoken: !typed, language: job.language || '', sound: job.sound ?? [], screenshotUrl, extraImages, controls, cells: screen.cells ?? [], past, turnIntent: job.turnIntent ?? null, supportedOps, fixes };
-    const parts = {
-      sound: job.sound, ir, graphRole: 'planner', directPlan: true,
-      instructions: rules(fixes, fixes.tell && isQuestion(written, fixes), fixes.map ? mapRules(shown) : '') + examples(fixes, fixes.map ? mapExamples(shown) : [], shown),
-      after: [picture(screenshotUrl), ...extraImages.map(picture), text(now)], maxTokens: MOST_TOKENS,
-    };
-    const begins = fixes.begin ? begun(checked({ written, controls, seen, past, pairs, executionGraph: job.executionGraph, sessionHistory: this.#sessionHistory, scope: plannedScope }, fixes), past) : '';
-    const answer = await this.#put({ ...parts, silent: Boolean(typed), ...(begins && { begins }), ...(pairWords.isConcise?.(fixes, job, past, written, isQuestion) && { conciseAction: true }) }, signal);
+    const built = await buildPlannerRequest({
+      screen: this.screen, task: this.task, sessionHistory: this.#sessionHistory, graph: this.graph,
+      ctxForControls: (c) => this.#ctx(c), job, signal, sanitizedControls, maxTokens: MOST_TOKENS,
+    });
+    if (!built) return undefined;
+    const { request, ir, controls, past, plannedSource } = built;
+    const answer = await this.#put(request, signal);
     if (answer === undefined) return undefined;
     if (answer && typeof answer === 'object') {
       const step = answer.irKind === 'plan' ? (this.graph?.planToStep?.(answer, ir) ?? answer) : answer;
-      if (step?.why) this.note('text', { text: safeWhy(step, controls) });
+      if (step?.why) this.note('text', { text: safeStepWhy(step, controls) });
       return bindStepPlanSource(this.screen, job, step, plannedSource);
     }
-    const { step, copied } = parseModelStep(answer, controls, past, fixes);
+    const { step, copied } = parseModelStep(answer, controls, past, this.task.fixes);
     if (!job.isBare && copied) { job.isBare = true; this.note('copied', { text: answer }); return signal.aborted ? undefined : this.#next(job, signal, controls); }
-    if (step?.why) this.note('text', { text: safeWhy(step, controls) });
+    if (step?.why) this.note('text', { text: safeStepWhy(step, controls) });
     return bindStepPlanSource(this.screen, job, step, plannedSource);
   }
 
@@ -438,7 +426,7 @@ export class Agent extends Listening {
       const prev = payload.after.at(-1).text;
       if (prev.includes(`The job: ${moments.HEARD}`)) {
         const updated = prev.replace(`The job: ${moments.HEARD}`, `The job: ${moments.HEARD_AND_WRITTEN(moments.inEnglish(asSaid, written))}`);
-        payload = { ...payload, after: [...payload.after.slice(0, -1), text(updated)] };
+        payload = { ...payload, after: [...payload.after.slice(0, -1), textPart(updated)] };
       }
     }
     for (let tries = 0; tries < TRIES && !signal.aborted; tries += 1) {

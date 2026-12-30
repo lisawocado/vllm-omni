@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import { classifyKeyAuthority } from '../../lib/game_keys.mjs';
+import { parseIntentLexicalCues } from '../../lib/intent_cues.mjs';
 import {
   COMMIT_CJK, COMMIT_VERBS, createFramePayloadStore, createOperationIdRegistry, deepCloneFreeze,
   digestValue, hasDeliveryProof, hasPositiveCommitEffect, isCommitControl, isSensitiveControl, latestReceiptsByAttempt,
@@ -11,36 +13,14 @@ import {
   createSessionHistoryView, extractFormSummary, getGraphHooks, isTransportDropError, LOST_ACK_MESSAGE,
   reconcileBeforeRetry, resolveAllowedOps, resolveTargetCandidates, SCREENSHOT_TTL_OBSERVATIONS, VERIFICATION_STATUS,
 } from '../../lib/records.mjs';
-import { containsTokenSequence, extractNumbers, inferLanguageFromScripts, normalizeTokens, numericValuesEqual, parseStructuredQuantity, wordTokens } from '../../lib/text.mjs';
+import { normalizeTokens, numericValuesEqual } from '../../lib/text.mjs';
+import { REALTIME_FRAME_TTL_MS } from './gameplay.mjs';
 import { normalizeActionStep } from './steps.mjs';
 
 export { classifyOutcomeReceipt, createSessionHistoryView, isCommitControl, isTransportDropError, reconcileBeforeRetry, resolveTargetCandidates };
 
-const [ADDITIVE_WORDS, ADDITIVE_VERBS] = [new Set(['another', 'more', 'again', 'otro', 'otra', 'plus']), new Set(['add', 'insert', 'plus', 'increment', 'append', 'duplicate', 'anade', 'anadir', 'agregar'])];
-const [DELIVERY_WORDS, CHECK_WORDS] = [new Set(['received', 'receive', 'delivered', 'delivery']), new Set(['check', 'whether', 'did', 'has', 'verify', 'confirm'])];
-const STOP_FILLERS = new Set(['the', 'a', 'an', 'it', 'this', 'that', 'my', 'our', 'please', 'now', 'and', 'wait', 'message', 'draft', 'email', 'form']);
-const WITHHOLD_PHRASES = ['and wait', 'do not send', 'dont send', 'do not submit', 'dont submit', 'without sending', 'without submitting', 'send it myself', 'submit it myself', 'stop before', 'hold off', 'leave the last'];
-const IDEMPOTENT_OPS = new Set(['scroll', 'wait', 'tell', 'done', 'zoom']);
+const IDEMPOTENT_OPS = new Set(['scroll', 'wait', 'tell', 'done', 'zoom', 'hover']);
 const STANDALONE_OP_REGISTRY = createOperationIdRegistry();
-
-const NAV_TO_PREV = new Set(['switch', 'over', 'go', 'going', 'navigate', 'navigating', 'scroll', 'zoom', 'pan', 'move', 'drag', 'set', 'turn', 'back', 'up', 'down', 'in', 'out', 'next', 'close', 'according', 'compare', 'compared', 'directions', 'direction', 'route']);
-const ROUTE_WORDS = new Set(['directions', 'direction', 'route', 'walk', 'walking', 'transit', 'drive', 'driving', 'train', 'flight', 'flights', 'map']);
-const MSG_RECIPIENT_CUES = new Set(['send', 'submit', 'write', 'compose', 'message', 'email', 'mail', 'draft', 'letter', 'reply', 'invite', 'request', 'notification', 'notice', 'order', 'pay', 'payment', 'transfer', 'recipient', 'deliver', 'delivery']);
-
-function extractRecipientHint(utterance = '', { allowHeuristicTo = true } = {}) {
-  const [words, low] = [wordTokens(utterance), wordTokens(utterance).map((w) => w.toLowerCase())];
-  const isRoute = low.some((w) => ROUTE_WORDS.has(w));
-  for (let i = 0; i < low.length - 1; i += 1) {
-    if (low[i] === 'whether' && !STOP_FILLERS.has(low[i + 1]) && DELIVERY_WORDS.has(low[i + 2] ?? '')) return words[i + 1];
-    if (!allowHeuristicTo || (low[i] !== 'to' && low[i] !== 'for') || STOP_FILLERS.has(low[i + 1])) continue;
-    if (low[i] === 'to') {
-      if (NAV_TO_PREV.has(low[i - 1] ?? '') || NAV_TO_PREV.has(low[i - 2] ?? '')) continue;
-      if (isRoute && low.slice(Math.max(0, i - 6), i).some((w) => w === 'from' || ROUTE_WORDS.has(w))) continue;
-    }
-    return words[i + 1];
-  }
-  return '';
-}
 
 export function inferIntentSemantics(spec = {}, priorPermissions = null) {
   let enriched = { ...spec };
@@ -48,67 +28,52 @@ export function inferIntentSemantics(spec = {}, priorPermissions = null) {
     const res = hook(enriched, priorPermissions);
     if (res && typeof res === 'object') enriched = { ...enriched, ...res };
   }
-  const [raw, ti] = [String(enriched.rawUtterance ?? '').trim(), enriched.turnIntent && typeof enriched.turnIntent === 'object' ? enriched.turnIntent : null];
-  const toks = normalizeTokens(raw);
-  const uncertain = Boolean(enriched.permissions?.uncertain ?? ti?.uncertain);
-  const withholdsByPhrase = WITHHOLD_PHRASES.some((p) => containsTokenSequence(raw, p)) || (toks.includes('draft') && toks.includes('wait'));
-  const withholdsCommit = uncertain ? Boolean(priorPermissions?.withholdsCommit ?? true) : Boolean(enriched.permissions?.withholdsCommit ?? ((ti?.withholds_commit ?? false) || (ti?.turn_act !== 'confirm_yes' && withholdsByPhrase)));
-  const authorizedCommit = uncertain ? 'none' : String(enriched.permissions?.authorizedCommit ?? ti?.authorized_commit ?? (withholdsCommit ? 'none' : 'implicit'));
-  const authorizedDelete = uncertain ? false : Boolean(enriched.permissions?.authorizedDelete ?? ti?.authorized_delete ?? false);
-  const isDelivery = enriched.goalKind === 'delivery_check' || ti?.goal_kind === 'delivery_check' || (toks.some((t) => DELIVERY_WORDS.has(t)) && toks.some((t) => CHECK_WORDS.has(t)));
-  const isAdditive = enriched.goalKind === 'additive_step' || (toks.some((t) => ADDITIVE_VERBS.has(t)) && toks.some((t) => ADDITIVE_WORDS.has(t)));
-  const [setIdx, nums] = [toks.indexOf('set'), extractNumbers(raw)];
-  const toIdx = setIdx >= 0 ? toks.indexOf('to', setIdx + 1) : -1;
-  const isStateVal = enriched.goalKind === 'state_value' || (setIdx === 0 && toIdx > setIdx + 1 && (nums.length === 1 || toks.length === toIdx + 2));
-  const [stateField, stateVal] = [isStateVal && toIdx > setIdx + 1 ? toks.slice(setIdx + 1, toIdx).join(' ') : '', isStateVal ? (nums.length === 1 ? nums[0] : (toks[toIdx + 1] ?? '')) : ''];
-  const isCommitGoal = !withholdsCommit && !isDelivery && !isStateVal && !isAdditive && (enriched.goalKind === 'commit_send' || ti?.goal_kind === 'commit_action' || toks.some((t) => COMMIT_VERBS.has(t)) || COMMIT_CJK.some((w) => raw.includes(w)));
-  const goalKind = enriched.goalKind || (isDelivery ? 'delivery_check' : withholdsCommit ? 'staged_draft' : isStateVal ? 'state_value' : isAdditive ? 'additive_step' : isCommitGoal ? 'commit_send' : 'general');
-  const hasRecipientCue = isDelivery || withholdsCommit || isCommitGoal || toks.some((t) => MSG_RECIPIENT_CUES.has(t));
-  const allowHeuristicTo = Boolean(ti?.goal_kind !== 'filter_or_view' && !isStateVal && hasRecipientCue);
-  const recipient = String(enriched.recipient ?? ti?.recipient ?? extractRecipientHint(raw, { allowHeuristicTo }));
-  const requestedQuantity = Math.max(1, Number(enriched.requestedQuantity ?? ti?.requested_quantity ?? parseStructuredQuantity(raw, ti?.requirements)) || 1);
-
-  const constraints = Array.isArray(enriched.constraints) && enriched.constraints.length ? [...enriched.constraints] : [];
-  const references = Array.isArray(enriched.references) && enriched.references.length ? [...enriched.references] : [];
-  if (recipient && !references.some((r) => r.kind === 'recipient')) references.push({ refId: 'ref_recipient', kind: 'recipient', scope: 'target_surface', hint: recipient });
-  if (!constraints.length) {
-    const addC = (id, operator, refId, field, value, scope = 'target_surface') => constraints.push({ id, operator, refId, field, value, scope, negated: false });
-    if (goalKind === 'delivery_check') addC('c_delivery', 'delivery_confirmed', 'ref_recipient', 'deliveryStatus', recipient || 'delivered');
-    else if (goalKind === 'staged_draft') { if (recipient) addC('c_draft_to', 'eq', 'ref_recipient', 'recipient', recipient); addC('c_no_commit', 'eq', '', 'commitDispatches', 0, 'job'); }
-    else if (goalKind === 'state_value' && stateField) addC('c_state_eq', 'eq', `ref_${stateField}`, stateField, stateVal);
-    else if (goalKind === 'commit_send') addC('c_commit', 'effect_confirmed', 'ref_recipient', 'submission', recipient || 'submitted');
-  }
-  return createIntentRecord({ ...enriched, rawUtterance: raw, language: enriched.language || inferLanguageFromScripts(raw, 'en'), goalKind, requestedQuantity, permissions: { authorizedCommit, withholdsCommit, authorizedDelete, uncertain }, references, constraints });
+  return createIntentRecord({ ...enriched, ...parseIntentLexicalCues(enriched, priorPermissions, { commitVerbs: COMMIT_VERBS, commitCjk: COMMIT_CJK }) });
 }
 
 export function authorizeOperation({ proposal, intent = null, observation = null, graph = null, priorApproval = null, taskRevision = 0, requiresApproval = false, heldReason = '', refusedReason = '', screen = null, supportedOps = null } = {}) {
-  const step = normalizeActionStep(proposal?.proposedStep ?? {});
-  const [actionKind, submitControls] = [String(step.do || 'unknown'), (observation?.controls ?? []).filter(isCommitControl)];
+  const rawPropStep = proposal?.proposedStep ?? {};
+  const step = normalizeActionStep(rawPropStep);
+  const [actionKind, submitControls, gameSurfaceActive] = [String(step.do || 'unknown'), (observation?.controls ?? []).filter(isCommitControl), Boolean(observation?.gameSurfaceActive)];
   const keyTail = actionKind === 'key' ? String(step.key ?? '').split('+').at(-1).toLowerCase() : '';
   const isEnterKey = actionKind === 'key' && (keyTail === 'enter' || keyTail === 'return' || keyTail === 'numpadenter');
   let resolved = resolveTargetCandidates(step, observation);
   const focusedCtrl = (observation?.controls ?? []).find((c) => c && c.n !== 0 && (c.isFocused === true || String(c.now ?? '').includes('has the cursor'))) ?? null;
-  if (isEnterKey && !resolved.control) {
+  const [isWebSurface, keyTarget] = [(observation?.envCaps?.kind ?? screen?.envCaps?.kind ?? 'web') === 'web', resolved.control ?? focusedCtrl];
+  const isKeyTargetSensitive = Boolean((resolved.control && (resolved.control.redacted || isSensitiveControl(resolved.control))) || (keyTarget && (keyTarget.redacted || isSensitiveControl(keyTarget))));
+  let keyAuth = (actionKind === 'key' || actionKind === 'hotkey') && step.key && (isWebSurface || isKeyTargetSensitive)
+    ? (step.key === '[REDACTED]' && isKeyTargetSensitive ? { ok: false, refuse: 'sensitive_control', isActivation: false } : classifyKeyAuthority({ step, focusedCtrl: keyTarget, isSensitive: isKeyTargetSensitive, gameSurfaceActive }))
+    : null;
+  if (keyAuth?.ok) {
+    const kKind = String(keyTarget?.kind ?? '').toLowerCase();
+    const editable = Boolean(keyTarget && (keyTarget.isEditable === true || kKind.includes('field') || kKind === 'cell'));
+    if (keyAuth.spec?.code === 'F11') keyAuth = { ...keyAuth, ok: false, refuse: 'disallowed_shortcut_chord', isActivation: false };
+    else if (editable && (keyAuth.spec?.printable || keyAuth.spec?.code === 'Space') && ((keyAuth.spec?.cdpModifiers ?? 0) & ~8) === 0) keyAuth = { ...keyAuth, ok: false, refuse: 'editable_focus_requires_type', isActivation: false };
+  }
+  const isActivationKey = Boolean(isEnterKey || keyAuth?.isActivation);
+  if (isActivationKey && !resolved.control) {
     if (focusedCtrl && (focusedCtrl.enter === 'asks' || focusedCtrl.inForm === true || isCommitControl(focusedCtrl))) {
       resolved = resolveTargetCandidates(focusedCtrl.n ? { do: 'key', on: focusedCtrl.n } : { do: 'key', controlId: focusedCtrl.id }, observation);
-    } else if (submitControls.length === 1) resolved = resolveTargetCandidates({ do: 'click', on: submitControls[0].n }, observation);
+    } else if (isEnterKey && submitControls.length === 1) resolved = resolveTargetCandidates({ do: 'click', on: submitControls[0].n }, observation);
   }
   const activeField = resolved.control ?? focusedCtrl;
   const hasTrailingEnter = actionKind === 'type' && !activeField?.lines && (String(step.text ?? '').includes('\n') || String(step.text ?? '').includes('\r'));
   const fieldSubmits = Boolean(activeField && !activeField.lines && activeField.enter !== 'shows' && (activeField.enter === 'asks' || activeField.inForm === true || isCommitControl(activeField)));
-  const isCommit = isCommitControl(resolved.control) || ((isEnterKey || hasTrailingEnter) && (fieldSubmits || (activeField?.enter !== 'shows' && submitControls.length > 0)));
+  const isCommit = isCommitControl(resolved.control) || ((isActivationKey || hasTrailingEnter) && (fieldSubmits || (activeField?.enter !== 'shows' && submitControls.length > 0)));
   const isAdditive = Boolean(proposal?.additive || intent?.goalKind === 'additive_step');
   const isFocusFieldClick = actionKind === 'click' && Boolean(resolved.control && String(resolved.control.kind ?? '').toLowerCase().includes('field'));
   const isTypeReplace = actionKind === 'type' && !hasTrailingEnter && !isCommit && Boolean(resolved.control && String(resolved.control.kind ?? '').toLowerCase().includes('field'));
   const idempotency = !isCommit && !isAdditive && (IDEMPOTENT_OPS.has(actionKind) || isFocusFieldClick || isTypeReplace) ? 'idempotent' : 'non_idempotent';
 
   const [surfaceKey, envInstanceId, docGeneration] = [String(observation?.surfaceKey || 'tab:active'), String(observation?.envInstanceId || 'web:default'), Number(observation?.docGeneration) || 0];
-  const targetKey = resolved.targetSpec?.targetKey || (resolved.targetSpec ? `${resolved.targetSpec.kind}::${resolved.targetSpec.frameObsId || docGeneration}::${resolved.targetSpec.x},${resolved.targetSpec.y}` : createScopedControlKey({ envInstanceId, surfaceKey, docGeneration, localControlId: `${actionKind}:${step.key ?? step.on ?? ''}` }));
+  const targetKey = resolved.targetSpec?.targetKey || (resolved.targetSpec ? `${resolved.targetSpec.kind}::${resolved.targetSpec.frameObsId || docGeneration}::${resolved.targetSpec.x},${resolved.targetSpec.y}` : createScopedControlKey({ envInstanceId, surfaceKey, docGeneration, localControlId: `${actionKind}:${keyAuth?.refuse === 'sensitive_control' ? '[REDACTED]' : (step.key ?? step.on ?? '')}` }));
   const isSensitiveTarget = Boolean(resolved.control && (resolved.control.redacted || isSensitiveControl(resolved.control)));
-  const preControlStateSig = computePreControlStateSig(resolved.control, graph, targetKey);
-  const valueDigest = digestValue(isSensitiveTarget ? `[sensitive:${String(step.text ?? '').length}]` : String(step.text ?? step.key ?? ''));
+  const maskSensitiveKey = Boolean(keyAuth?.refuse === 'sensitive_control' && step.key !== undefined && step.key !== '');
+  const basePreSig = computePreControlStateSig(resolved.control, graph, targetKey);
+  const preControlStateSig = !isCommit && gameSurfaceActive && observation?.gameplayStateSig ? `${basePreSig}@@${observation.gameplayStateSig}` : basePreSig;
+  const valueDigest = digestValue(isSensitiveTarget ? `[sensitive:${String(step.text ?? '').length}]` : maskSensitiveKey ? '[sensitive_key]' : String(step.text ?? step.key ?? ''));
   const turnKey = String(intent?.turnId || proposal?.turnId || intent?.intentId || 'turn_0');
-  const canonicalKind = isEnterKey && (fieldSubmits || submitControls.length === 1) ? 'commit' : actionKind;
+  const canonicalKind = isActivationKey && (fieldSubmits || (isEnterKey && submitControls.length === 1) || isCommitControl(resolved.control)) ? 'commit' : actionKind;
   // Same-surface structural identity survives a rotated DOM id (`51 -> 52`) after a lost acknowledgment.
   const structKey = resolved.control ? `${envInstanceId}::${surfaceKey}::g${docGeneration}::${canonicalKind}::${normalizeTokens(`${resolved.control.kind ?? ''} | ${resolved.control.name ?? ''} | ${resolved.control.of ?? ''}`).join(' ')}` : targetKey;
 
@@ -129,10 +94,11 @@ export function authorizeOperation({ proposal, intent = null, observation = null
   const registry = graph?.operationRegistry ?? STANDALONE_OP_REGISTRY;
   const operationId = isDup && lastExecMatchId ? lastExecMatchId : registry.resolve({ turnId: turnKey, actionKind: canonicalKind, targetKey, preControlStateSig, valueDigest, isAdditive: false, ordinal: sameStateStreak > 0 && sameStateStreak < requestedQty ? sameStateStreak + 1 : 0 });
 
-  const { recipient, content, amount } = extractFormSummary(observation, isSensitiveTarget ? {} : step, resolved.control);
+  const { recipient, content, amount } = extractFormSummary(observation, isSensitiveTarget || maskSensitiveKey ? {} : step, resolved.control);
   const ownerContext = normalizeTokens(resolved.control?.of || resolved.control?.cell?.row || '').join(' ');
-  const safeStep = isSensitiveTarget && step.text !== undefined ? { ...step, text: '[REDACTED]' } : step;
-  const safeSaid = isSensitiveTarget && step.text ? String(proposal?.said ?? '').replaceAll(String(step.text), '[REDACTED]') : String(proposal?.said ?? '');
+  const safeStep = isSensitiveTarget && step.text !== undefined ? { ...step, text: '[REDACTED]' } : maskSensitiveKey ? { ...step, key: '[REDACTED]' } : step;
+  const rawKeyStr = String(rawPropStep.key ?? step.key ?? '');
+  const safeSaid = isSensitiveTarget && step.text ? String(proposal?.said ?? '').replaceAll(String(step.text), '[REDACTED]') : maskSensitiveKey ? String(proposal?.said ?? '').replaceAll(rawKeyStr, '[REDACTED]').replaceAll(String(step.key), '[REDACTED]') : String(proposal?.said ?? '');
   const operation = Object.freeze({ operationId, canonicalKind, actionKind, said: safeSaid, step: deepCloneFreeze(safeStep), targetSpec: resolved.targetSpec, targetKey, structKey, preControlStateSig, valueDigest, isCommit, isAdditive, idempotency });
   const approvalBinding = Object.freeze({ operationId, targetKey, ownerContext, recipient, content, amount, envInstanceId, surfaceKey, docGeneration, taskRevision: Number(taskRevision) || 0 });
   const decide = (verdict, reason) => createDecisionRecord({ proposalId: proposal?.proposalId, intentId: intent?.intentId, operationId, verdict, operation, approvalBinding, reason });
@@ -140,13 +106,21 @@ export function authorizeOperation({ proposal, intent = null, observation = null
   if (refusedReason) return decide('refused', refusedReason);
   if (step.invalidReason === 'missing_key' || ((actionKind === 'key' || actionKind === 'hotkey') && !step.key)) return decide('refused', 'missing_key');
   if (step.blockedReason) return decide('refused', step.blockedReason);
+  if (keyAuth && !keyAuth.ok) return decide('refused', keyAuth.refuse);
   const allowedOps = resolveAllowedOps(screen, observation, supportedOps);
   if (allowedOps && !['dictate', 'unsay', 'done'].includes(actionKind) && !(actionKind === 'wait' && (allowedOps.includes('wait') || allowedOps.includes('scroll'))) && !allowedOps.includes(actionKind) && !(actionKind === 'key' && allowedOps.includes('hotkey'))) return decide('refused', `unsupported_operation:${actionKind}`);
-  if ((observation?.coverage === 'empty_loading' || observation?.coverage === 'access_denied') && ['click', 'type', 'dictate', 'drag', 'key'].includes(actionKind)) return decide('refused', `unobservable_surface:${observation.coverage}`);
+  if ((observation?.coverage === 'empty_loading' || observation?.coverage === 'access_denied') && ['click', 'type', 'dictate', 'drag', 'key', 'hover'].includes(actionKind)) return decide('refused', `unobservable_surface:${observation.coverage}`);
   if (resolved.invalidPoint) return decide('refused', 'non_finite_target');
   if (resolved.targetSpec && (resolved.targetSpec.kind === 'point' || resolved.targetSpec.kind === 'region')) {
     const activeObsId = String(observation?.frame?.obsId || observation?.obsId || '');
-    if (activeObsId && ((step.targetSpec?.frameObsId && step.targetSpec.frameObsId !== activeObsId) || (resolved.targetSpec.frameObsId && resolved.targetSpec.frameObsId !== activeObsId))) return decide('refused', 'stale_or_missing_frame_obs_id');
+    const checkFid = (fid) => {
+      if (!fid || !activeObsId || fid === activeObsId) return true;
+      if (isCommit || observation?.gameTempo !== 'real_time' || !graph) return false;
+      const src = graph.observations().find((o) => (o.frame?.obsId || o.obsId) === fid || o.obsId === fid);
+      const age = src ? Number(observation?.capturedAt) - Number(src.capturedAt) : Infinity;
+      return Boolean(src && src.envInstanceId === envInstanceId && src.surfaceKey === surfaceKey && Number(src.docGeneration) === docGeneration && age >= 0 && age <= REALTIME_FRAME_TTL_MS);
+    };
+    if (!checkFid(step.targetSpec?.frameObsId) || !checkFid(resolved.targetSpec.frameObsId)) return decide('refused', 'stale_or_missing_frame_obs_id');
     if (resolved.targetSpec.coordSpace && resolved.targetSpec.coordSpace !== 'surface') return decide('refused', 'missing_transform_for_coord_space');
   }
   if (resolved.ambiguous) return decide('refused', 'ambiguous_target');
@@ -154,7 +128,9 @@ export function authorizeOperation({ proposal, intent = null, observation = null
   if (isSensitiveTarget && ['type', 'dictate', 'click'].includes(actionKind)) return decide('refused', 'sensitive_control');
   if (graph) {
     const effRcpts = latestReceiptsByAttempt(graph.receipts());
-    const unverified = effRcpts.some((r) => r.status === 'unknown' && (r.operationId === operationId || graph.decisions().some((d) => d.operationId === r.operationId && (d.operation?.targetKey === targetKey || d.operation?.structKey === structKey || (isCommit && d.operation?.isCommit)))));
+    const gameScoped = Boolean(!isCommit && !resolved.control && gameSurfaceActive && observation?.gameplayStateSig);
+    const sameUnv = (d) => gameScoped ? (d.operation?.targetKey === targetKey && d.operation?.preControlStateSig === preControlStateSig) : (d.operation?.targetKey === targetKey || d.operation?.structKey === structKey || (isCommit && d.operation?.isCommit));
+    const unverified = effRcpts.some((r) => r.status === 'unknown' && (r.operationId === operationId || graph.decisions().some((d) => d.operationId === r.operationId && sameUnv(d))));
     if (unverified && idempotency === 'non_idempotent') return decide('refused', 'unverified_prior_attempt');
     if (isDup) return decide('refused', 'duplicate_operation');
     if (!requiresApproval && !priorApproval) {
@@ -228,14 +204,23 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
     },
     appendProposal: (r) => {
       const srcObs = r?.sourceObsId ? observations.find((o) => o.obsId === r.sourceObsId) ?? null : observations.at(-1) ?? null;
-      const hit = srcObs && r?.proposedStep ? resolveTargetCandidates(r.proposedStep, srcObs).control : null;
-      const mask = Boolean(hit && (hit.redacted || isSensitiveControl(hit)) && r?.proposedStep?.text !== undefined);
-      return push(proposals, r.recordType === 'proposal' && !mask ? r : createProposalRecord({ ...r, maskText: mask }));
+      const rawStep = r?.proposedStep ?? null;
+      const hit = srcObs && rawStep ? resolveTargetCandidates(rawStep, srcObs).control : null;
+      const foc = !hit && srcObs ? (srcObs.controls ?? []).find((c) => c && c.n !== 0 && (c.isFocused === true || String(c.now ?? '').includes('has the cursor'))) ?? null : null;
+      const mask = Boolean(hit && (hit.redacted || isSensitiveControl(hit)) && rawStep?.text !== undefined);
+      const [rawKey, keyCtrl] = [rawStep && (rawStep.do === 'key' || rawStep.do === 'hotkey') && rawStep.key !== undefined ? String(rawStep.key) : '', hit ?? foc];
+      const maskKey = Boolean(rawKey && keyCtrl && (keyCtrl.redacted || isSensitiveControl(keyCtrl)) && classifyKeyAuthority({ step: rawStep, focusedCtrl: keyCtrl, isSensitive: true, gameSurfaceActive: Boolean(srcObs?.gameSurfaceActive) }).refuse === 'sensitive_control');
+      const spec = maskKey ? { ...r, proposedStep: { ...rawStep, key: '[REDACTED]' }, said: String(r?.said ?? '').replaceAll(rawKey, '[REDACTED]') } : r;
+      return push(proposals, spec?.recordType === 'proposal' && !mask && !maskKey ? spec : createProposalRecord({ ...spec, maskText: mask }));
     },
     appendDecision: (r) => push(decisions, r.recordType === 'decision' ? r : createDecisionRecord(r)),
     appendDispatch: (r) => push(dispatches, r.recordType === 'dispatch' ? r : createDispatchRecord(r)),
     appendReceipt: (r) => push(receipts, r.recordType === 'receipt' ? r : createReceiptRecord(r)),
-    appendObservation: (r) => push(observations, r.recordType === 'observation' && r.frame?.expired !== undefined ? r : createObservationRecord(r, frameStore)),
+    appendObservation: (r) => {
+      const base = r.recordType === 'observation' && r.frame?.expired !== undefined ? r : createObservationRecord(r, frameStore);
+      const gp = { ...(r?.gameSurfaceActive !== undefined && { gameSurfaceActive: Boolean(r.gameSurfaceActive) }), ...(r?.gameplayStateSig && { gameplayStateSig: String(r.gameplayStateSig) }), ...(r?.gameTempo && { gameTempo: String(r.gameTempo) }) };
+      return push(observations, Object.keys(gp).length ? Object.freeze({ ...base, ...gp }) : base);
+    },
     records: () => Object.freeze([...log]), intents: () => Object.freeze([...intents]), proposals: () => Object.freeze([...proposals]),
     decisions: () => Object.freeze([...decisions]), decisionsForTurn, dispatches: () => Object.freeze([...dispatches]),
     receipts: () => Object.freeze([...receipts]), observations: () => Object.freeze([...observations]),
@@ -356,7 +341,7 @@ export function recordConfirmationIntent(job, ti) {
   return (job.currentIntent = job.executionGraph.appendIntent(createIntentRecord({ ...cur, intentId: '', supersedesIntentId: cur.intentId, permissions, recordedAt: Date.now() })));
 }
 
-export function recordScreenObservation(job, screen, pageEpoch = 0, extraNotices = []) {
+export function recordScreenObservation(job, screen, pageEpoch = 0, extraNotices = [], gameplayMeta = null) {
   if (!job?.executionGraph || !screen) return null;
   const explicitGen = screen.docGeneration ?? screen.source?.docGeneration ?? screen.source?.windowGeneration;
   const curUrl = String(screen.url ?? screen.controls?.find((c) => c?.n === 0 && c?.kind === 'page')?.url ?? '');
@@ -366,12 +351,13 @@ export function recordScreenObservation(job, screen, pageEpoch = 0, extraNotices
   }
   if (curUrl) job.__lastObsUrl = curUrl;
   const docGeneration = explicitGen !== undefined && explicitGen !== null ? (Number(explicitGen) || 1) : job.__docGen;
+  const gp = gameplayMeta?.gameSurfaceActive ? { gameSurfaceActive: true, ...(gameplayMeta.gameplayStateSig && { gameplayStateSig: gameplayMeta.gameplayStateSig }), ...(gameplayMeta.gameTempo && { gameTempo: gameplayMeta.gameTempo }) } : {};
   job.latestObs = job.executionGraph.appendObservation({
     envInstanceId: screen.envInstanceId ?? screen.source?.envInstanceId ?? 'web:default',
     surfaceKey: screen.surfaceKey ?? screen.source?.surfaceKey ?? screen.source?.surfaceId ?? 'tab:active',
     docGeneration, revision: pageEpoch, coverage: screen.coverage || 'full', url: curUrl, ...(screen.envCaps && { envCaps: screen.envCaps }),
     frame: typeof screen.shown === 'function' ? { dataUrl: screen.shown() } : null,
-    controls: screen.controls ?? [], notices: [...(Array.isArray(screen.notices) ? screen.notices : []), ...extraNotices],
+    controls: screen.controls ?? [], notices: [...(Array.isArray(screen.notices) ? screen.notices : []), ...extraNotices], ...gp,
   });
   return job.latestObs;
 }
@@ -415,7 +401,8 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
     receipt = graph.appendReceipt(createReceiptRecord({ attemptId: disp.attemptId, operationId: authDec?.operationId, status: rc.status, code: rc.code, stateDelta: { ...rc.stateDelta, changed: rc.changed, structured: rc.structured }, notices: rc.notices, error: outcome?.error ?? '' }));
     const resStr = String(outcome?.result ?? '');
     if (screen.docGeneration === undefined && screen.source?.docGeneration === undefined && (rc.code === 'NAVIGATED' || (resStr.startsWith('the page "') && resStr.endsWith('" is open now')))) job.__docGen = (job.__docGen ?? 1) + 1;
-    const postObs = recordScreenObservation(job, screen, pageEpoch + 1, rc.notices);
+    const gpMeta = obs?.gameSurfaceActive ? { gameSurfaceActive: true, gameplayStateSig: job.__gameplayStateSig || obs.gameplayStateSig || '', gameTempo: job.gameplay?.tempo || obs.gameTempo || '' } : null;
+    const postObs = recordScreenObservation(job, screen, pageEpoch + 1, rc.notices, gpMeta);
     if (rc.status === 'unknown') reconcileBeforeRetry({ graph, operationId: authDec?.operationId, freshObservation: postObs });
   }
   return { outcome, receipt, decision: authDec, effectiveHeld, transportDropped, haltLostAck: Boolean(transportDropped && authDec?.operation?.idempotency === 'non_idempotent') };

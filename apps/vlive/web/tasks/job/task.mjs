@@ -23,6 +23,7 @@ import { installJobScreenPlanSource } from './plan_source.mjs';
 //   isClosed      on the page too: something on it is still closed
 import { sanitizeObservationControls } from '../../lib/observation_store.mjs';
 import { withDictation } from '../../runtime/dictation.mjs';
+import { hasActiveGameSurface } from './gameplay.mjs';
 import * as jobLoop from './loop.mjs';
 import { isCell } from './map/index.mjs';
 import { checkProgressLease, isWaitStep, pollLiveWatch, resetLiveWatch, scaleStepToPage } from './structured_io.mjs';
@@ -64,20 +65,9 @@ function lookOf(draw) {
 }
 
 export class JobScreen {
-  prompt = '';
-  layout = 0;
-  docGeneration = 1;
-  moving = false;
-  message = '';
-  controls = [];
-  // The cells of the tables, which have no letter (job_map.mjs).
-  cells = [];
-  #image = null;
-  #view = null;
-  #isOpen = false;
-  #fixes = null;
-  #task = null;
-  #docKey = '';
+  prompt = ''; layout = 0; docGeneration = 1; moving = false; message = '';
+  controls = []; cells = []; // The cells of the tables, which have no letter (job_map.mjs).
+  #image = null; #view = null; #isOpen = false; #fixes = null; #task = null; #docKey = '';
 
   constructor({ onMoved = () => {}, fixes = null, task = null, envCaps = null } = {}) {
     Object.assign(this, { onMoved, task: task ?? job, ...(envCaps && { envCaps }) });
@@ -85,11 +75,27 @@ export class JobScreen {
     this.#fixes = fixes ?? null;
   }
   supportedOps(fixes = this.#activeFixes) {
-    const taskOps = (this.#task ?? job).supportedOps(fixes);
+    const taskOps = (this.#task ?? job).supportedOps(fixes, this.controls);
     const envOps = this.envCaps?.supportedOps ?? this.environment?.supportedOps ?? null;
-    if (!Array.isArray(envOps)) return taskOps;
-    return taskOps.filter((op) => envOps.includes(op) || (op === 'key' && envOps.includes('hotkey')) || op === 'done');
+    return Array.isArray(envOps) ? taskOps.filter((op) => envOps.includes(op) || (op === 'key' && envOps.includes('hotkey')) || op === 'done') : taskOps;
   }
+  shownDimensions() {
+    if (this.#view && this.#activeFixes?.large && this.#view.size < 1) {
+      const steps = Math.min(WIDEST, Math.ceil(VIEW.width / this.#view.size / STEP.width));
+      return { width: steps * STEP.width, height: steps * STEP.height };
+    }
+    return { ...SHOWN };
+  }
+  viewSignature() {
+    const [p, d] = [this.#view?.part, this.shownDimensions()];
+    return p ? `${p.x},${p.y},${p.width}x${p.height}@${this.#view.size}:${d.width}x${d.height}` : `${VIEW.width}x${VIEW.height}:${d.width}x${d.height}`;
+  }
+  coordinateTransform(frameObsId = '') {
+    const shown = this.shownDimensions();
+    return Object.freeze({ fromSpace: 'view', toSpace: 'surface', scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0, width: VIEW.width, height: VIEW.height, shownWidth: shown.width, shownHeight: shown.height, frameObsId: String(frameObsId || '') });
+  }
+  sampleGameSurface() { return this.#isOpen ? Promise.resolve().then(() => call('sampleGameSurface')).catch(() => null) : Promise.resolve(null); }
+  releaseHeldInputs() { return this.#isOpen ? Promise.resolve().then(() => call('releaseHeldInputs')).catch(() => null) : Promise.resolve(null); }
   get #activeFixes() { return this.#fixes ?? this.#task?.fixes ?? job.fixes; }
   setFixes(fixes) { this.#fixes = fixes; }
 
@@ -183,16 +189,11 @@ export class JobScreen {
 
   // The picture that the model gets with the list.
   shown() {
-    const { size } = this.#view;
-    if (this.#activeFixes.large && size < 1) {
-      const steps = Math.min(WIDEST, Math.ceil(VIEW.width / size / STEP.width));
-      return canvasOf({ width: steps * STEP.width, height: steps * STEP.height }, (context) => {
-        context.scale((steps * STEP.width) / VIEW.width, (steps * STEP.height) / VIEW.height);
-        this.draw(context);
-      }, 'image/jpeg', 0.9);
+    const dims = this.shownDimensions();
+    if (this.#activeFixes.large && this.#view.size < 1) {
+      return canvasOf(dims, (context) => { context.scale(dims.width / VIEW.width, dims.height / VIEW.height); this.draw(context); }, 'image/jpeg', 0.9);
     }
-    const view = document.createElement('canvas');
-    Object.assign(view, VIEW);
+    const view = Object.assign(document.createElement('canvas'), VIEW);
     this.draw(view.getContext('2d'));
     return canvasOf(SHOWN, (context) => context.drawImage(view, 0, 0, SHOWN.width, SHOWN.height));
   }
@@ -202,9 +203,7 @@ export class JobScreen {
     const { part, scale, size, left, top } = this.#view;
     const side = (2 * Math.max(w, h) * scale) / size;
     const [middleX, middleY] = [((x - left) / size + part.x) * scale, ((y - top) / size + part.y) * scale];
-    return canvasOf({ width: TILE, height: TILE }, (context) =>
-      context.drawImage(this.#image, middleX - side / 2, middleY - side / 2, side, side, 0, 0, TILE, TILE),
-    );
+    return canvasOf({ width: TILE, height: TILE }, (ctx) => ctx.drawImage(this.#image, middleX - side / 2, middleY - side / 2, side, side, 0, 0, TILE, TILE));
   }
 
   // One small thing of a drawing in its own shape, from one corner to the other, with a narrow edge and much larger.
@@ -328,9 +327,9 @@ export const job = {
   outcomes: {},
   withFixes(spec) { return { ...this, fixes: applyFixesSpec(this.fixes, spec) }; },
   resolveFixes(baseFixes = this.fixes, sources) { return resolveFixes(baseFixes, sources); },
-  supportedOps(fixes = this.fixes) {
+  supportedOps(fixes = this.fixes, controls = null) {
     const fx = fixes ?? this.fixes;
-    return ['click', 'type', 'scroll', 'key', 'done', ...(fx?.tell ? ['tell'] : []), ...(fx?.liveWatch ? ['wait'] : []), ...(fx?.dragZoom ? ['drag', 'zoom'] : []), ...(fx?.multiTab ? ['open_tab', 'switch_tab', 'navigate', 'back', 'forward'] : [])];
+    return ['click', 'type', 'scroll', 'key', 'done', ...(fx?.gamePlay && hasActiveGameSurface(controls) ? ['hover'] : []), ...(fx?.tell ? ['tell'] : []), ...(fx?.liveWatch ? ['wait'] : []), ...(fx?.dragZoom ? ['drag', 'zoom'] : []), ...(fx?.multiTab ? ['open_tab', 'switch_tab', 'navigate', 'back', 'forward'] : [])];
   },
   typed: true, // a job can also be typed
   // Every help by itself. Each line can be switched off.
@@ -420,6 +419,7 @@ export const job = {
     empty: false, // a smaller form of `sure`: only if nothing was done at all
     met: false, // a note about a name that sounds like one on an earlier page. The check `spelled` alone is better
     large: false, // a larger picture for a large page, not counted yet
+    gamePlay: false, // opt-in active-surface turn-based and real-time gameplay
     //
     // (end of experimental switches)
     patientPause: false, // wait +750 ms before cutting unfinished spoken clauses
