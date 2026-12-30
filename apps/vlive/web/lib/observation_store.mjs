@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import { extractNumbers, normalizeTokens } from './text.mjs';
+import { digitValueOf, extractNumbers, normalizeTokens } from './text.mjs';
 
 const SENSITIVE_AUTOCOMPLETE = new Set(['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp', 'cc-name']);
 const SENSITIVE_TOKENS = new Set([
@@ -22,10 +22,13 @@ const SANITIZED_CONTROLS = new WeakSet();
 
 export const COMMIT_VERBS = new Set([
   'send', 'submit', 'pay', 'purchase', 'checkout', 'book', 'transfer', 'confirm', 'publish', 'post', 'apply', 'order',
+  'buy', 'subscribe',
   'enviar', 'envia', 'envie', 'mandar', 'pagar', 'comprar', 'envoyer', 'soumettre', 'payer', 'senden', 'absenden', 'bezahlen', 'inviare',
 ]);
 export const COMMIT_CJK = ['发送', '发信', '提交', '支付', '付款', '送信', '決済', '보내기', '전송', '결제'];
 const COMMIT_BUTTONS = new Set([...COMMIT_VERBS, 'finish', 'delete', 'remove', 'charge', 'logout', 'signout']);
+const CURRENCY_SYMBOLS = new Set(['$', '€', '£', '¥', '₹', '₩', '＄', '￥']);
+const CURRENCY_CODES = new Set(['usd', 'eur', 'gbp', 'jpy', 'cny', 'krw']);
 const NEG_DELIVERY = new Set(['not', 'no', 'never', 'failed', 'undelivered', 'unconfirmed', 'pending']);
 
 export function deepFreeze(val, seen = new WeakSet()) {
@@ -192,14 +195,70 @@ export function createOperationIdRegistry() {
   });
 }
 
+const isPriceGap = (c) => c === ' ' || c === '\t' || c === '\u00a0' || c === '\u202f' || c === '\u2009';
+const isDigitToken = (tok) => Boolean(tok) && [...tok].every((ch) => digitValueOf(ch) >= 0);
+const isAsciiAlnum = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+const isEmailLocalChar = (c) => isAsciiAlnum(c) || c === '.' || c === '_' || c === '%' || c === '+' || c === '-';
+
+export function hasPurchasePriceCue(text) {
+  const s = String(text ?? '');
+  if (!s) return false;
+  for (let i = 0; i < s.length; i += 1) {
+    let j = i + 1;
+    while (j < s.length && isPriceGap(s[j])) j += 1;
+    if (CURRENCY_SYMBOLS.has(s[i]) && (digitValueOf(s[j] ?? '') >= 0 || ((s[j] === '.' || s[j] === ',') && digitValueOf(s[j + 1] ?? '') >= 0))) return true;
+    if (digitValueOf(s[i]) >= 0 && CURRENCY_SYMBOLS.has(s[j] ?? '')) return true;
+  }
+  const toks = normalizeTokens(s);
+  return toks.some((tok, i) =>
+    (CURRENCY_CODES.has(tok) && (isDigitToken(toks[i - 1]) || isDigitToken(toks[i + 1]))) ||
+    (tok.length > 3 && ((CURRENCY_CODES.has(tok.slice(0, 3)) && isDigitToken(tok.slice(3))) || (CURRENCY_CODES.has(tok.slice(-3)) && isDigitToken(tok.slice(0, -3))))),
+  );
+}
+
 export function isCommitControl(ctrl) {
   if (!ctrl) return false;
   if (ctrl.asks === true || ['irreversible_commit', 'destructive_delete', 'security_bypass'].includes(ctrl.risk)) return true;
   const [cType, fMethod, kind] = [String(ctrl.controlType ?? ctrl.type ?? '').toLowerCase(), String(ctrl.formMethod ?? '').toLowerCase(), String(ctrl.kind ?? '').toLowerCase()];
   if ((cType === 'submit' || (ctrl.inForm === true && kind.startsWith('button') && cType !== 'button' && cType !== 'reset')) && ctrl.asks !== false && ctrl.enter !== 'shows' && fMethod !== 'get' && String(ctrl.formRole ?? '').toLowerCase() !== 'search') return true;
   if (fMethod === 'post' && !['button', 'reset'].includes(cType) && (kind.includes('button') || cType === 'submit' || cType === 'image')) return true;
-  const toks = normalizeTokens(`${ctrl.name ?? ''} ${ctrl.of ?? ''}`);
-  return (kind.includes('button') || kind.includes('link') || kind === 'item') && (toks.some((t) => COMMIT_BUTTONS.has(t) && !(t === 'save' && toks.includes('draft'))) || COMMIT_CJK.some((w) => String(ctrl.name ?? '').includes(w)));
+  const [label, toks] = [`${ctrl.name ?? ''} ${ctrl.of ?? ''}`, normalizeTokens(`${ctrl.name ?? ''} ${ctrl.of ?? ''}`)];
+  return (kind.includes('button') || kind.includes('link') || kind === 'item') && (toks.some((t) => COMMIT_BUTTONS.has(t) && !(t === 'save' && toks.includes('draft'))) || COMMIT_CJK.some((w) => String(ctrl.name ?? '').includes(w)) || hasPurchasePriceCue(label));
+}
+
+export function computeGameplayStateSig({ boardSig = '', visualDigest = '', controlSig = '' } = {}) {
+  const norm = (v) => (Array.isArray(v) ? v.join('\n') : String(v ?? '')).trim();
+  const [b, v, c] = [norm(boardSig), norm(visualDigest), norm(controlSig)];
+  return b || v || c ? `gs_${fnvPair(`${b}\u001f${v}\u001f${c}`)}` : '';
+}
+
+function hasEmailOrLongDigitRun(text) {
+  let digits = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if ((digits = digitValueOf(text[i]) >= 0 ? digits + 1 : 0) >= 8) return true;
+    if (text[i] === '@' && i > 0 && isEmailLocalChar(text[i - 1]) && isAsciiAlnum(text[i + 1] ?? '')) {
+      let [j, dotAt] = [i + 1, -1];
+      while (j < text.length && (isAsciiAlnum(text[j]) || text[j] === '.' || text[j] === '-')) { if (text[j] === '.') dotAt = j; j += 1; }
+      if (dotAt > i + 1 && dotAt < j - 1 && isAsciiAlnum(text[dotAt + 1] ?? '')) return true;
+    }
+  }
+  return false;
+}
+
+const collapseHudWs = (s) => [...s].map((c) => (c <= ' ' || c === '\u00a0' || c === '\u3000' ? ' ' : c)).join('').split(' ').filter(Boolean).join(' ');
+
+export function sanitizeGameHud(rawItems = []) {
+  if (!Array.isArray(rawItems)) return Object.freeze([]);
+  const [out, seen] = [[], new Set()];
+  for (const entry of rawItems) {
+    if (out.length >= 4) break;
+    if (entry && typeof entry === 'object' && isSensitiveControl(entry)) continue;
+    const clean = collapseHudWs(entry && typeof entry === 'object' ? String(entry.text ?? entry.name ?? '') : String(entry ?? ''));
+    if (!clean || isSensitiveControl({ name: clean }) || hasEmailOrLongDigitRun(clean)) continue;
+    const capped = clean.length > 60 ? clean.slice(0, 60).trimEnd() : clean;
+    if (capped && !seen.has(capped)) { seen.add(capped); out.push(capped); }
+  }
+  return Object.freeze(out);
 }
 
 export function latestReceiptsByAttempt(receipts = []) {
