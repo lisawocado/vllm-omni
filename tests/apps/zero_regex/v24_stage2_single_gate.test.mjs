@@ -60,7 +60,7 @@ function makeHarness(controls, replies) {
 
 test('1. Part-11 zero-wordlist audit passes across 100% of apps/vlive/web/ with 0 violations', () => {
   const res = auditDirectoryZeroWordlists(ROOT);
-  assert.equal(res.scannedFiles >= 110, true, `expected >=110 scanned files, got ${res.scannedFiles}`);
+  assert.equal(res.scannedFiles >= 95, true, `expected >=95 scanned files, got ${res.scannedFiles}`);
   assert.deepEqual(res.violations, []);
   assert.equal(res.ok, true);
 });

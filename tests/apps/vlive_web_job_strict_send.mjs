@@ -243,4 +243,3 @@ test('strictSend allows explicit structured override and rejects withheld/non-ov
   assert.equal(isExplicitCommitOverride({ turnIntent: mkTi({ authorized_commit: 'submit_or_pay', withholds_commit: true }) }, 'Send'), false);
   assert.equal(isExplicitCommitOverride('Please fill in the form.', ''), false);
 });
-
