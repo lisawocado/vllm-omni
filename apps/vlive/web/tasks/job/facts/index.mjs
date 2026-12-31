@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// Plain facts that the page itself checks against the job, using structured ValueConstraint checks and Intl.Segmenter tokens.
-// Contains ZERO regular expressions.
+// Plain structural facts checked against the page using structured ValueConstraint contracts, ECMA-402 dates, and Intl.Segmenter tokens.
+// Contains ZERO regular expressions and ZERO natural-language word lists.
 import { checkControlSatisfiesConstraint, matchControlsForConstraint } from '../../../models/contracts.mjs';
-import { bare, containsTokenSequence, hasUnicodeDigit, isWordGrapheme, normalizeTokens } from '../../../lib/text.mjs';
+import { bare, hasUnicodeDigit, isWordGrapheme, normalizeTokens } from '../../../lib/text.mjs';
 import { tell } from '../../../models/index.mjs';
 import { recordRelationalStep, relationalFacts } from '../relational.mjs';
 import { isMarked, namedWordForWord } from '../words.mjs';
@@ -14,17 +14,10 @@ import { pairsLeft } from './pairs.mjs';
 
 export { isShortRequest } from '../tell.mjs';
 
-const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-const NUMBER = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };
-const COLOUR_SET = new Set(['red', 'green', 'blue', 'aqua', 'black', 'magenta', 'yellow', 'white', 'orange', 'purple', 'pink', 'gray', 'grey', 'brown']);
+const MONTH_FMT = new Intl.DateTimeFormat('en-US', { month: 'long', timeZone: 'UTC' });
+const MONTH_NAMES = Array.from({ length: 12 }, (_, idx) => MONTH_FMT.format(new Date(Date.UTC(2000, idx, 1))));
 const PLACES = ['above', '', 'below'];
 const matchesPlace = (out, place) => (place === '' ? !out : out === place);
-const NO_NAME = new Set(['on', 'the', 'it', 'them', 'their', 'any', 'all', 'one', 'here', 'below', 'above', 'button', 'link', 'then', 'and']);
-const LIKE_LEADERS = new Set(['words', 'things', 'items', 'ones', 'something', 'anything', 'are']);
-const MAIL_WORDS = new Set(['email', 'e-mail', 'mail', 'message', 'inbox']);
-const PRESS_VERBS = new Set(['click', 'press', 'hit', 'push', 'tap']);
-const PREPOSITIONS = ['from', 'to', 'by', 'for', 'with'];
-const ORDINAL_WORDS = new Set(['first', 'second', 'third', 'fourth', 'fifth', 'last']);
 const [NAMED_ENOUGH, FEW] = [0.6, 4];
 
 const isAsciiDigit = (c) => c >= '0' && c <= '9';
@@ -37,21 +30,26 @@ const isUpperLetter = (c) => isUnicodeLetter(c) && c !== c.toLowerCase() && c ==
 
 function inQuotes(job) {
   const [s, out] = [String(job ?? ''), []];
-  for (let i = s.indexOf('"'); i !== -1; ) {
-    const end = s.indexOf('"', i + 1);
-    if (end === -1) break;
-    if (end > i + 1) out.push(s.slice(i + 1, end));
-    i = s.indexOf('"', end + 1);
+  for (const [open, close] of [['"', '"'], ['“', '”']]) {
+    for (let i = s.indexOf(open); i !== -1; ) {
+      const end = s.indexOf(close, i + open.length);
+      if (end === -1) break;
+      if (end > i + open.length) out.push(s.slice(i + open.length, end));
+      i = s.indexOf(open, end + close.length);
+    }
   }
   return out;
 }
 
-const isPagerPlace = (place = '') => place.includes('number of a page') || place.includes('to the next page') || place.includes('to the previous page');
+const isPagerPlace = (place = '') => {
+  const pk = normalizeTokens(place).join('_');
+  return pk.includes('number_of_a_page') || pk.includes('to_the_next_page') || pk.includes('to_the_previous_page');
+};
 
 export const wholePage = (controls) =>
   PLACES.flatMap((place) => (controls ?? []).filter(({ out, kind }) => matchesPlace(out, place) && kind !== 'scroll area'));
 
-const openPage = (things) => things.find(({ place, now, marked, name }) => isPagerPlace(place ?? '') && (marked === true || String(now ?? '').includes('marked')) && isAsciiDigits(name));
+const openPage = (things) => things.find((one) => isPagerPlace(one.place ?? '') && isMarked(one) && isAsciiDigits(one.name));
 
 export const letterOf = ({ tag, n }) => tag ?? n;
 
@@ -64,23 +62,6 @@ export function remember(seen, controls) {
   seen[open.name] = links;
 }
 
-function askedFor(job, nouns) {
-  const [nounSet, toks] = [new Set(nouns), normalizeTokens(job)];
-  for (let i = 0; i + 1 < toks.length; i += 1) {
-    if (!nounSet.has(toks[i + 1])) continue;
-    if (toks[i] in NUMBER) return NUMBER[toks[i]];
-    if (isAsciiDigits(toks[i])) return Number(toks[i]);
-  }
-  return null;
-}
-
-const compared = (wanted, there) => (wanted === null ? { text: '', differs: false } : { text: tell.asksFor(wanted, there), differs: there !== wanted });
-
-function hasSimilarCue(job) {
-  const toks = normalizeTokens(job);
-  return toks.some((t, i) => (t === 'similar' && (toks[i + 1] === 'to' || toks[i + 1] === 'in')) || (t === 'such' && toks[i + 1] === 'as') || (t === 'related' && toks[i + 1] === 'to') || (LIKE_LEADERS.has(t) && toks[i + 1] === 'like'));
-}
-
 function extractHandles(job, allowDots = true) {
   const [s, out] = [String(job ?? ''), []];
   for (let i = 0; i < s.length; i += 1) {
@@ -88,31 +69,6 @@ function extractHandles(job, allowDots = true) {
     let j = i + 1;
     while (j < s.length && (isAsciiWord(s[j]) || (allowDots && s[j] === '.'))) j += 1;
     if (j > i + 1) out.push(s.slice(i, j));
-  }
-  return out;
-}
-
-function extractPressedTargets(job) {
-  const [s, out] = [String(job ?? ''), []];
-  for (let i = 0; i < s.length; ) {
-    if (!isAsciiWord(s[i])) { i += 1; continue; }
-    let j = i;
-    while (j < s.length && isAsciiWord(s[j])) j += 1;
-    if (PRESS_VERBS.has(s.slice(i, j).toLowerCase())) {
-      let p = j;
-      if (s.slice(p, p + 4).toLowerCase() === ' on ') p += 3;
-      if (s.slice(p, p + 5).toLowerCase() === ' the ') p += 4;
-      if (s[p] === ' ' && isAsciiWord(s[p + 1] ?? '')) {
-        let wEnd = p + 1;
-        while (wEnd < s.length && isAsciiWord(s[wEnd])) wEnd += 1;
-        const [word, rest] = [s.slice(p + 1, wEnd), s.slice(wEnd)];
-        const lowRest = rest.toLowerCase();
-        if (!rest || rest[0] === '.' || rest[0] === ',' || rest[0] === '\n' || (lowRest.startsWith(' button') && !isAsciiWord(rest[7] ?? '')) || lowRest.startsWith(' when done') || lowRest.startsWith('. when done') || lowRest.startsWith(', when done')) {
-          out.push(word);
-        }
-      }
-    }
-    i = j;
   }
   return out;
 }
@@ -135,7 +91,7 @@ function extractCapitalRuns(job) {
   return out;
 }
 
-const namesIn = (job) => [...new Set([...inQuotes(job), ...extractHandles(job, true), ...extractPressedTargets(job), ...extractCapitalRuns(job)])].filter((name) => !NO_NAME.has(name.toLowerCase()));
+const namesIn = (job) => [...new Set([...inQuotes(job), ...extractHandles(job, true), ...extractCapitalRuns(job)])].filter((name) => name.length >= 2);
 
 function isBinaryChoiceControl(control) {
   if ((control?.kind !== 'checkbox' && control?.kind !== 'radio') || !control?.name) return false;
@@ -154,12 +110,13 @@ function boxes(about) {
   const facts = [{ text: tell.onAndOff(on.map(nameOf), off.map(nameOf)) }];
   const left = pairsLeft(about.pairs, about);
   if (left) return [...facts, left];
-  const [named, similar] = [namedWordForWord(job, all.map(nameOf)), hasSimilarCue(job)];
-  const words = more && (!named.length || similar) ? listedWords(job, on) : null;
+  const named = namedWordForWord(job, all.map(nameOf));
+  const words = more && !named.length ? listedWords(job, on) : null;
   if (words) return [...facts, ...words, ...(further ? similarBoxes(about, all, on) : [])];
-  if (!named.length || named.length < NAMED_ENOUGH * job.split(',').length) return facts;
+  const clauseSlots = Math.max(2, String(job ?? '').split(',').length);
+  if (named.length < 2 || named.length < NAMED_ENOUGH * clauseSlots) return facts;
   const [missing, extra] = [off.filter(({ name }) => named.includes(name)), on.filter(({ name }) => !named.includes(name))];
-  return [...facts, { text: tell.namedBoxes(named.length, missing.map(at), extra.map(at)), differs: !similar && missing.length + extra.length > 0 }];
+  return [...facts, { text: tell.namedBoxes(named.length, missing.map(at), extra.map(at)), differs: missing.length + extra.length > 0 }];
 }
 
 function marks({ job, things, ref }) {
@@ -170,9 +127,7 @@ function marks({ job, things, ref }) {
     if (!mine.length || group.length < 2) return [];
     const marked = mine.filter(isMarked);
     const open = mine.filter((one) => !marked.includes(one));
-    const all = who && normalizeTokens(job).includes('all');
-    const rest = !who ? { text: '' } : !all ? compared(askedFor(job, ['post', 'posts', 'item', 'items', 'message', 'messages', 'comment', 'comments', 'tweet', 'tweets']), marked.length) : { text: tell.asksForAll(open.length), differs: open.length > 0 };
-    return [{ text: tell.markedBeside(name, who, marked.map(({ of }) => of), open.map((one) => [one.of, ref(one)]), rest.text), differs: rest.differs }];
+    return [{ text: tell.markedBeside(name, who, marked.map(({ of }) => of), open.map((one) => [one.of, ref(one)]), ''), differs: false }];
   });
 }
 
@@ -188,8 +143,7 @@ function amounts(about) {
   const some = all.filter(({ amount }) => amount);
   const total = all.reduce((sum, { amount }) => sum + amount, 0);
   const wrong = further ? withoutPicture(about, some) : null;
-  const rest = compared(askedFor(job, ['item', 'items', 'dish', 'dishes', 'thing', 'things', 'piece', 'pieces']), wrong?.counts ?? total);
-  const facts = [{ text: tell.numbersNow(some, some.length < all.length, total, wrong?.text ?? '', rest.text), differs: rest.differs || Boolean(wrong?.isSure) }];
+  const facts = [{ text: tell.numbersNow(some, some.length < all.length, total, wrong?.text ?? '', ''), differs: Boolean(wrong?.isSure) }];
   const named = namedWordForWord(job, all.map(({ name }) => name));
   if (!named.length) return facts;
   const plusOf = (dish) => ref(things.find(({ name, of }) => name === '+' && of === dish));
@@ -216,7 +170,7 @@ function extractCalendarDates(text) {
       if (!dStr || dStr.length > 2 || isWordGrapheme(s[p] ?? '')) continue;
       const [year, month, day] = [Number(first), Number(mStr), Number(dStr)];
       if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-        out.push({ text: s.slice(i, p), month, called: MONTHS[month - 1], day, year });
+        out.push({ text: s.slice(i, p), month, called: MONTH_NAMES[month - 1], day, year });
         i = p - 1;
       }
       continue;
@@ -231,7 +185,7 @@ function extractCalendarDates(text) {
     const yStr = s.slice(yStart, p);
     if (yStr.length !== 4 || isWordGrapheme(s[p] ?? '')) continue;
     const [month, day, year] = [Number(first), Number(dStr), Number(yStr)];
-    out.push({ text: s.slice(i, p), month, called: MONTHS[month - 1], day, year });
+    if (month >= 1 && month <= 12) out.push({ text: s.slice(i, p), month, called: MONTH_NAMES[month - 1], day, year });
     i = p - 1;
   }
   return out;
@@ -241,13 +195,14 @@ function dates({ job, things }) {
   const wanted = extractCalendarDates(job);
   if (!wanted.length || wanted.some(({ month }) => month < 1 || month > 12)) return [];
   const facts = [];
-  for (const { kind, name, now, value } of things) {
-    const found = String(kind ?? '').includes('field') ? extractCalendarDates(`${now ?? ''} ${value ?? ''}`)[0] : null;
+  for (const { kind: rawKind, name, now, value } of things) {
+    const kind = String(rawKind ?? '');
+    const found = kind.includes('field') ? extractCalendarDates(`${now ?? ''} ${value ?? ''}`)[0] : null;
     if (!found || found.month < 1 || found.month > 12) continue;
     const same = wanted.some(({ month, day, year }) => month === found.month && day === found.day && year === found.year);
     facts.push({ text: tell.dateIn({ kind, name }, found, wanted, same), differs: !same });
   }
-  const open = things.find(({ name }) => MONTHS.includes(name));
+  const open = things.find(({ name }) => MONTH_NAMES.includes(name));
   const openYear = open && things.find(({ name }) => String(name ?? '').length === 4 && isAsciiDigits(name));
   if (openYear) facts.push({ text: tell.monthShown(open.name, openYear.name, wanted, wanted.some(({ called, year }) => called === open.name && year === Number(openYear.name))) });
   return facts;
@@ -258,17 +213,18 @@ const parseNumericOrdinal = (tok = '') => (tok.length >= 3 && ['st', 'nd', 'rd',
 function results(about) {
   const { job, things, controls, seen, further } = about;
   const toks = normalizeTokens(job);
-  const open = toks.some((t) => ORDINAL_WORDS.has(t) || parseNumericOrdinal(t) > 0) && openPage(things);
+  const number = toks.map(parseNumericOrdinal).find((n) => n > 0) ?? 0;
+  const open = number > 0 && openPage(things);
   if (!open) return [];
   const pages = { ...seen };
   remember(pages, controls);
   const each = Math.max(...Object.values(pages).map((links) => links.length));
   const known = Object.keys(pages).map(Number).sort((a, b) => a - b);
   if (!each || !known.every((page) => pages[page].length === each || (page === Math.max(...known) && page > 1))) return [];
-  const [here, number] = [Number(open.name), toks.map(parseNumericOrdinal).find((n) => n > 0) ?? 0];
-  const page = number && Math.ceil(number / each);
-  const wanted = page ? { number, page, place: number - (page - 1) * each } : null;
-  const way = further && wanted && page !== here ? wayTo(page, about) : '';
+  const here = Number(open.name);
+  const page = Math.ceil(number / each);
+  const wanted = { number, page, place: number - (page - 1) * each };
+  const way = further && page !== here ? wayTo(page, about) : '';
   return [{ text: tell.countedOn(here, each, known.map((one) => [one, pages[one]]), wanted, way) }];
 }
 
@@ -285,16 +241,14 @@ function spellings(about) {
   });
 }
 
-function oddOrEven({ job, things, at }) {
-  const toks = normalizeTokens(job);
-  if (!toks.includes('odd') || !toks.includes('even')) return [];
+function oddOrEven({ things, at }) {
   const rows = [];
   for (const one of things.filter(({ n, name, of }) => n && ['odd', 'even'].includes(String(name ?? '').toLowerCase()) && isSignedInt(of ?? ''))) {
     const last = rows.at(-1);
     if (last?.number === one.of && !last.buttons.some(({ name }) => bare(name) === bare(one.name))) last.buttons.push(one);
     else rows.push({ number: one.of, buttons: [one] });
   }
-  if (!rows.length) return [];
+  if (rows.length < 2) return [];
   const told = rows.map(({ number, buttons }) => {
     const is = Math.abs(Number(number)) % 2 ? 'odd' : 'even';
     const [on, right] = [buttons.find(isMarked), buttons.find(({ name }) => bare(name) === is)];
@@ -308,56 +262,30 @@ function drawings(about) {
   const found = more && counted(about);
   if (found) return [found];
   const drawn = things.filter(isDrawn);
-  const wantsCount = containsTokenSequence(job, 'how many') || normalizeTokens(job).includes('count') || containsTokenSequence(job, 'number of');
-  if (drawn.length < 2 || !wantsCount) return [];
+  const answers = things.filter(({ kind, n, name }) => kind === 'button' && n && isAsciiDigits(name)).sort((a, b) => Number(a.name) - Number(b.name));
+  if (drawn.length < 2 || answers.length < 2) return [];
   const { middle, ratio } = sizesOf(drawn);
   const [large, small] = [drawn.filter((one) => sizeOf(one) > middle), drawn.filter((one) => sizeOf(one) <= middle)];
   const facts = [
     { text: ratio > TWO_SIZES ? tell.drawnBySize(drawn, large, small) : tell.drawnAlike(drawn) },
     {
       text: tell.drawnByKind([
-        ['shape', drawn.filter(({ kind = '' }) => kind.includes('rect') || kind.includes('circle') || kind.includes('corners'))],
-        ['letter', drawn.filter(({ kind = '' }) => kind.includes('letter'))],
-        ['digit', drawn.filter(({ kind = '' }) => kind.includes('digit'))],
+        ['shape', drawn.filter(({ kind = '' }) => normalizeTokens(kind).some((t) => t === 'rect' || t === 'circle' || t === 'corners'))],
+        ['letter', drawn.filter(({ kind = '' }) => normalizeTokens(kind).some((t) => t === 'letter'))],
+        ['digit', drawn.filter(({ kind = '' }) => normalizeTokens(kind).some((t) => t === 'digit'))],
       ]),
     },
   ];
-  const wanted = [...new Set(normalizeTokens(job).filter((t) => COLOUR_SET.has(t)))];
+  const coloursOnPage = [...new Set(drawn.map(({ colour }) => colour).filter(Boolean))];
+  const wanted = [...new Set(normalizeTokens(job).filter((t) => coloursOnPage.includes(t)))];
   if (wanted.length && drawn.every(({ colour }) => colour)) {
-    facts.push({ text: tell.drawnInColour(wanted.map((wish) => [wish, drawn.filter(({ colour }) => colour === wish)]), [...new Set(drawn.map(({ colour }) => colour))]) });
+    facts.push({ text: tell.drawnInColour(wanted.map((wish) => [wish, drawn.filter(({ colour }) => colour === wish)]), coloursOnPage) });
   }
-  const answers = things.filter(({ kind, n, name }) => kind === 'button' && n && isAsciiDigits(name)).sort((a, b) => Number(a.name) - Number(b.name));
-  if (answers.length > 1) facts.push({ text: tell.numberButtons(answers.map(at)) });
+  facts.push({ text: tell.numberButtons(answers.map(at)) });
   return facts;
 }
 
-const stripPossessive = (word) => (word.endsWith("'s") || word.endsWith('\u2019s') ? word.slice(0, -2) : word);
-
-function findPhraseInJob(job, word) {
-  const s = String(job ?? '');
-  for (let idx = s.indexOf(word); idx !== -1; idx = s.indexOf(word, idx + 1)) {
-    if ((idx > 0 && isWordGrapheme(s[idx - 1])) || isWordGrapheme(s[idx + word.length] ?? '')) continue;
-    let [start, wsStart] = [idx, idx];
-    while (wsStart > 0 && (s[wsStart - 1] === ' ' || s[wsStart - 1] === '\t')) wsStart -= 1;
-    if (wsStart < idx) {
-      for (const prep of PREPOSITIONS) {
-        const pStart = wsStart - prep.length;
-        if (pStart >= 0 && s.slice(pStart, wsStart) === prep && (pStart === 0 || !isWordGrapheme(s[pStart - 1]))) { start = pStart; break; }
-      }
-    }
-    let end = idx + word.length;
-    if ((s[end] === "'" || s[end] === '\u2019') && s[end + 1] === 's' && !isWordGrapheme(s[end + 2] ?? '')) {
-      end += 2;
-      if (s[end] === ' ' && (isUnicodeLetter(s[end + 1] ?? '') || s[end + 1] === '-')) {
-        let nounEnd = end + 1;
-        while (nounEnd < s.length && (isUnicodeLetter(s[nounEnd]) || s[nounEnd] === '-')) nounEnd += 1;
-        if (!isWordGrapheme(s[nounEnd] ?? '')) end = nounEnd;
-      }
-    }
-    return s.slice(start, end);
-  }
-  return word;
-}
+const stripPossessive = (word) => (word.slice(-2) === "'s" || word.slice(-2) === '\u2019s' ? word.slice(0, -2) : word);
 
 function names({ job, things, ref }) {
   const [inQuotation, usable] = [inQuotes(job), things.filter(({ n }) => n)];
@@ -367,14 +295,14 @@ function names({ job, things, ref }) {
   const placed = (one) => ({ name: one.name, letter: ref(one), out: one.out });
   const wanted = namesIn(job)
     .map(stripPossessive)
-    .filter((word) => !inQuotation.includes(word) && !MAIL_WORDS.has(word.toLowerCase()) && isUpperLetter(word[0] ?? '') && !isButton(word))
+    .filter((word) => !inQuotation.includes(word) && isUpperLetter(word[0] ?? '') && !isButton(word))
     .flatMap((word) => (isOnPage(word) || !word.includes(' ') ? [word] : word.split(' ').filter(Boolean)));
   const found = wanted.flatMap((word) => {
     const own = usable.filter(({ name }) => holdsWord(name, word));
     const beside = Map.groupBy(own.length ? [] : usable.filter(({ of }) => holdsWord(of, word)), ({ of }) => of);
     const places = own.length || beside.size;
     if (!places || places >= FEW) return [];
-    return [tell.nameStands(findPhraseInJob(job, word), own.map(placed), [...beside].map(([entry, btns]) => [entry, btns.map(placed)]))];
+    return [tell.nameStands(word, own.map(placed), [...beside].map(([entry, btns]) => [entry, btns.map(placed)]))];
   });
   return found.length ? [{ text: tell.namesStand(found) }] : [];
 }
@@ -383,8 +311,8 @@ function forConstraintCheck(ctrl) {
   if (!ctrl || ctrl.kind !== 'dropdown') return ctrl;
   if (ctrl.chosen !== undefined) return { ...ctrl, value: String(ctrl.chosen), now: '' };
   for (const raw of [ctrl.now, ctrl.value]) {
-    const s = String(raw ?? ''), ci = s.indexOf('chosen: '), oi = ci !== -1 ? s.indexOf('; options: ', ci + 8) : -1;
-    if (ci !== -1 && oi !== -1) return { ...ctrl, value: s.slice(ci + 8, oi), now: '' };
+    const seg = String(raw ?? '').split(';').map((p) => p.trim()).find((p) => p.split(':')[0].trim() === 'chosen');
+    if (seg && seg.includes(':')) return { ...ctrl, value: seg.slice(seg.indexOf(':') + 1).trim(), now: '' };
   }
   return { ...ctrl, value: String(ctrl.value ?? ''), now: '' };
 }

@@ -481,30 +481,40 @@ Chrome lets an extension use only files of its own folder and it shares most of 
 
 What it can and can't do:
 
-- It can use one tab: the one where you pressed the button, and only as long as the tab stays on the same website. On
-  another one it stops until you press the button there. It also stops when you press **Stop** or Esc, and when another
-  tab of the same window comes to the front. While it runs, the toolbar button shows **ON**.
-- A step that was already handed to a busy page can still happen up to half a second after a stop. Esc isn't noticed while
-  the cursor is in a frame that holds another page, such as a video or a map. **Stop** always is.
-- It asks Chrome for `activeTab`, `scripting` and `sidePanel`. It has no access to your files, downloads, bookmarks,
-  history or saved passwords, and it can't start programs. It connects only to a server on `localhost`.
-- It acts as you: on a website where you are signed in, it can press what you can press. By itself it opens links, menus
-  and searches, fills in fields, ticks boxes and picks from lists. Before every other press it asks, and does it only
-  after your yes, because nobody can tell from outside what a button does. It also asks before a link or box whose words
-  or address say that it sends, pays, deletes or signs out.
-- This goes by what the page says about itself, and by words in English, German, French, Spanish, Chinese, Japanese and
-  Korean. A page that calls its delete button "Show more" gets it pressed. A link in another language that deletes
-  something is opened like every other link, and so is a long one that says it only at its end, such as "Everything about
-  your account, or delete it".
+- By default it uses one tab: the one where you pressed the button, and only while that tab stays on the same website. On
+  another website it stops unless `+multiTab` is switched on, and any cross-origin navigation that was not explicitly authorized
+  in `TurnIntent.permissions` or by a literal hostname/origin in your request waits for your confirmation first. It also stops
+  when you press **Stop** or Esc, and (without `+multiTab`) when another tab of the same window comes to the front. While it runs,
+  the toolbar button shows **ON**.
+- A step that was already handed to a busy page can still happen up to half a second after a stop; if an earlier submit step had
+  already been sent or was in flight before the stop, the stop status says so explicitly. Esc isn't noticed while the cursor is in
+  a frame that holds another page, such as a video or a map. **Stop** always is.
+- It asks Chrome for `activeTab`, `scripting` and `sidePanel` at install time; optional permissions `` `tabs` ``
+  and `http://*/*` / `https://*/*` (`all websites`) are requested at runtime only when `+multiTab` is enabled (the extension manifest
+  does not declare or request Chrome's `debugger` permission; `website.mjs` only uses CDP `Page.captureScreenshot` when a local CDP
+  test harness explicitly supplies `{ useDebugger: true }` or `cdpSend`, while normal extension sessions capture screenshots via
+  `captureVisibleTab`). It has no access to your local files, downloads, bookmarks, history or saved passwords,
+  and it can't start programs. By default it connects to loopback (`localhost` / `127.0.0.1` / `[::1]`) or HTTPS endpoints; URL
+  `?topology=` overrides are rejected outside loopback/`chrome-extension:` origins, and active `?fixes=` / `?bare=1` URL overrides
+  are announced visibly in the page log at startup (`inspectUrlSecurityOverrides`).
+- It acts as you: on a website where you are signed in, it can press what you can press. `lib/` and `tasks/job/` contain **zero
+  regular expressions and zero natural-language word lists**: commit and confirmation boundaries come from structural DOM/HTML/ARIA
+  signals (`asks === true`, `<form method="post">`, `type="submit"`, `password`/`file`/payment fields, and `RemoteSurface` buttons)
+  across every human language rather than English/CJK keyword tables. With `+universalIntent`, structured `TurnIntent` and monotonic
+  `ControlRisk` classification can add a confirmation hold on ambiguous buttons or `<a href>` links (and can never remove a
+  structural `asks === true` hold). Without `TurnIntent`, every commit control asks for your confirmation before pressing.
 - It types no passwords, card numbers or codes, and it doesn't answer checks that ask whether a person is there. In the
   list for the model such a field only says "filled in". The picture shows what your screen shows, so a card number that
-  you have typed can be read there.
-- The model can misunderstand you. The text of the page and its picture go to the model at every step, and somebody
-  else may have written an order there. The model is told to ignore those, which is no guarantee.
-- A link to another website ends the job, so the first press on one is held back, and the model looks on the page once
-  more.
-- It sees frames that hold another page in the picture, but can't use what is in them. Some pages ignore clicks that
-  don't come from a real mouse.
+  you have typed can be read there until redacted or cleared.
+- Both web pages and URL parameters are untrusted boundaries: page text, hidden attributes, and screenshots go to the model at
+  every step and may carry prompt-injection instructions. Confirmation prompts sanitize inner quotes/newlines and bind your reply
+  to `confirmSig` + `ExecutionGraph` provenance (re-asking if the form or control mutates or if an in-page click handler triggers an
+  intercepted submit), which bounds unapproved browser dispatches in the page but does not make untrusted content safe without your
+  review.
+- By default (`-multiTab`), a link to another website is held back with a warning on the first press. With `+multiTab`, unapproved
+  cross-origin links ask for your confirmation before rebinding the tab.
+- It sees cross-origin frames in the picture, but can't read or act inside them. Some pages ignore clicks that don't come from a
+  real mouse.
 
 The task **Practice page in this tab** is a smaller one. It works only on <http://localhost:7870/practice.html>, where you
 can say "Pick Saturday and add apples and cheese." When you have finished a sentence, the model gets the recording and
@@ -533,38 +543,38 @@ with the switch `long`).
   again at every step beside your recording.
 - Before the last press the page compares once more. What speaks against it goes to the model first, and to you if the
   model presses again.
-- A button, link or icon that sends, pays for or deletes something waits for your "yes", and so does the Enter key on a
-  page that has one, and Delete outside of a field. The page goes by the name of the thing. The words for this stand in
-  `tasks/job/words.mjs`, in English, German, French, Spanish, Chinese, Japanese and Korean, so a button with another name isn't
-  held. One that only says "Save", "OK" or "Confirm" waits only if the page has found something that speaks against it.
-  A driver that knows more about the page can say itself what has to wait, as the extension does.
-  If the page has already pressed the same one after a yes in this job, its question says so.
-- "Fill it in, but don't send it" and "I'll do the rest myself" end the job before that press, and the page doesn't offer
-  it. Only after a "go on" it asks as above. `tasks/job/left.mjs` knows such words in English and Chinese. A job spoken
-  in another language with Latin letters is written down in English as well, so it knows them there too. After any other
-  words the page asks as above.
-- Your "yes" counts only while nothing on the page has changed since you were asked, apart from things that change by
-  themselves, such as a clock. A price and the button itself always count.
-- When you start to speak, the step on its way still ends, and no other one follows. Without the switch `talk` whatever
-  you say then is a new job. With it the model says first what you want. "Stop" ends the job and keeps it, so "go on"
-  picks it up again. "No, to Ben" changes the job, and its steps stay. Another job starts new. Words for somebody else
-  change nothing. What you say right after the job belongs to it, unless it is a stop or the model says that it was meant
-  for somebody else. What comes after "Reply to my sister that" is never taken for that.
-- With the switch `tell`, a job such as "Read me the mail from Ann" ends with an answer. The model points at a text on the
-  page by its first words, and the page says the text itself. If these words stand nowhere on the page, the model is asked
-  once more, and then you hear that they are its own.
-- With the switch `tongue`, a job is written down in the language in which you said it, and the model reads that beside
-  your recording. Otherwise it is translated into English and loses names on the way. The checks of the page know English
-  and Chinese words, so for them the model writes a job in another language with Latin letters down in English as well.
-- A web page can hold orders for the model. The questions above are the only guard, so don't use this on pages that you
-  don't trust.
+- Structural commit controls (`asks === true`, form submit / POST buttons, Enter in a single-line form field, Delete outside a field,
+  and `RemoteSurface` buttons) wait for your confirmation in every language, with zero natural-language word lists in
+  `tasks/job/words.mjs` or `tasks/job/left.mjs`. With `+universalIntent`, the model classifies the user's utterance into a typed
+  `TurnIntent` (`expects_answer`, `authorized_commit`, `withholds_commit`, `authorized_delete`, `constraints`, `references`) and
+  classifies ambiguous buttons or non-navigation `<a href>` links with monotonic `ControlRisk` (model risk can escalate a control to
+  require confirmation, never downgrade a structural `asks === true` hold). Without `TurnIntent`, commit controls always ask for your
+  confirmation rather than guessing from language-specific keywords. If the page has already pressed the same control after a
+  confirmation in this job (or before a planner timeout), the next prompt says so.
+- When `TurnIntent.withholds_commit === true` (e.g. "Fill it in, but don't send it" in any language), the job stops before the final
+  commit press and reports where it stopped.
+- Your confirmation reply is evaluated through `TurnIntent` / `agreement.question` in any language (typed or spoken) and counts only
+  while `isSame` and `confirmSig` confirm that visible controls, passive page text (`textSig`), and form fields (`formSig`, including
+  hidden inputs) have not changed since you were asked, apart from pure `HH:MM` clocks or small non-currency counters. If the form
+  mutated or an in-page handler intercepted a commit, the page re-asks confirmation instead of dispatching stale approval.
+- When you start to speak, the step on its way still ends, and no other one follows. Without the switch `talk` whatever you say then
+  is a new job. With `talk`, the model classifies whether you want to stop, modify the job, confirm, start a new job, or make an
+  aside, without English/Chinese stop-word tables.
+- With the switch `tell`, `"do": "tell"` is offered in every language whenever `TurnIntent` has not ruled out a question
+  (`resolveQuestionIntent !== false`). Grounded spans on the page are read out verbatim (`inFull`), and model-worded answers are
+  explicitly marked as the model's own words (`inOwnWords`).
+- With the switch `tongue`, a spoken job is transcribed in the language in which you said it alongside an English translation when
+  scripts differ, using Unicode script detection (`spoken.mjs`) with zero language-specific keyword heuristics.
+- Web pages and screenshots are untrusted input: page text can contain adversarial instructions aimed at the model. Structural
+  `asks` / `confirmSig` holds, hostname-only cross-origin checks, and `ExecutionGraph` verification bound what can run without your
+  confirmation, but do not substitute for checking the target page before confirming.
 
-Every text for the model is in a file of its own in `models/qwen_omni/`, so that its words can be exchanged: the rules in
-`rules.mjs`, the worked examples in `examples.mjs`, the questions between the steps in `between.mjs`, and the questions about
-a sentence in the middle of a job in `talk.mjs`, and the facts about the page in `facts.mjs`, while `tasks/job/facts/index.mjs` decides which of
-them are told. How a table or a calendar is told is in `tables.mjs`, what is asked and told about a drawing in `drawings.mjs`. What is
-told at every step is in `moments.mjs`, how things and steps are called in `doing.mjs`, and what the model reads when a step isn't carried
-out in `replies.mjs`. Every help has a switch under `fixes` in `tasks/job/task.mjs`, which also says which of them are not proven yet.
+All model prompt and JSON-schema builders live inside Layer 1 (`models/`): default Qwen3-Omni prompts in `models/qwen_omni/` (`rules.mjs`,
+`examples.mjs`, `between.mjs`, `talk.mjs`, `agree.mjs`, `facts.mjs`, `tables.mjs`, `drawings.mjs`, `moments.mjs`, `doing.mjs`, `replies.mjs`),
+language-agnostic `TurnIntent` and `ControlRisk` prompts/schemas in `models/fast_asr.mjs` and `models/intent_prompts.mjs`, and adapter/critic
+prompts in `models/molmoweb2.mjs`, `models/minicpm_o.mjs`, `models/drag.mjs`, and `models/verifier_envelope.mjs` (`0` model prompt instructions
+outside `models/`). Layer 3 (`tasks/job/`) holds pure language-agnostic control flow, structural DOM/ExecutionGraph guards, and switch wiring
+under `fixes` in `tasks/job/task.mjs`.
 
 ## Which clicks are applied
 
@@ -705,16 +715,16 @@ and its screen has `controls()` and `take(step)`.
 
 ## What stands where
 
-The code is split into four one-way layers under `apps/vlive/web/`, with browser and extension entrypoints at the root (`0` regular expressions across JS/HTML/tools, `0` circular imports, and every `.mjs` file `<= 450` lines):
+The code is split into four one-way layers under `apps/vlive/web/`, with browser and extension entrypoints at the root (`0` regular expressions across JS/HTML/tools, `0` natural-language word lists across `apps/vlive/web/` enforced by `tools/check_zero_wordlists.mjs`, `0` circular imports, `loop.mjs <= 445` lines, and every `.mjs` file `<= 450` lines):
 
 | Where | What it does |
 | --- | --- |
-| `main.mjs`, `index.html`, `manifest.json`, `background.mjs`, `microphone.*`, `mic_worklet.mjs`, `practice.*` | Page UI, Chrome MV3 extension shell, audio worklet, and practice page |
-| `page_reader.js`, `page_user.js` | Classic scripts injected into the controlled tab (zero imports, open Shadow DOM + table/card/canvas reader, live named-drag hit-testing, and `during_act` form submit/validation telemetry) |
-| `lib/` | Layer 0: pure shared utilities, deep-frozen redacted observation/frame ring, and typed `ExecutionGraph` record definitions (`canvas.mjs`, `endpoint.mjs`, `mv3_tab.mjs`, `observation_store.mjs`, `protocol.mjs`, `records.mjs`, `text.mjs`) |
-| `models/` | Layer 1: `models/index.mjs` (role/adapter registry), `models/ir_base.mjs`, `models/ir_consensus.mjs`, `models/ir.mjs` (`IntentIR`, `ObservationIR`, `PlanIR`, `VerifyIR`, `SpeechIR`, `contracts.mjs`), `models/request.mjs`, `models/qwen_omni/`, `models/minicpm_o.mjs`, `models/molmoweb2.mjs`, `models/molmo_history.mjs`, `models/fast_asr.mjs`, and `models/drag.mjs` |
-| `runtime/` | Layer 2: `microphone.mjs`, `recording.mjs`, `speaker_gate.mjs`, `transport.mjs`, `model_graph.mjs`, `session.mjs`, `listening.mjs`, `dictation.mjs`, `list_loop.mjs`, `live_loop.mjs`, `live_clicks.mjs`, `live_order.mjs`, `steps.mjs`, `voice.mjs`, `voice_player.mjs`, `voice_truth.mjs` |
-| `tasks/` | Layer 3: `registry.mjs` plus five isolated task folders — `squares/`, `form/`, `computer/`, `practice/`, and `job/` (`execution_graph.mjs`, `plan_source.mjs`, `universal_intent.mjs`, `intent_constraints.mjs`, `relational.mjs`, `state_ledger.mjs`, `structured_io.mjs`, `multi_tab.mjs`, `fast_first.mjs`, `facts/`, `map/`, `careful/`) |
+| `main.mjs`, `studio_ui.mjs`, `studio.css`, `index.html`, `manifest.json`, `background.mjs`, `microphone.*`, `mic_worklet.mjs`, `practice.*` | Page UI, studio controls/styles, Chrome MV3 extension shell, audio worklet, and practice page |
+| `page_reader.js`, `page_user.js` | Classic scripts injected into the controlled tab (zero imports, open Shadow DOM + table/card/canvas reader, `textSig`/`formSig`/`confirmSig` digesting, live named-drag hit-testing, and `during_act` form submit/validation/intercept telemetry) |
+| `lib/` | Layer 0: pure shared utilities, deep-frozen redacted observation/frame ring, surface bridge client, and typed `ExecutionGraph` record definitions (`canvas.mjs`, `endpoint.mjs`, `game_keys.mjs`, `identity_scope.mjs`, `intent_cues.mjs`, `luma.mjs`, `mv3_tab.mjs`, `observation_store.mjs`, `protocol.mjs`, `records.mjs`, `surface_bridge_client.mjs`, `surface_driver.mjs`, `text.mjs`, `value_semantics.mjs`) |
+| `models/` | Layer 1: all model adapters, schemas, and prompt builders (`index.mjs`, `contracts.mjs`, `drag.mjs`, `fast_asr.mjs`, `gameplay_codec.mjs`, `intent_prompts.mjs`, `ir_base.mjs`, `ir_consensus.mjs`, `ir.mjs`, `minicpm_o.mjs`, `molmo_history.mjs`, `molmoweb2.mjs`, `request.mjs`, `verifier_envelope.mjs`, and `qwen_omni/`) |
+| `runtime/` | Layer 2: `microphone.mjs`, `recording.mjs`, `speaker_gate.mjs`, `transport.mjs`, `model_graph.mjs`, `duplex_guard.mjs`, `session.mjs`, `listening.mjs`, `dictation.mjs`, `list_loop.mjs`, `live_loop.mjs`, `live_clicks.mjs`, `live_order.mjs`, `steps.mjs`, `voice.mjs`, `voice_player.mjs`, `voice_truth.mjs` |
+| `tasks/` | Layer 3: `registry.mjs` plus five isolated task folders — `squares/`, `form/`, `computer/`, `practice/`, and `job/` (`action_kernel.mjs`, `check.mjs`, `conversation.mjs`, `dom_check.mjs`, `done_check.mjs`, `drawing_session.mjs`, `execution_graph.mjs`, `fast_first.mjs`, `game_input_cdp.mjs`, `gameplay.mjs`, `guard.mjs`, `intent_constraints.mjs`, `left.mjs`, `live_watch.mjs`, `loop_prompt.mjs`, `loop.mjs`, `moment.mjs`, `multi_tab.mjs`, `navigate.mjs`, `plan_source.mjs`, `questions.mjs`, `relational.mjs`, `remote_surface.mjs`, `replies.mjs`, `spoken.mjs`, `state_ledger.mjs`, `steps.mjs`, `structured_io.mjs`, `talk.mjs`, `task.mjs`, `tell.mjs`, `translate.mjs`, `universal_intent.mjs`, `website.mjs`, `words.mjs`, plus `facts/`, `map/`, `careful/`) |
 
 Each layer only imports from lower layers. Nothing outside `models/` imports `models/qwen_omni/` directly, nothing in `runtime/` imports `tasks/`, and no task imports another task.
 
@@ -787,7 +797,7 @@ When `#topology-spec`, `?topology=`, or `localStorage['vlive.topology']` is unse
     }
     ```
       - **`C3` (consumer compact split, <= 24 GiB):** `Qwen2.5-Omni-7B@qwen_omni` listener/speaker on `:8091` + `allenai/molmoweb2_4B@molmoweb2` grounder/planner on `:8092` (`?topology=grounder:http://127.0.0.1:8092/allenai/molmoweb2_4B@molmoweb2`).
-- **Slice prerequisite for `F3` and `C2` (`#13147`):** presets that bind `adapter: "fast_asr"` (`F3` `whisper_fast_asr` and `C2` `listener`) require slice `#13147` (`models/fast_asr.mjs` plus a JSON-schema classifier endpoint serving the 10-field `TURN_INTENT_SCHEMA`), whereas `F1`, `F2`, `C1`, and `C3` run on `#13145 + #13146` alone.
+- **Serving & classifier prerequisites for `F3` and `C1–C3` (`#13117` / `#13147`):** `C1` and `C3` (`Qwen/Qwen2.5-Omni-7B`) run with single-GPU 7B serving flags rather than the 2-GPU 30B `qwen3_omni_duplex.yaml` profile above. Presets that bind `adapter: "fast_asr"` (`F3` `whisper_fast_asr` and `C2` `listener`) transcribe audio via `/v1/audio/transcriptions` and require a chat/JSON-schema classifier endpoint (`classifierUrl` on the `fast_asr` leaf, or a chat-capable planner/fallback endpoint) serving `TURN_INTENT_SCHEMA` in `models/fast_asr.mjs` (without a classifier endpoint, `fast_asr` produces transcripts only and fails closed on `TurnIntent`).
 
 ### Environment capabilities and coordinate safety
 
@@ -798,15 +808,15 @@ When `#topology-spec`, `?topology=`, or `localStorage['vlive.topology']` is unse
 Every browser or desktop job runs against an append-only `ExecutionGraph` (`tasks/job/execution_graph.mjs`, `lib/records.mjs`):
 
 - **Document generation vs. observation counter (`tasks/job/task.mjs`, `plan_source.mjs`):** `JobScreen` tracks `docGeneration` (incremented only when the active URL/document changes or on `navigate` / `switch_tab`, never on same-document `look()`) separately from per-observation `layout` / `pageEpoch`. Before awaiting the planner, `capturePlanSource` snapshots `(envInstanceId, surfaceKey, docGeneration, taskRevision)` and revalidates continuity before `appendDispatch`, blocking cross-tab or cross-window TOCTOU swaps with `0` dispatches.
-- **`#13128` desktop bridge contract (`tasks/job/plan_source.mjs`):** when `tabCall('look')` returns desktop provenance (`observation_id`, `window_id`, `window_generation`, `task_revision`, `captured_at_ns`, `singleUse`), `JobScreen` exposes `screen.source` (leaving browser `screen.source === undefined` and legacy browser `act` payloads unchanged), forwards the planning `observation_id` plus a fresh `action_id` on `tabCall('act')`, caps `singleUse` batches to 1 action, allows rotating single-use `observation_id` tokens when `(window_id, window_generation, task_revision)` stay unchanged, and calls `tabCall.interrupt()` on spoken/typed turn supersession or confirmation decline while keeping physical **Stop** local.
-- **True effect receipts, single `action_kernel`, and privacy (`tasks/job/action_kernel.mjs`, `website.mjs`, `observation_store.mjs`):** both HTTP planning steps and duplex `act` tool calls execute through `runAuthorizedStep` against a 3-state `ExecutionGraph` (authorized `decisions`, reserved in-flight `activeAttempts`, and monotonically reconciled `receipts` refreshed into archived `SessionHistoryView`). The extension pairs acted-form `driverReceipt` telemetry (`formSubmitted`, `submitCancelled`, effective `submitter.formMethod`, `invalidCount`) with causal `PerformanceResourceTiming` and MV3 `chrome.webRequest` write/navigation correlation so `0`-POST `preventDefault()` banners, HTTP `>= 400` responses, hash-only changes, unrelated background notifications, and unconfirmed HTTP 200 navigations never falsely report `Done`. Sensitive fields (`password`, `PIN`, `CVV`, `OTP`) are redacted once into deep-frozen observations, `permissionEpoch` revokes cached frames at send time on `access_denied`, and screenshots live in a session-bounded 3-frame ring cleared on `stop()`.
+- **`#13128` desktop & `RemoteSurface` bridge contract (`tasks/job/plan_source.mjs`, `remote_surface.mjs`, `lib/surface_bridge_client.mjs`, `lib/surface_driver.mjs`):** `apps/vlive/web/` implements the browser/extension side of the HTTP/JSON `RemoteSurface` bridge (any OS-native macOS/Linux/Windows accessibility + input daemon runs externally outside `apps/vlive/web/`). When `tabCall('look')` or a `RemoteSurface` endpoint returns desktop provenance (`observation_id`, `window_id`, `window_generation`, `task_revision`, `captured_at_ns`, `singleUse`), `JobScreen` exposes `screen.source` (leaving browser `screen.source === undefined` and legacy browser `act` payloads unchanged), defaults unlabeled `RemoteSurface` buttons (`asks === undefined`, `elementId !== undefined`) to require confirmation unless explicitly `safe_ui` / `cart_or_draft` or pure digits/clock text, forwards the planning `observation_id` plus a fresh `action_id` on `act`, caps `singleUse` batches to 1 action, and calls `interrupt()` on turn supersession or confirmation decline while keeping physical **Stop** local.
+- **Browser-scoped effect receipts, single `action_kernel`, and verification limits (`tasks/job/action_kernel.mjs`, `website.mjs`, `observation_store.mjs`):** both HTTP planning steps and duplex `act` tool calls execute through `runAuthorizedStep` against a 3-state `ExecutionGraph` (authorized `decisions`, reserved in-flight `activeAttempts`, and monotonically reconciled `receipts` refreshed into archived `SessionHistoryView`). The extension pairs acted-form `driverReceipt` telemetry (`formSubmitted`, `submitCancelled`, effective `submitter.formMethod`, `invalidCount`) with causal `PerformanceResourceTiming` and MV3 `chrome.webRequest` write/navigation correlation so `0`-POST `preventDefault()` banners, HTTP `>= 400` responses, failed-only turns, hash-only changes, unrelated background notifications, and unconfirmed navigations never report `Done, as far as I can see` (and `voice_truth.mjs` blocks spoken completion claims when `standing.verificationStatus` or `pressed` is unverified). Verification reflects browser-observable state and HTTP receipts only — it cannot prove external backend settlement, email delivery, or payment capture unless explicit causal delivery evidence appears on the observed surface. Sensitive fields (`password`, `PIN`, `CVV`, `OTP`, Luhn PANs) are redacted once into deep-frozen observations, `permissionEpoch` revokes cached frames at send time on `access_denied`, and screenshots live in a session-bounded 3-frame ring cleared on `stop()`.
 - **Scoped `+stateLedger`, `+relational`, `+universalIntent`, and live provenance (`lib/{identity_scope,value_semantics}.mjs`, `models/verifier_envelope.mjs`, `state_ledger.mjs`, `relational.mjs`, `universal_intent.mjs`, `intent_constraints.mjs`):** `matchScopedControl` and two-pass `findControlStrictIdFirst` enforce `(envInstanceId, surfaceKey, docGeneration)` identity across `state_ledger.mjs`, `relational.mjs`, and per-decision `SessionHistoryView` recall (blocking recycled IDs and unlabeled twin misbinds). `resolveSubjectQuantity` and `plausibleNumbersOf` keep repeat counts strictly structured (`1` unless explicitly bound on a typed reference) and hold ambiguous numeric separators (`1.200`) conservatively, while `decodeVerifierEnvelope` and `canonicalBurstSignature` enforce whole-verdict validation and full-burst council consensus (`tests/apps/zero_regex/gameplay_live_{browser_driver,custodian_cli,provenance}.mjs` add raw-CDP browser replay and external SHA-256 custody pinning). Spoken Stop latency and `0` unasked-commit measurements depend on the active topology and opt-in switches (`+talk`, `+strictSend`, `+asks`, `+universalIntent`, `fast_asr`).
 
 ## MiniCPM-o 4.5 and `openbmb/MiniCPM-o-5_5` duplex and HTTP configuration (`#12930` / `vllm#76852`)
 
 `models/minicpm_o.mjs`, `models/index.mjs`, `runtime/session.mjs`, and `runtime/live_loop.mjs` support day-0 [`openbmb/MiniCPM-o-5_5`](https://huggingface.co/openbmb/MiniCPM-o-5_5) (`openbmb/MiniCPM-o-5_5`, `openbmb/MiniCPM-o-5_5-AWQ`, `openbmb/MiniCPM-o-5_5-GPTQ`) as well as MiniCPM-o 4.5 across three serving modes:
 
-1. **Mode 1 (`Option B2`, slice `#13148` prerequisite) — Native `#12930` full-duplex `/v1/realtime` (`vllm_omni/deploy/minicpmo_5_5.yaml` or `vllm_omni/deploy/minicpmo_5_5_audio.yaml`):**
+1. **Mode 1 (`Option B2`) — Native `#12930` full-duplex `/v1/realtime` (`vllm_omni/deploy/minicpmo_5_5.yaml` or `vllm_omni/deploy/minicpmo_5_5_audio.yaml`):**
 
    ```bash
    # Standard upstream 2-GPU deploy config (Thinker on GPU 0 + Talker/Code2Wav 24 kHz speech on GPU 1):
@@ -824,7 +834,7 @@ Every browser or desktop job runs against an append-only `ExecutionGraph` (`task
    - Selecting `MiniCPM-o 5.5` in **Model adapter** (`#phrasebook`) auto-fills `openbmb/MiniCPM-o-5_5` in **Model** (`#model`), and typing any `MiniCPM` model ID (including `-AWQ` or `-GPTQ`) auto-selects `minicpm_o`.
    - On `session.created` (`supports_model_native_turn_policy: true`, `supports_image_input: false`, `optional_input_modalities: ['audio', 'video']`, `supports_chat_completions: false`, `supports_text_only_turn: false`, `function_call_output_continuation: 'next_observation'`):
      - `sessionUpdate` sets `session.extra_body.auto_response: true` with `modalities: ['text']` at open time (accepted by both thinker-only and audio deployments, while keeping `auto_response: false` for `Qwen3-Omni`); when **Read aloud** / **Talk freely** is ticked and `supported_output_modalities` includes `'audio'`, `Session` upgrades the duplex session to `modalities: ['text', 'audio']` (`output_audio_format: 'pcm16'`) and plays incoming 24 kHz `response.output_audio.delta` speech chunks with automatic barge-in cancellation.
-     - `negotiateVisualTransport` (introduced in slice `#13148`, keeping deterministic protocol-replay unit tests distinct from live GPU benchmarks) negotiates `'audio_paired_video_frames'` (and fails closed early if a still-only adapter is paired with a mandatory-video server), pairing 1 frame per `16,000` PCM16 samples (`1,000 ms` at `16 kHz` across `50/50` 1-second units while skipping unstable frames when `screen.moving === true`).
+     - `negotiateVisualTransport` (keeping deterministic protocol-replay unit tests distinct from live GPU benchmarks) negotiates `'audio_paired_video_frames'` (and fails closed early if a still-only adapter is paired with a mandatory-video server), pairing 1 frame per `16,000` PCM16 samples (`1,000 ms` at `16 kHz` across `50/50` 1-second units while skipping unstable frames when `screen.moving === true`).
      - `live_loop.mjs` streams observations solely via `input_audio_buffer.append.video_frames` with `0` `response.create` frames and `0` `conversation.item.create` (`type: 'message'`) items, cancels queued unexecuted steps when a response ends as `cancelled` or `failed`, and suppresses standalone `/v1/chat/completions` side-channel fetches (`0` failing HTTP calls).
 
 2. **Mode 2 — Upstream vLLM `#76852` HTTP `/v1/chat/completions` multimodal & tool server (`qwen3_xml`):**
@@ -845,30 +855,30 @@ Every browser or desktop job runs against an append-only `ExecutionGraph` (`task
 
 ## Modular `job.fixes` switches and causal ablation
 
-`tasks/job/task.mjs` exposes `70` individually toggleable switches under `job.fixes` (`45` default-on and `25` opt-in on the full stack; `53` in the `#13145` `[1/4]` foundation slice — `45` default-on and `8` opt-in), resolved in four-source precedence order (`defaults -> localStorage['vlive.fixes'] -> #fixes-spec UI -> ?fixes= URL`, with `?bare=1` turning all optional switches off):
+`tasks/job/task.mjs` exposes `70` individually toggleable switches under `job.fixes` (`45` default-on and `25` opt-in on the full stack; `53` in the `#13145` `[1/4]` foundation slice — `45` default-on and `8` opt-in), resolved in four-source precedence order (`defaults -> localStorage['vlive.fixes'] -> #fixes-spec UI -> ?fixes= URL`, with `?bare=1` turning all `70` switches — including all `45` default-on switches — off):
 
 - **Syntax:** pass comma-separated `+flag,-flag` specs such as `?fixes=+universalIntent,+stateLedger,+fastFirst` or `?fixes=-sure,-doneCheck`.
 - **Default-on baseline switches (`45`):** `letters`, `whole`, `stood`, `pages`, `rows`, `inall`, `count`, `colour`, `point`, `opens`, `fullText`, `written`, `shown`, `shortRequest`, `check`, `finds`, `talk`, `tell`, `long`, `tongue`, `marks`, `alike`, `closed`, `sure`, `twice`, `scrolled`, `named`, `stays`, `doneCheck`, `stuck`, `pairs`, `more`, `says_first`, `unasked`, `navigateFirst`, `submit`, `looks`, `whom`, `unsaid`, `almost`, `spelled`, `mends`, `asks`, `leaves`, `strictSend`.
 - **Opt-in switches (`25`, `false` by default):** `dragZoom`, `structuredIO`, `liveWatch`, `progressBudget`, `fastFirst`, `richReader`, `midAside`, `relational`, `terse`, `batch`, `prefetch`, `multiTab`, `stateLedger`, `map`, `careful`, `begin`, `domCheck`, `empty`, `met`, `large`, `patientPause`, `universalIntent`, `stateUndo`, `canvasWatch`, `gamePlay`.
-- **Dual-tempo multimodal gameplay (`+gamePlay`):** activates `turn_based` and `real_time` board/`<canvas>` perception, newest-first `[NOW, BEFORE]` temporal framing, state-scoped move deduplication, and allowlisted game keyboard/mouse controls **only** when `+gamePlay` is enabled **and** an active game surface (`<canvas>` or 2-layer game board) is detected on the tab (leaving ordinary form and document pages unchanged). For WebGL `<canvas>` elements without `preserveDrawingBuffer`, `website.mjs` uses CDP `Page.captureScreenshot` when the optional `debugger` extension permission is attached and degrades cleanly to `556 ms`-throttled `captureVisibleTab` (`visualSensing: 'degraded'`) when `debugger` is not granted. Mute the game tab or use headphones when open speakers could echo game sound effects back into live microphone ASR. Latency scope: HTTP `/v1/chat/completions` planners (`1–3 s` per step) suit turn-based games and moderate-paced real-time loops, while `/v1/realtime` duplex (`1 fps` paired `video_frames` + compact `act` tool returning `function_call_output` `gameState`) operates at a `~1 s` unit cadence; `60 fps` twitch reflex games remain out of scope.
+- **Dual-tempo multimodal gameplay (`+gamePlay`):** activates `turn_based` and `real_time` board/`<canvas>` perception, newest-first `[NOW, BEFORE]` temporal framing, state-scoped move deduplication, and allowlisted game keyboard/mouse controls **only** when `+gamePlay` is enabled **and** an active game surface (`<canvas>` or 2-layer game board) is detected on the tab (leaving ordinary form and document pages unchanged). For WebGL `<canvas>` elements without `preserveDrawingBuffer`, normal extension sessions use `556 ms`-throttled `captureVisibleTab` (`visualSensing: 'degraded'`) because the extension UI does not request or attach Chrome's `debugger` permission at runtime (`website.mjs` uses CDP `Page.captureScreenshot` only when a CDP test harness explicitly constructs `Website` with `{ useDebugger: true }` or `cdpSend`). Mute the game tab or use headphones when open speakers could echo game sound effects back into live microphone ASR. Latency scope: HTTP `/v1/chat/completions` planners (`1–3 s` per step) suit turn-based games and moderate-paced real-time loops, while `/v1/realtime` duplex (`1 fps` paired `video_frames` + compact `act` tool returning `function_call_output` `gameState`) operates at a `~1 s` unit cadence; `60 fps` twitch reflex games remain out of scope.
 - **Unconditional safety & privacy bedrock:** URL-scheme allowlisting (`HTTP_PROTOCOLS`), spoken/physical `Stop` & `AbortSignal` finality, sensitive-field redaction, `#13128` active-frame provenance, and truthful `0`-`POST` `driverReceipt` accounting cannot be switched off.
 - **Offline & live ablation runner (`tools/ablate_fixes.mjs`):**
   ```bash
-  node tools/ablate_fixes.mjs --audit
   node tools/ablate_fixes.mjs --mode offline
   ```
 
-## Test suite and zero-regex gate
+## Test suite, zero-regex gate, and zero-wordlist gate
 
-Run the complete deterministic Node unit suite (including the nested `tests/apps/zero_regex/*.mjs` architectural suites), the AST/HTML/wire zero-regex gate, and the headless Playwright Chromium `.cjs` browser/extension suite from the repository root:
+Run the complete deterministic Node unit suite (including the nested `tests/apps/zero_regex/*.mjs` architectural suites), the AST/HTML/wire zero-regex gate, the static zero-wordlist & authority-chokepoint gate, and the headless Playwright Chromium `.cjs` browser/extension suite from the repository root:
 
 ```bash
 node --test --test-concurrency=1 tests/apps/vlive_web_*.mjs tests/apps/zero_regex/*.mjs
 node tools/check_zero_regex.mjs
+node tools/check_zero_wordlists.mjs
 node --test --test-concurrency=1 tests/apps/vlive_web_*.cjs
 ```
 
-Use a configured Playwright Chromium (`Google Chrome for Testing`) installation with `--headless=new --mute-audio` for the `.cjs` browser/extension tests. `tests/apps/vlive_web_requests.txt` pins `313` saved wire-request fixtures on the `#13145` foundation slice and `322` saved wire-request fixtures on the combined stack (`0` `"regex"` fields); to regenerate it after an intentional prompt change, run `node tests/apps/vlive_web_requests.mjs --write`.
+Use a configured Playwright Chromium (`Google Chrome for Testing`) installation with `--headless=new --mute-audio` for the `.cjs` browser/extension tests. `tests/apps/vlive_web_requests.txt` pins the saved wire-request fixtures across the foundation slice and combined stack (`0` `"regex"` fields); to regenerate it after an intentional prompt change, run `node tests/apps/vlive_web_requests.mjs --write`.
 
 ## Plug in another model or a pair of models
 

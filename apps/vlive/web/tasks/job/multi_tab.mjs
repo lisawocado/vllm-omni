@@ -1,30 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// Opt-in multi-tab and cross-site navigation (+multiTab, default false) with zero-regex, language-independent intent, URL safety seatbelts, and surfaceKey causal isolation.
+// Opt-in multi-tab and cross-site navigation (+multiTab, default false) with zero-regex, zero-wordlist authorization,
+// hostname-only URL grounding, confirmation holds on unapproved cross-origin clicks, and surfaceKey causal isolation.
+import { sanitizeObservationControls } from '../../lib/observation_store.mjs';
 import { createDispatchRecord, createObservationRecord } from '../../lib/records.mjs';
-import { containsTokenSequence, extractNumbers, normalizeTokens, segmentWords } from '../../lib/text.mjs';
+import { hasCjkOrKana, normalizeTokens, segmentWords } from '../../lib/text.mjs';
 import { asPermissions, authorizeNavigationFromIntent } from '../../models/contracts.mjs';
-
-const RAW_SENT_SEG = new Intl.Segmenter('und', { granularity: 'sentence' });
 
 const SURFACE_OP_SET = new Set(['open_tab', 'switch_tab', 'navigate', 'back', 'forward']);
 const OP_ALIASES = { open_new_tab: 'open_tab', new_tab: 'open_tab', switch_surface: 'switch_tab', goto: 'navigate', goto_url: 'navigate', open_url: 'navigate', go_back: 'back', go_forward: 'forward' };
 const BLOCKED_HOSTS = new Set(['169.254.169.254', 'metadata.google.internal', 'metadata', '[fd00:ec2::254]']);
-const STOPWORDS = new Set(['the', 'and', 'for', 'with', 'from', 'into', 'onto', 'that', 'this', 'open', 'tab', 'tabs', 'new', 'next', 'prev', 'previous', 'page', 'site', 'website', 'web', 'http', 'https', 'www', 'com', 'org', 'net', 'edu', 'gov', 'html', 'htm', 'index', 'please', 'go', 'to', 'on', 'in', 'at', 'up']);
-const TAB_NOUNS = new Set(['tab', 'tabs', 'pestana', 'pestanas', 'onglet', 'onglets', 'registerkarte', 'registerkarten', 'scheda', 'schede', 'aba', 'abas', 'вкладка', 'вкладки', 'вкладке', 'вкладку', 'تبويب', '탭', 'タブ', '标签', '標籤', '标签页', '標籤頁', '分页', '分頁']);
-const NAV_NOUNS = new Set(['website', 'site', 'url', 'http', 'https', 'www', 'navigate', 'visit', 'search', 'open', 'abrir', 'ouvrir', 'offnen', 'apri', '网站', '网址', '打开', '访问', '前往', 'サイト', '開く', '사이트', '열기']);
-const BACK_TOKENS = new Set(['back', 'previous', 'prior', 'return', 'atras', 'anterior', 'retour', 'precedent', 'zuruck', '戻る', '前へ', '뒤로', '이전', '返回', '后退', '上一页', '回去']);
-const FWD_TOKENS = new Set(['forward', 'next', 'adelante', 'siguiente', 'suivant', 'vorwarts', '進む', '次へ', '앞으로', '다음', '前进', '下一页']);
-const NEG_TOKENS = new Set(['not', 'no', 'never', 'without', 'neither', 'nor', 'ne', 'pas', 'jamais', 'sans', 'nicht', 'kein', 'keine', 'keinen', 'ohne', 'non', 'mai', 'senza', 'nunca', 'sin', 'нет', 'не', 'لا', 'بدون']);
-const NEG_AFFIXES = ['不要', '别', '別', '不用', '禁止', '切勿', 'ないで', 'ず', '마세요', '지마', '않'];
-const DANGER_LINK_CUES = ['logout', 'log out', 'signout', 'sign out', 'delete account', 'close account', 'abmelden', 'déconnexion', 'cerrar sesión', '退出登录', '注销', 'ログアウト', '로그아웃'];
-const ORDINAL_MAP = { first: 0, second: 1, third: 2, fourth: 3, fifth: 4 };
-const GENERIC_TAB_DIRS = new Set(['next', 'right', 'previous', 'prev', 'left', '']);
+const AUTHORIZED_CROSS_ORIGIN_STEPS = new WeakSet();
 const MOST_LOAD_MS = 5000;
 
 const mtDigits = (s) => Boolean(s) && [...s].every((c) => c >= '0' && c <= '9');
-const mtCjk = (ch) => { const cp = ch.codePointAt(0) ?? 0; return (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x3400 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7af); };
+const isReservedHostLabel = (p) => p === 'www' || p === 'localhost' || p === 'local' || p === 'example' || p === 'invalid' || p === 'test';
+const isWireTabDir = (s) => !s || s === 'next' || s === 'right' || s === 'previous' || s === 'prev' || s === 'left';
+const mtCjk = (ch) => hasCjkOrKana(ch);
+const cleanLabel = (s) => String(s ?? '').replaceAll('“', "'").replaceAll('”', "'").replaceAll('"', "'").replaceAll('\r', ' ').replaceAll('\n', ' ').trim();
 const mtUserTexts = (job) => [job?.typed, job?.asSaid, job?.written, job?.inEnglish, ...(job?.rawUtterances ?? [])].map((s) => String(s ?? '').trim()).filter(Boolean);
 const canonicalOp = (rawOp) => OP_ALIASES[String(rawOp ?? '')] ?? String(rawOp ?? '');
 export const isSurfaceOp = (op) => SURFACE_OP_SET.has(canonicalOp(op));
@@ -45,78 +39,49 @@ export function validateSafeHttpUrl(rawUrl, baseOrigin = '') {
   return { ok: true, url: parsed.href, origin: parsed.origin, hostname: host, parsed };
 }
 
-function mtUrlTokens(parsed) {
-  let decodedPath = `${parsed.pathname} ${parsed.search}`;
-  try { decodedPath = decodeURIComponent(decodedPath); } catch { /* raw path */ }
-  const hostParts = parsed.hostname.toLowerCase().split('.').filter((p) => (p.length >= 3 || p === 'x') && !STOPWORDS.has(p) && !mtDigits(p));
-  const pathWords = normalizeTokens(decodedPath).filter((w) => (w.length >= 3 || [...w].some(mtCjk)) && !STOPWORDS.has(w) && !mtDigits(w));
+// Hostname-only tokens (never pathname or query parameters, which an untrusted link can stuff with user words).
+export function mtUrlTokens(parsed) {
+  if (!parsed?.hostname) return [];
+  const hostParts = parsed.hostname.toLowerCase().split('.').filter((p) => p.length >= 2 && !isReservedHostLabel(p) && !mtDigits(p));
   const portTok = parsed.port ? [parsed.port] : [];
-  return [...new Set([...hostParts, ...pathWords, ...portTok])];
+  return [...new Set([...hostParts, ...portTok])];
+}
+
+const isBoundaryChar = (c) => !c || c <= ' ' || '"\'“”()[]{}<>,;!?/\\'.includes(c);
+
+function hasLiteralHostOrOrigin(text, host, origin) {
+  const low = String(text ?? '').toLowerCase();
+  if (origin && low.includes(origin.toLowerCase())) return true;
+  if (!host || (!host.includes('.') && host !== 'localhost')) return false;
+  for (let at = low.indexOf(host); at >= 0; at = low.indexOf(host, at + 1)) {
+    const before = low[at - 1] ?? '';
+    const after = low[at + host.length] ?? '';
+    if ((isBoundaryChar(before) || before === '/' || before === '@') && (isBoundaryChar(after) || after === ':' || after === '.')) return true;
+  }
+  return false;
 }
 
 function mtMentioned(parsed, userTexts) {
-  const joined = userTexts.join(' ');
-  const rawLow = joined.toLowerCase();
-  if (rawLow.includes(parsed.hostname.toLowerCase()) || rawLow.includes(parsed.origin.toLowerCase())) return true;
-  const userToks = new Set([...normalizeTokens(joined), ...segmentWords(joined).map((w) => w.toLowerCase())]);
-  return mtUrlTokens(parsed).some((tok) => ([...tok].some(mtCjk) ? rawLow.includes(tok) : userToks.has(tok) || containsTokenSequence(joined, tok)));
-}
-
-function isClauseNegated(clause) {
-  const toks = normalizeTokens(clause);
-  const hasTokenNeg = toks.some((t, i) => NEG_TOKENS.has(t) || (t === 't' && (toks[i - 1] === 'don' || toks[i - 1] === 'doesn' || toks[i - 1] === 'didn' || toks[i - 1] === 'won' || toks[i - 1] === 'can' || toks[i - 1] === 'shouldn')));
-  return hasTokenNeg || NEG_AFFIXES.some((a) => clause.includes(a));
-}
-
-const clauseTokensOf = (clause) => [...new Set([...normalizeTokens(clause), ...segmentWords(clause).map((w) => w.toLowerCase())])];
-
-function splitSubclauses(texts) {
-  const [delims, out] = [new Set([',', ';', '，', '；']), []];
-  for (const text of texts) {
-    for (const { segment: sent } of RAW_SENT_SEG.segment(String(text ?? ''))) {
-      let cur = '';
-      for (const ch of sent) if (delims.has(ch)) { if (cur.trim()) out.push(cur.trim()); cur = ''; } else cur += ch;
-      if (cur.trim()) out.push(cur.trim());
-    }
-  }
-  return out;
+  if (!parsed?.hostname) return false;
+  const host = parsed.hostname.toLowerCase();
+  const origin = parsed.origin?.toLowerCase() ?? '';
+  return userTexts.some((txt) => hasLiteralHostOrOrigin(txt, host, origin));
 }
 
 const getExplicitPermissions = (job) =>
   [job?.permissions, job?.turnIntent?.permissions, job?.intentIr?.permissions, job?.intent?.permissions]
     .find((cand) => cand && typeof cand === 'object' && cand.__explicitNav !== false) ?? null;
 
-function deriveFallbackPermissions(job, step, v) {
+function deriveFallbackPermissions(job, _step, v) {
   const texts = mtUserTexts(job);
-  if (!texts.length) return asPermissions({});
-  const clauses = splitSubclauses(texts);
-  let [posTab, negTab, posNav, negNav, posBack, posFwd] = [false, false, false, false, false, false];
-  for (const clause of clauses) {
-    const neg = isClauseNegated(clause);
-    const toks = clauseTokensOf(clause);
-    const hasTab = toks.some((t) => TAB_NOUNS.has(t)) || [...TAB_NOUNS].some((n) => [...n].some(mtCjk) && clause.includes(n));
-    const hasNav = toks.some((t) => NAV_NOUNS.has(t)) || [...NAV_NOUNS].some((n) => [...n].some(mtCjk) && clause.includes(n));
-    if (hasTab) { if (neg) negTab = true; else posTab = true; }
-    if (hasNav) { if (neg) negNav = true; else posNav = true; }
-    if (!neg && (toks.some((t) => BACK_TOKENS.has(t)) || [...BACK_TOKENS].some((n) => [...n].some(mtCjk) && clause.includes(n)))) posBack = true;
-    if (!neg && (toks.some((t) => FWD_TOKENS.has(t)) || [...FWD_TOKENS].some((n) => [...n].some(mtCjk) && clause.includes(n)))) posFwd = true;
-  }
-  const allNeg = clauses.length > 0 && clauses.every(isClauseNegated);
-  const urlGrounded = Boolean(v?.ok && !allNeg && mtMentioned(v.parsed, texts));
-  const rawSel = String(step?.to ?? step?.surfaceId ?? step?.direction ?? step?.text ?? '').trim();
-  const selClean = rawSel.toLowerCase().startsWith('tab:') ? rawSel.slice(4).trim() : rawSel;
-  const tabTargetGrounded = Boolean(
-    !negTab && !allNeg && selClean && !GENERIC_TAB_DIRS.has(selClean.toLowerCase()) &&
-    (containsTokenSequence(texts.join(' '), selClean) || (mtDigits(selClean) && extractNumbers(texts.join(' ')).includes(Number(selClean)))),
-  );
+  const hostGrounded = Boolean(v?.ok && texts.length && mtMentioned(v.parsed, texts));
   const hasPrior = (job?.past?.filter((p) => !p.held).length ?? 0) > 0;
-  const op = canonicalOp(step?.do);
   return asPermissions({
-    allowNewTab: !negTab && (posTab || urlGrounded),
-    allowSwitchTab: !negTab && (posTab || tabTargetGrounded),
-    allowCrossOrigin: !negNav && !allNeg && (posTab || posNav || urlGrounded),
-    allowHistoryNav: !allNeg && (hasPrior || (op === 'back' ? posBack : op === 'forward' ? posFwd : false)),
-    allowedHosts: v?.ok && mtMentioned(v.parsed, texts) ? [v.hostname] : [],
+    allowNewTab: hostGrounded,
+    allowSwitchTab: false,
+    allowCrossOrigin: hostGrounded,
+    allowHistoryNav: hasPrior,
+    allowedHosts: hostGrounded ? [v.hostname] : [],
   });
 }
 
@@ -167,26 +132,29 @@ export function filterCausalSurfaceObservations(dispatch, observations = []) {
 }
 
 export function authorizeCrossSiteLink(job, target) {
-  if (!target) return false;
-  const texts = mtUserTexts(job);
-  const joinedUser = texts.join(' ');
-  const labelText = `${target.name ?? ''} ${target.of ?? ''}`;
-  if (DANGER_LINK_CUES.some((cue) => containsTokenSequence(labelText, cue) && !containsTokenSequence(joinedUser, cue))) return false;
+  if (!target || target.asks === true) return false;
+  const hrefCheck = target.href ? validateSafeHttpUrl(target.href) : null;
+  if (!hrefCheck?.ok) return false;
   const explicit = getExplicitPermissions(job);
   if (explicit) {
     const perms = asPermissions(explicit);
-    if (perms.allowCrossOrigin || perms.allowNewTab) return true;
-    const hrefCheck = target.href ? validateSafeHttpUrl(target.href) : null;
-    if (hrefCheck?.ok && perms.allowedHosts.some((h) => hrefCheck.hostname === h || hrefCheck.hostname.endsWith(`.${h}`))) return true;
+    if (perms.stopBeforeCommit && target.asks) return false;
+    if (perms.allowedHosts.some((h) => hrefCheck.hostname === h || hrefCheck.hostname.endsWith(`.${h}`))) return true;
   }
-  if (!texts.length) return false;
-  const clauses = splitSubclauses(texts);
-  if (clauses.length > 0 && clauses.every(isClauseNegated)) return false;
-  const hrefCheck = target.href ? validateSafeHttpUrl(target.href) : null;
-  if (hrefCheck?.ok && mtMentioned(hrefCheck.parsed, texts)) return true;
-  const userToks = new Set(normalizeTokens(joinedUser));
-  if (normalizeTokens(labelText).filter((w) => (w.length >= 3 || [...w].some(mtCjk)) && !STOPWORDS.has(w)).some((w) => userToks.has(w))) return true;
-  return clauses.some((c) => !isClauseNegated(c) && clauseTokensOf(c).some((t) => TAB_NOUNS.has(t) || NAV_NOUNS.has(t)));
+  const texts = mtUserTexts(job);
+  return Boolean(texts.length && mtMentioned(hrefCheck.parsed, texts));
+}
+
+function buildCrossOriginAsk(step, controls, label, target = null) {
+  const safe = cleanLabel(label || target?.name || target?.href || 'another website');
+  const frozenControls = sanitizeObservationControls(controls);
+  return {
+    asks: {
+      step, controls: frozenControls, confirmSig: frozenControls?.[0]?.confirmSig || '',
+      pressed: target?.id, authorizedCrossOrigin: true,
+      about: `“${safe}”`, words: `Say yes if “${safe}” should be opened`, heard: [],
+    },
+  };
 }
 
 export function authorizeSurfaceStep(ctx, job, step, currentOrigin = '') {
@@ -195,18 +163,21 @@ export function authorizeSurfaceStep(ctx, job, step, currentOrigin = '') {
   if (!SURFACE_OP_SET.has(op)) return { ok: false, code: 'UNSUPPORTED', result: 'nothing was done: unknown surface step' };
   const normStep = op === step?.do ? step : { ...step, do: op };
   const [texts, controls] = [mtUserTexts(job), ctx?.screen?.controls ?? []];
-  const makeAsk = (origin) => ({ asks: { step: normStep, controls, pressed: undefined, about: `${op} "${origin}"`, words: `Say yes if “${origin}” should be opened`, heard: [] } });
 
   const urlCheck = (op === 'open_tab' || op === 'navigate') ? validateSafeHttpUrl(normStep.url ?? normStep.to, currentOrigin) : null;
   if (urlCheck && !urlCheck.ok) return { ok: false, code: 'REFUSED', result: urlCheck.reason };
 
   const explicit = getExplicitPermissions(job);
-  const clauses = splitSubclauses(texts);
-  const allNeg = clauses.length > 0 && clauses.every(isClauseNegated);
-  const groundedHosts = urlCheck?.ok && !allNeg && mtMentioned(urlCheck.parsed, texts) ? [urlCheck.hostname] : [];
-  const perms = explicit ? asPermissions({ ...asPermissions(explicit), allowedHosts: [...asPermissions(explicit).allowedHosts, ...groundedHosts] }) : deriveFallbackPermissions(job, normStep, urlCheck);
+  const groundedHosts = urlCheck?.ok && mtMentioned(urlCheck.parsed, texts) ? [urlCheck.hostname] : [];
+  const perms = explicit
+    ? asPermissions({ ...asPermissions(explicit), allowedHosts: [...asPermissions(explicit).allowedHosts, ...groundedHosts] })
+    : deriveFallbackPermissions(job, normStep, urlCheck);
   const verdict = authorizeNavigationFromIntent(normStep, perms, currentOrigin);
-  if (!verdict.ok) return verdict.askUser ? { ok: false, code: verdict.code, ...makeAsk(verdict.origin) } : { ok: false, code: verdict.code, result: verdict.reason };
+  if (!verdict.ok) {
+    return verdict.askUser
+      ? { ok: false, code: verdict.code, ...buildCrossOriginAsk(normStep, controls, verdict.origin) }
+      : { ok: false, code: verdict.code, result: verdict.reason };
+  }
   return verdict.url ? { ok: true, url: verdict.url } : { ok: true };
 }
 
@@ -220,9 +191,21 @@ export function guardSurfaceOrCrossSiteStep(ctx, job, step, target) {
     if (job) job.acted = true;
     return null;
   }
-  if (ctx?.fixes?.multiTab && step?.do === 'click' && target?.leaves && authorizeCrossSiteLink(job, target)) {
-    if (job) job.left = true;
-    resetJobSurfaceState(job, ctx?.screen);
+  if (ctx?.fixes?.multiTab && step?.do === 'click' && target?.leaves) {
+    if (authorizeCrossSiteLink(job, target)) {
+      if (step && typeof step === 'object') AUTHORIZED_CROSS_ORIGIN_STEPS.add(step);
+      if (job) job.left = true;
+      resetJobSurfaceState(job, ctx?.screen);
+      return undefined;
+    }
+    if (target.href && !validateSafeHttpUrl(target.href).ok) {
+      return { result: validateSafeHttpUrl(target.href).reason };
+    }
+    if (ctx?.fixes?.asks !== false) {
+      const hrefCheck = target.href ? validateSafeHttpUrl(target.href) : null;
+      return buildCrossOriginAsk(step, ctx?.screen?.controls ?? [], target.name || hrefCheck?.origin || target.href || 'another website', target);
+    }
+    return { result: 'nothing was done: cross-origin navigation was not authorized by the user' };
   }
   return undefined;
 }
@@ -234,7 +217,8 @@ export function pickTargetTab(tabs, currentId, rawSelector = 'next') {
   const curIdx = Math.max(0, tabs.findIndex((t) => String(t?.id ?? '') === String(currentId)));
   const isWeb = (t) => validateSafeHttpUrl(t?.url || t?.pendingUrl || '').ok;
 
-  if (selLow.startsWith('tab:')) {
+  const selCol = selLow.indexOf(':');
+  if (selCol === 3 && selLow.slice(0, 3) === 'tab') {
     const wantedId = selRaw.slice(4).trim();
     if (!wantedId || wantedId.toLowerCase() === 'active') return { ok: false, reason: 'nothing was done: that tab is already open in front' };
     const byId = tabs.find((t) => String(t?.id ?? '') === wantedId);
@@ -244,7 +228,7 @@ export function pickTargetTab(tabs, currentId, rawSelector = 'next') {
   }
 
   const selNorm = normalizeTokens(selLow).join(' ');
-  if (selNorm === 'next' || selNorm === 'right' || !selNorm || selNorm === 'previous' || selNorm === 'prev' || selNorm === 'left') {
+  if (isWireTabDir(selNorm)) {
     const dir = selNorm === 'previous' || selNorm === 'prev' || selNorm === 'left' ? -1 : 1;
     for (let step = 1; step < tabs.length; step += 1) {
       const cand = tabs[(curIdx + dir * step + tabs.length) % tabs.length];
@@ -252,14 +236,14 @@ export function pickTargetTab(tabs, currentId, rawSelector = 'next') {
     }
     return { ok: false, reason: 'nothing was done: cannot switch to a browser settings or non-web tab' };
   }
-  if (selNorm === 'first' || selNorm === 'last' || selNorm in ORDINAL_MAP || mtDigits(selNorm)) {
-    const idx = selNorm === 'first' ? 0 : selNorm === 'last' ? tabs.length - 1 : selNorm in ORDINAL_MAP ? ORDINAL_MAP[selNorm] : Number(selNorm) - 1;
+  if (selNorm === 'first' || selNorm === 'last' || mtDigits(selNorm)) {
+    const idx = selNorm === 'first' ? 0 : selNorm === 'last' ? tabs.length - 1 : Number(selNorm) - 1;
     const cand = tabs[idx];
     if (!cand) return { ok: false, reason: `nothing was done: tab ${selRaw} does not exist` };
     if (!isWeb(cand)) return { ok: false, reason: 'nothing was done: cannot switch to a browser settings or non-web tab' };
     return String(cand.id) === String(currentId) ? { ok: false, reason: 'nothing was done: that tab is already open in front' } : { ok: true, tab: cand };
   }
-  const qWords = selNorm.split(' ').filter(Boolean);
+  const qWords = [...new Set([...selNorm.split(' ').filter(Boolean), ...segmentWords(selLow).map((w) => w.toLowerCase())])];
   const scored = tabs.filter((t) => String(t?.id ?? '') !== String(currentId)).map((t) => {
     const rawHay = `${String(t.title ?? '').toLowerCase()} ${String(t.url || t.pendingUrl || '').toLowerCase()}`;
     const hay = normalizeTokens(rawHay).join(' ');
@@ -274,11 +258,11 @@ export function pickTargetTab(tabs, currentId, rawSelector = 'next') {
 
 const mtCommitted = (t) => Boolean(t && t.status === 'complete' && t.url && (!t.pendingUrl || t.pendingUrl === t.url));
 
-async function mtWaitReady(tabId, expectedUrl = '', beforeUrl = '') {
+async function mtWaitReady(tabId, expectedUrl = '', beforeUrl = '', signal = null) {
   const isBrowser = Boolean(globalThis.window?.document);
   const end = Date.now() + (isBrowser ? MOST_LOAD_MS : 120);
   let [tab, samePolls] = [await chrome.tabs.get(tabId).catch(() => null), 0];
-  while (tab && Date.now() < end && !(mtCommitted(tab) && (!expectedUrl || !beforeUrl || tab.url !== beforeUrl || expectedUrl === beforeUrl))) {
+  while (!signal?.aborted && tab && Date.now() < end && !(mtCommitted(tab) && (!expectedUrl || !beforeUrl || tab.url !== beforeUrl || expectedUrl === beforeUrl))) {
     const prevSig = `${tab.status ?? ''}|${tab.url ?? ''}|${tab.pendingUrl ?? ''}`;
     if (!isBrowser && ++samePolls > 2) break;
     await new Promise((r) => setTimeout(r, isBrowser ? 60 : 20));
@@ -329,8 +313,9 @@ export function createMultiTabWebsite(WebsiteClass, initialTabId, onEnd) {
     await Promise.resolve(chrome.action?.setBadgeText?.({ tabId: nextId, text: 'ON' })).catch(() => {});
     return tab;
   };
+  const hasActiveFix = (flag) => activeFixes.some((f) => f === flag);
   const out = (result, kind = 'refused') => {
-    if (!activeFixes.includes('structuredIO')) return { result, over: false };
+    if (!hasActiveFix('structuredIO')) return { result, over: false };
     const isOk = kind === 'ok';
     const status = isOk ? 'ok' : (kind === 'pending' || kind === 'noop') ? 'noop' : 'refused';
     const code = isOk ? 'NAVIGATED' : kind === 'pending' ? 'PENDING_NAVIGATION' : kind === 'noop' ? 'NO_CHANGE' : 'REFUSED';
@@ -339,7 +324,8 @@ export function createMultiTabWebsite(WebsiteClass, initialTabId, onEnd) {
     return { result, over: false, receiptStatus: status, code, surfaceKey: sk, docGeneration: gen, outcome };
   };
   const pendingOut = () => out('nothing changed: navigation is pending', 'pending');
-  const isCrossSiteErr = (err) => activeFixes.includes('multiTab') && String(err?.message ?? '').startsWith('This is another website now');
+  const isCrossSiteErr = (err) => hasActiveFix('multiTab') && normalizeTokens(err?.message ?? '').slice(0, 5).join('_') === 'this_is_another_website_now';
+  const isCrossOriginStepApproved = (step) => Boolean(step && (step.__authorizedCrossOrigin === true || step.__confirmedCommit === true || step.approvedCommit === true || AUTHORIZED_CROSS_ORIGIN_STEPS.has(step)));
   const stampLook = (looked) => (looked && typeof looked === 'object' ? { ...looked, surfaceKey: curSurfaceKey(), surfaceId: curSurfaceKey(), docGeneration: curGen() } : looked);
 
   return {
@@ -352,27 +338,21 @@ export function createMultiTabWebsite(WebsiteClass, initialTabId, onEnd) {
       activeFixes = Array.isArray(fixes) ? fixes : [];
       await current.open(activeFixes);
       const tab = await syncSite(currentId);
-      if (activeFixes.includes('multiTab')) await mtEnablePanel(currentId, tab?.windowId ?? current.windowId);
+      if (hasActiveFix('multiTab')) await mtEnablePanel(currentId, tab?.windowId ?? current.windowId);
     },
     async look() {
-      try {
-        await syncSite(currentId);
-        return stampLook(await current.look());
-      } catch (err) {
-        if (isCrossSiteErr(err) && validateSafeHttpUrl((await chrome.tabs.get(currentId).catch(() => null))?.url || '').ok) {
-          await rebind(currentId, false);
-          return stampLook(await current.look());
-        }
-        throw err;
-      }
+      const looked = await current.look();
+      await syncSite(currentId);
+      return stampLook(looked);
     },
-    async act(step) {
+    async act(step, sig = null) {
+      if (sig?.aborted) return out('nothing was done: aborted', 'refused');
       if (!isSurfaceStep(step)) {
         const beforeUrl = tabUrls.get(currentId) || '';
-        try { return await current.act(step); } catch (err) {
-          if (isCrossSiteErr(err)) {
-            const v = validateSafeHttpUrl((await mtWaitReady(currentId, '', beforeUrl))?.url || '');
-            if (v.ok) {
+        try { return await current.act(step, sig); } catch (err) {
+          if (isCrossSiteErr(err) && isCrossOriginStepApproved(step) && !sig?.aborted) {
+            const v = validateSafeHttpUrl((await mtWaitReady(currentId, '', beforeUrl, sig))?.url || '');
+            if (v.ok && !sig?.aborted) {
               const rebound = await rebind(currentId, false);
               return mtCommitted(rebound) && rebound.url !== beforeUrl ? out(`the page changed: the page "${rebound.title || v.url}" is open now`, 'ok') : pendingOut();
             }
@@ -380,14 +360,15 @@ export function createMultiTabWebsite(WebsiteClass, initialTabId, onEnd) {
           throw err;
         }
       }
-      if (!activeFixes.includes('multiTab')) return out('nothing was done: multi-tab navigation is switched off', 'refused');
+      if (!hasActiveFix('multiTab')) return out('nothing was done: multi-tab navigation is switched off', 'refused');
       const [winId, op] = [current.windowId, canonicalOp(step.do)];
       if (op === 'open_tab') {
         const v = validateSafeHttpUrl(step.url ?? step.to, currentSite);
         if (!v.ok) return out(v.reason, 'refused');
+        if (sig?.aborted) return out('nothing was done: aborted', 'refused');
         await Promise.resolve(current.close()).catch(() => {});
         const created = await chrome.tabs.create({ url: v.url, ...(winId !== undefined && { windowId: winId }), active: true });
-        await mtWaitReady(created.id, v.url);
+        await mtWaitReady(created.id, v.url, '', sig);
         const tab = await rebind(created.id, true);
         return mtCommitted(tab) && validateSafeHttpUrl(tab.url).ok ? out(`the page changed: the page "${tab.title || v.url}" is open in a new tab now`, 'ok') : pendingOut();
       }
@@ -395,25 +376,28 @@ export function createMultiTabWebsite(WebsiteClass, initialTabId, onEnd) {
         const tabs = await chrome.tabs.query(winId !== undefined ? { windowId: winId } : { currentWindow: true });
         const picked = pickTargetTab(tabs, currentId, step.to ?? step.surfaceId ?? step.direction ?? step.text ?? 'next');
         if (!picked.ok) return out(picked.reason, 'refused');
+        if (sig?.aborted) return out('nothing was done: aborted', 'refused');
         await Promise.resolve(current.close()).catch(() => {});
         await chrome.tabs.update(picked.tab.id, { active: true });
-        await mtWaitReady(picked.tab.id);
+        await mtWaitReady(picked.tab.id, '', '', sig);
         const tab = await rebind(picked.tab.id, true);
         return mtCommitted(tab) ? out(`the page changed: switched to tab "${tab.title || tab.url || picked.tab.id}"`, 'ok') : pendingOut();
       }
       if (op === 'navigate') {
         const v = validateSafeHttpUrl(step.url ?? step.to, currentSite);
         if (!v.ok) return out(v.reason, 'refused');
+        if (sig?.aborted) return out('nothing was done: aborted', 'refused');
         const beforeUrl = String((await chrome.tabs.get(currentId).catch(() => null))?.url || '');
         await Promise.resolve(current.close()).catch(() => {});
         await chrome.tabs.update(currentId, { url: v.url });
-        await mtWaitReady(currentId, v.url, beforeUrl);
+        await mtWaitReady(currentId, v.url, beforeUrl, sig);
         const tab = await rebind(currentId, true);
         if (!mtCommitted(tab)) return pendingOut();
         if (tab.url === beforeUrl) return v.url !== beforeUrl ? pendingOut() : out('nothing changed', 'noop');
         return out(`the page changed: the page "${tab.title || tab.url}" is open now`, 'ok');
       }
       if (op === 'back' || op === 'forward') {
+        if (sig?.aborted) return out('nothing was done: aborted', 'refused');
         const beforeUrl = String((await chrome.tabs.get(currentId).catch(() => null))?.url || '');
         await Promise.resolve(current.close()).catch(() => {});
         const navFn = op === 'back' ? chrome.tabs.goBack : chrome.tabs.goForward;
@@ -421,9 +405,9 @@ export function createMultiTabWebsite(WebsiteClass, initialTabId, onEnd) {
         if (typeof navFn === 'function') await Promise.resolve(navFn.call(chrome.tabs, currentId)).catch(() => { moved = false; });
         else if (chrome.scripting?.executeScript) await chrome.scripting.executeScript({ target: { tabId: currentId }, func: (dir) => globalThis.history?.[dir]?.(), args: [op] }).catch(() => { moved = false; });
         else moved = false;
-        const after = await mtWaitReady(currentId, '', beforeUrl);
+        const after = await mtWaitReady(currentId, '', beforeUrl, sig);
         if (after?.url && !validateSafeHttpUrl(after.url).ok) {
-          if (beforeUrl) { await chrome.tabs.update(currentId, { url: beforeUrl }); await mtWaitReady(currentId, beforeUrl); }
+          if (beforeUrl) { await chrome.tabs.update(currentId, { url: beforeUrl }); await mtWaitReady(currentId, beforeUrl, '', sig); }
           await rebind(currentId, true);
           return out('nothing was done: cannot navigate to a non-web page in history', 'refused');
         }

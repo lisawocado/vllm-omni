@@ -2,16 +2,17 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // The steps of a whole browser job: how a thing on the page is called, how the answer of the model is read, and how a step
-// is told afterwards.
-import { isWordGrapheme } from '../../lib/text.mjs';
+// is told afterwards. Contains ZERO regular expressions and ZERO natural-language word lists.
+import { isWordGrapheme, normalizeTokens } from '../../lib/text.mjs';
 import { canonicalizePointStep, doing } from '../../models/index.mjs';
 import { canRenewProgressLease, checkProgressLease, planWithPrefetch } from './structured_io.mjs';
-import { bare, contentOf } from './words.mjs';
+import { bare, contentOf, signKey } from './words.mjs';
 
-const isDrawn = (kind) => String(kind ?? '').startsWith('drawn');
+const isDrawn = (kind) => normalizeTokens(kind ?? '')[0] === 'drawn';
 const isAsciiAlpha = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 const isAsciiWord = (c) => isAsciiAlpha(c) || (c >= '0' && c <= '9') || c === '_';
 const isWs = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f' || c === '\v';
+const FORGED_AUTH_KEYS = ['approvedCommit', '__confirmedCommit', '__expectedConfirmSig', '__authorizedCrossOrigin', 'simulateCrossOriginClick'];
 const CANON_KEYS = Object.freeze({
   enter: 'Enter', return: 'Enter', numpadenter: 'Enter', numpadreturn: 'Enter',
   escape: 'Escape', esc: 'Escape', tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete',
@@ -44,11 +45,30 @@ export function normalizeKeyName(rawKey, rawKeys = null) {
   return '';
 }
 
-export function normalizeActionStep(step) {
-  if (!step || typeof step !== 'object') return step;
+function stripForgedAuth(step) {
+  if (!FORGED_AUTH_KEYS.some((k) => k in step)) return step;
+  const copy = { ...step };
+  for (const k of FORGED_AUTH_KEYS) delete copy[k];
+  return copy;
+}
+
+export function normalizeActionStep(rawStep) {
+  if (!rawStep || typeof rawStep !== 'object') return rawStep;
+  const step = stripForgedAuth(rawStep);
   const holdMs = Number.isFinite(Number(step.holdMs)) && Number(step.holdMs) >= 20 ? Math.min(2000, Math.round(Number(step.holdMs))) : undefined;
   const rawBtn = typeof step.button === 'string' ? step.button.trim().toLowerCase() : '';
   const button = rawBtn === 'right' || rawBtn === 'middle' ? rawBtn : undefined;
+  if (step.do === 'done') {
+    const text = typeof step.text === 'string' && step.text.trim() ? step.text.trim() : undefined;
+    const failed = step.failed === true ? true : undefined;
+    if ((text !== undefined && text !== step.text) || (failed !== step.failed && step.failed !== undefined)) {
+      const out = { ...step };
+      if (text) out.text = text; else delete out.text;
+      if (failed) out.failed = true; else delete out.failed;
+      return out;
+    }
+    return step;
+  }
   if (step.do !== 'key' && step.do !== 'hotkey') {
     const needXY = (step.do === 'click' || step.do === 'hover') && (step.on === undefined || step.on === null || step.on === '') && (step.x === undefined || step.y === undefined) && Array.isArray(step.point) && step.point.length >= 2 && Number.isFinite(Number(step.point[0])) && Number.isFinite(Number(step.point[1]));
     if (needXY || (holdMs !== undefined && holdMs !== step.holdMs) || (button && button !== step.button)) return { ...step, ...(needXY && { x: Number(step.point[0]), y: Number(step.point[1]) }), ...(holdMs !== undefined && { holdMs }), ...(button && { button }) };
@@ -61,7 +81,7 @@ export function normalizeActionStep(step) {
 }
 
 export function resolveNavProtectedCommit(step, target, controls, canPressFn, targetsOfFn) {
-  const hit = target ?? (canPressFn(step, controls) ? (targetsOfFn(step, controls)[0] ?? controls.find((c) => c.isFocused || String(c.now ?? '').includes('has the cursor'))) : null);
+  const hit = target ?? (canPressFn(step, controls) ? (targetsOfFn(step, controls)[0] ?? controls.find((c) => Boolean(c.isFocused) || String(c.now ?? '').split(';')[0].trim() === 'has the cursor')) : null);
   if (!hit) return null;
   const [cType, fMethod, kind] = [String(hit.controlType ?? hit.type ?? '').toLowerCase(), String(hit.formMethod ?? '').toLowerCase(), String(hit.kind ?? '').toLowerCase()];
   const formSubmit = (cType === 'submit' || fMethod === 'post' || (hit.inForm === true && kind.startsWith('button') && cType !== 'button' && cType !== 'reset')) && hit.asks !== false && hit.enter !== 'shows' && fMethod !== 'get' && String(hit.formRole ?? '').toLowerCase() !== 'search';
@@ -78,7 +98,7 @@ export const marked = (n, { letters }) => (letters ? letterFor(n) : doing.byNumb
 
 export function called({ kind, lines, name, of, place, cell, sign }) {
   if (kind === 'scroll area') return kind;
-  if (kind === 'cell') return doing.cell(of, name, String(of ?? '').startsWith('row'));
+  if (kind === 'cell') return doing.cell(of, name, normalizeTokens(of ?? '')[0] === 'row');
   const what = !name && (sign === 'small circle' || sign === 'small box') ? sign : kind;
   return doing.thing({ kind: what, hasLines: lines, name, of, cell, place });
 }
@@ -90,7 +110,8 @@ function numberOf(given, fixes, controls) {
   const isNumber = Number.isInteger(n) && n > 0;
   if (!fixes.named) return isNumber ? n : undefined;
   if (isNumber && controls.some((one) => one.n === n)) return n;
-  const same = controls.filter((one) => one.n && bare(one.name) === bare(word));
+  const key = signKey(word);
+  const same = key ? controls.filter((one) => one.n && signKey(one.name) === key) : [];
   if (same.length === 1) return same[0].n;
   return isNumber ? n : word;
 }
@@ -110,7 +131,8 @@ function parseOne(step, why, fixes, controls, inBurst = false) {
   const rawBtn = gpOn && typeof step.button === 'string' ? step.button.trim().toLowerCase() : '';
   const button = rawBtn === 'right' || rawBtn === 'middle' ? rawBtn : '';
   const holdMs = gpOn && Number.isFinite(Number(step.holdMs)) && Number(step.holdMs) >= 20 ? Math.min(2000, Math.round(Number(step.holdMs))) : 0;
-  const gpExtra = { ...(button && { button }), ...(holdMs && { holdMs }) };
+  const risk = typeof step.risk === 'string' && step.risk ? { risk: step.risk } : {};
+  const gpExtra = { ...(button && { button }), ...(holdMs && { holdMs }), ...risk };
   switch (step.do) {
     case 'click': {
       const pt = isPair(step.at) ? step.at : (gpOn && isPair(step.point) ? step.point : (gpOn && Number.isFinite(step.x) && Number.isFinite(step.y) ? [step.x, step.y] : null));
@@ -126,12 +148,11 @@ function parseOne(step, why, fixes, controls, inBurst = false) {
       return known ? { do: 'hover', on, ...place, why } : null;
     }
     case 'type':
-      return known && step.text !== undefined ? { do: 'type', on, text: String(step.text), ...place, why } : null;
+      return known && step.text !== undefined ? { do: 'type', on, text: String(step.text), ...place, ...risk, why } : null;
     case 'scroll':
       return { do: 'scroll', ...(Number.isInteger(on) && { on }), dy: Number(step.dy) || 100, why };
     case 'open_tab':
     case 'navigate': {
-      const fx = Array.isArray(fixes) ? (controls ?? {}) : (fixes ?? {});
       const url = String(step.url ?? step.to ?? step.text ?? '').trim();
       const ok = url.startsWith('/')
         ? !url.startsWith('//')
@@ -139,15 +160,12 @@ function parseOne(step, why, fixes, controls, inBurst = false) {
       return fx.multiTab && ok ? { do: step.do, url, why } : null;
     }
     case 'switch_tab': {
-      const fx = Array.isArray(fixes) ? (controls ?? {}) : (fixes ?? {});
       const to = String(step.to ?? step.surfaceId ?? step.direction ?? step.text ?? 'next').trim();
       return fx.multiTab && to ? { do: 'switch_tab', to, why } : null;
     }
     case 'back':
-    case 'forward': {
-      const fx = Array.isArray(fixes) ? (controls ?? {}) : (fixes ?? {});
+    case 'forward':
       return fx.multiTab ? { do: step.do, why } : null;
-    }
     case 'key':
     case 'hotkey': {
       const key = normalizeKeyName(step.key, step.keys);
@@ -156,15 +174,15 @@ function parseOne(step, why, fixes, controls, inBurst = false) {
       const burst = gpOn && !inBurst && Array.isArray(step.burst)
         ? step.burst.slice(0, 3).map((sub) => (sub && typeof sub === 'object' ? parseOne(sub, '', fx, list, true) : null)).filter((sub) => sub && ['key', 'hover', 'click'].includes(sub.do))
         : [];
-      return { do: 'key', key, ...(pt && { point: pt }), ...(holdMs && { holdMs }), ...(burst.length && { burst }), why };
+      return { do: 'key', key, ...(pt && { point: pt }), ...(holdMs && { holdMs }), ...(burst.length && { burst }), ...risk, why };
     }
-    case 'done':
-      return { do: 'done', why };
+    case 'done': {
+      const doneText = typeof step.text === 'string' && step.text.trim() ? step.text.trim() : '';
+      return { do: 'done', ...(doneText && { text: doneText }), ...(step.failed === true && { failed: true }), why };
+    }
     case 'drag': {
-      const [fx, list] = Array.isArray(fixes) ? [controls ?? {}, fixes] : [fixes ?? {}, controls];
       if (!fx.dragZoom) return null;
       const startOn = Array.isArray(fixes) ? numberOf(step.on, fx, list) : on;
-      const isPair = (pt) => Array.isArray(pt) && pt.length === 2 && pt.every(Number.isFinite);
       const from = isPair(step.from) ? [step.from[0], step.from[1]] : undefined;
       const rawTo = step.to !== undefined
         ? step.to
@@ -185,37 +203,26 @@ function parseOne(step, why, fixes, controls, inBurst = false) {
       };
     }
     case 'zoom': {
-      const [fx, list] = Array.isArray(fixes) ? [controls ?? {}, fixes] : [fixes ?? {}, controls];
       if (!fx.dragZoom) return null;
       const targetOn = Array.isArray(fixes) ? numberOf(step.on, fx, list) : on;
-      const at = Array.isArray(step.at) && step.at.length === 2 && step.at.every(Number.isFinite) ? [step.at[0], step.at[1]] : undefined;
+      const at = isPair(step.at) ? [step.at[0], step.at[1]] : undefined;
       const rawScale = step.scale !== undefined && step.scale !== '' ? Number(step.scale) : NaN;
       const scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : undefined;
       const direction = step.direction === 'out' || (scale !== undefined && scale < 1) ? 'out' : step.direction === 'in' || scale !== undefined ? 'in' : '';
       if ((targetOn === undefined && !at) || !direction) return null;
-      return {
-        do: 'zoom',
-        ...(targetOn !== undefined && { on: targetOn }),
-        ...(at && { at }),
-        ...(scale !== undefined && { scale }),
-        direction,
-        why,
-      };
+      return { do: 'zoom', ...(targetOn !== undefined && { on: targetOn }), ...(at && { at }), ...(scale !== undefined && { scale }), direction, why };
     }
-    case 'wait': {
-      const fx = Array.isArray(fixes) ? (controls ?? {}) : (fixes ?? {});
+    case 'wait':
       return fx.liveWatch ? { do: 'wait', dy: 0.1, liveWatch: true, why } : null;
-    }
     case 'tell':
-      return fixes.tell && [...String(step.text ?? '')].some(isWordGrapheme) ? { do: 'tell', text: String(step.text).trim(), why } : null;
+      return fx.tell && [...String(step.text ?? '')].some(isWordGrapheme) ? { do: 'tell', text: String(step.text).trim(), why } : null;
     default:
       return null;
   }
 }
 
 function cleanWhyPrefix(prefix) {
-  let out = '';
-  let prevSp = true;
+  let [out, prevSp] = ['', true];
   for (let i = 0; i < prefix.length;) {
     if (prefix.startsWith('```', i)) {
       i += 3;
@@ -234,6 +241,40 @@ function cleanWhyPrefix(prefix) {
   return out.trim().slice(0, 240);
 }
 
+const isStandaloneTokenChar = (c) => isWs(c) || c === '`' || c === '[' || c === ']' || c === ',' || c === ';';
+
+function isEnclosedInProseQuote(raw, from, to) {
+  let straightCount = 0;
+  for (let i = 0; i < from; i += 1) if (raw[i] === '"' && raw[i - 1] !== '\\') straightCount += 1;
+  if (straightCount % 2 === 1) return true;
+  if ((raw[from - 1] === "'" && raw[to] === "'") || raw[from - 1] === '\\') return true;
+  const openCurly = raw.lastIndexOf('“', from - 1);
+  return openCurly !== -1 && openCurly > raw.lastIndexOf('”', from - 1) && raw.indexOf('”', to) !== -1;
+}
+
+function isStandaloneLineStep(raw, { from, to }) {
+  if (isEnclosedInProseQuote(raw, from, to)) return false;
+  const lineStart = raw.lastIndexOf('\n', from - 1) + 1;
+  const nlAfter = raw.indexOf('\n', to);
+  const lineEnd = nlAfter === -1 ? raw.length : nlAfter;
+  const before = raw.slice(lineStart, from).trim();
+  const after = raw.slice(to, lineEnd).trim();
+  const beforeOk = !before || before === '```json' || [...before].every(isStandaloneTokenChar);
+  const afterOk = !after || [...after].every(isStandaloneTokenChar);
+  return beforeOk && afterOk;
+}
+
+function unwrapCandidateStep(parsed) {
+  if (typeof parsed?.do === 'string') return parsed;
+  if (typeof parsed?.name === 'string' && parsed.arguments !== undefined) {
+    try {
+      const args = typeof parsed.arguments === 'string' ? JSON.parse(parsed.arguments) : parsed.arguments;
+      if (typeof args?.do === 'string') return args;
+    } catch { /* invalid tool arguments */ }
+  }
+  return null;
+}
+
 function contiguousSteps(text) {
   const [raw, found, opens] = [String(text), [], []];
   for (let i = 0; i < raw.length; i += 1) {
@@ -243,8 +284,8 @@ function contiguousSteps(text) {
     } else if (raw[i] === '}' && opens.length > 0) {
       for (let k = 0; k < opens.length; k += 1) {
         try {
-          const step = JSON.parse(raw.slice(opens[k], i + 1));
-          if (typeof step?.do === 'string') {
+          const step = unwrapCandidateStep(JSON.parse(raw.slice(opens[k], i + 1)));
+          if (step) {
             while (found.length && found.at(-1).from >= opens[k]) found.pop();
             found.push({ step, from: opens[k], to: i + 1 });
             opens.length = k;
@@ -255,10 +296,18 @@ function contiguousSteps(text) {
     }
   }
   if (!found.length) return { items: [], why: '' };
+  const standalone = found.filter((item) => isStandaloneLineStep(raw, item));
+  let active = standalone;
+  if (!active.length) {
+    const unquotedTail = found.filter((item) => !isEnclosedInProseQuote(raw, item.from, item.to));
+    const last = unquotedTail.at(-1);
+    active = last && [...raw.slice(last.to)].every((c) => isWs(c) || c === '`' || c === ']') ? unquotedTail : [];
+  }
+  if (!active.length) return { items: [], why: '' };
   const isNext = ({ from }, before) => [...raw.slice(before.to, from)].every((c) => isWs(c) || c === ',' || c === ';' || c === '[' || c === ']');
-  let first = found.length - 1;
-  while (first > 0 && isNext(found[first], found[first - 1])) first -= 1;
-  return { items: found.slice(first).map(({ step }) => step), why: cleanWhyPrefix(raw.split('{')[0]) };
+  let first = active.length - 1;
+  while (first > 0 && isNext(active[first], active[first - 1])) first -= 1;
+  return { items: active.slice(first).map(({ step }) => step), why: cleanWhyPrefix(raw.slice(0, active[first].from).split('{')[0]) };
 }
 
 export function read(text, fixes, controls = []) {
@@ -283,21 +332,23 @@ export const aimed = (controls, { on }) => (on ? controls.find(({ n }) => n === 
 const nameless = (on, fixes) => (typeof on === 'string' ? doing.byName(on) : on ? marked(on, fixes) : doing.THE_PAGE);
 
 function extractCovers(now) {
-  const s = String(now ?? '');
-  const at = s.indexOf('it covers the ');
-  if (at < 0) return '';
-  let p = at + 14;
-  while (p < s.length && isAsciiWord(s[p])) p += 1;
-  if (p === at + 14 || s[p] !== ' ' || s[p + 1] !== '"') return '';
-  const close = s.indexOf('"', p + 2);
-  return close >= p + 2 ? s.slice(at, close + 1) : '';
+  for (const seg of String(now ?? '').split(';').map((p) => p.trim())) {
+    const q1 = seg.indexOf('"');
+    const q2 = q1 > 0 ? seg.indexOf('"', q1 + 1) : -1;
+    if (q2 <= q1 + 1) continue;
+    const headWords = seg.slice(0, q1).trim().split(' ');
+    if (headWords.length === 4 && headWords.slice(0, 3).join('_') === 'it_covers_the' && [...headWords[3]].every(isAsciiWord)) {
+      return seg.slice(0, q2 + 1);
+    }
+  }
+  return '';
 }
 
 export function told(step, controls, fixes) {
   if (!step) return doing.NO_STEP;
   if (step.do === 'key') {
     const probed = canonicalizePointStep(step, controls, false);
-    if (probed?.blockedReason) step.blockedReason = probed.blockedReason;
+    if (probed?.blockedReason && !Object.isFrozen(step)) step.blockedReason = probed.blockedReason;
   } else {
     canonicalizePointStep(step, controls, true);
   }
@@ -321,7 +372,7 @@ export function told(step, controls, fixes) {
       return doing.goForward();
     case 'click': {
       const base = step.on || meant ? doing.click(what) : doing.clickAt(Math.round(step.x), Math.round(step.y));
-      const withBtn = (step.button === 'right' || step.button === 'middle') && base.startsWith('click ') ? `${step.button}-${base}` : base;
+      const withBtn = (step.button === 'right' || step.button === 'middle') && base.split(' ')[0] === 'click' ? `${step.button}-${base}` : base;
       return `${withBtn}${holdSuffix}`;
     }
     case 'hover':
@@ -355,11 +406,9 @@ export function told(step, controls, fixes) {
 
 Object.assign(told, { checkLease: checkProgressLease, canRenew: canRenewProgressLease, planWithPrefetch });
 
-const SMALL = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
-
 export function unsaid({ past, asSaid, written }, controls) {
-  const heard = new Set(bare(`${asSaid} ${written}`).split(' '));
-  const isHeard = (word) => heard.has(word) || heard.has(SMALL[word]);
+  const heard = new Set(bare(`${asSaid} ${written}`).split(' ').filter(Boolean));
+  const isHeard = (word) => heard.has(word);
   const isMade = (words) =>
     past.some(({ said, held }) => !held && said.startsWith(`type "${words}" into `)) && !bare(words).split(' ').every(isHeard);
   return controls

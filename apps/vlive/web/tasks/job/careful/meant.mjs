@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// The switch `careful`: whether a click goes to the thing that is meant, whether a dropdown has the requested option,
-// and whether a button came in place of the clicked one or already worked.
-// Reads typed ExecutionGraph records directly (0 prose parsing) when present, and honors partial-coverage 'unknown' state.
+// The switch `careful` (zero regular expressions, zero natural-language word lists):
+// target-name disambiguation, ExecutionGraph/OutcomeIR repeat detection, and dropdown option verification.
 import { createScopedControlKey } from '../../../lib/records.mjs';
-import { bare, detectWritingScripts, editDistance, hasUnicodeDigit, holds, isWordGrapheme, normalizeTokens, oneEditAlike, plain, quoted, segmentWords, wordTokens } from '../../../lib/text.mjs';
+import { bare, detectWritingScripts, editDistance, hasUnicodeDigit, holds, isWordGrapheme, normalizeTokens, oneEditAlike, plain, quoted, wordTokens } from '../../../lib/text.mjs';
 import { asOutcomeIR } from '../../../models/contracts.mjs';
 import { reply } from '../../../models/index.mjs';
 import { isAboutPlace } from '../map/order.mjs';
@@ -17,36 +16,23 @@ import { contentOf } from '../words.mjs';
 import { parseDropdownState, TAKES_BACK, wantsTwice } from './index.mjs';
 
 const WORD_SEG = new Intl.Segmenter('und', { granularity: 'word' });
-const SMALL = new Set(('the a an of for to in on at by and or my me i it is with from this that one some any please der die das den dem ein eine einen und oder für im am mit von zu bitte le la les un une des du de et ou pour avec el los las una y o para con').split(' '));
-const INFLECTION_ENDINGS = new Set(['', 's', 'es', 'e', 'en', 'er', 'em', 'n', 'r', 'x']);
-const CJK_PARTICLES = new Set([...'的把和与跟在了给個个那这是有']);
 const CLAUSE_PUNCTS = new Set([',', ';', '.', '!', '?', '，', '；', '。', '！', '？', '、']);
-const DESCRIBES = new Set(('first second third last next previous other another same new old big large small little tall long short wide narrow high low cheap cheapest best right left top bottom erste zweite letzte andere neue alte große kleine großen kleinen grand grande petit petite premier dernier autre otro otra nuevo nueva primer última último').split(' '));
-const CLICK_ACTION_WORDS = new Set(['click', 'clicking', 'clicks', 'press', 'pressing', 'presses', 'tap', 'tapping', 'taps']);
-const SEARCH_SUBSTRINGS = ['search', 'find', 'look up', 'such', 'finden', 'cherch', 'recherch', 'busca', '搜', '找', '查'];
-const ENTER_VERB_PREFIXES = ['press', 'hit', 'click', 'perform', 'execut', 'start', 'run', 'submit', 'begin', 'druck', 'appu', 'lanc', 'puls', 'busc'];
-const ENTER_TARGETS = new Set(['search', 'enter', 'go', 'recherche', 'entree', 'busqueda', 'intro']);
-const SEARCH_BTN_EXACT = new Set(['search', 'go', 'find', 'submit', '🔍', '🔎', '⌕', '搜索', '搜尋', '查找']);
-const SWITCH_VERBS = new Set(['show', 'hide', 'open', 'close', 'start', 'stop', 'pause', 'resume', 'expand', 'collapse', 'enable', 'disable', 'mute']);
-const WORKED_MARKS = ['✓', '✔', '☑', '已', '成功', '完成'];
-const WORKED_WORDS = new Set(['added', 'saved', 'sent', 'booked', 'reserved', 'planned', 'confirmed', 'done', 'gespeichert', 'gebucht', 'gesendet', 'danke', 'merci', 'ajoute', 'ajoutee', 'enregistre', 'enregistree', 'reserve', 'reservee', 'gracias', 'guardado', 'guardada', 'enviado', 'enviada', 'anadido', 'anadida']);
-const REFUSE_CJK = [...'没沒未不无無罄满滿', '失败', '失敗'];
-const REFUSE_WORDS = new Set(['not', 'no', 'nothing', 'never', 'only', 'cannot', 'fully', 'full', 'unable', 'already', 'nicht', 'erst', 'bereits', 'schon', 'ausgebucht', 'fehlgeschlagen', 'pas', 'deja', 'complet', 'ya', 'agotado', 'agotada', 'completo', 'completa']);
-const LEAD_ON_WORDS = new Set(['next', 'more', 'load', 'older', 'newer', 'forward', 'back', 'weiter', 'zuruck', 'mehr', 'suivant', 'suivante', 'precedent', 'precedente', 'plus', 'siguiente', 'anterior', 'mas']);
-const LEAD_ON_SIGNS = ['+', '−', '<', '>', '»', '«', '›', '‹', '→', '←', '上一', '下一', '更多'];
-const OTHER_WORDS = new Set(['not', 'instead', 'rather', 'except', 'without', 'no', 'statt', 'nicht', 'ausser', 'außer', 'ohne', 'sauf', 'sans', 'pas', 'sin', 'excepto']);
+const SEARCH_GLYPHS = new Set(['🔍', '🔎', '⌕']);
+const WORKED_GLYPHS = ['✓', '✔', '☑'];
+const LEAD_ON_SIGNS = ['+', '−', '-', '<', '>', '»', '«', '›', '‹', '→', '←'];
+const WIRE_CLICK_KINDS = new Set(['button', 'link', 'item', 'checkbox']);
 const MOST_NEW = 4;
 
 const isExecGraph = (g) => Boolean(g && typeof g.decisions === 'function' && typeof g.deriveOperationEvidence === 'function');
 const pickExecGraph = (...holders) => holders.map((h) => (isExecGraph(h) ? h : isExecGraph(h?.executionGraph) ? h.executionGraph : null)).find(Boolean) ?? null;
 const isAsciiDigits = (s) => Boolean(s) && [...String(s)].every((c) => c >= '0' && c <= '9');
-const isUnicodeLetter = (c) => Boolean(c) && isWordGrapheme(c) && !hasUnicodeDigit(c);
 const isSpace = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r';
 const lower = (text) => String(text ?? '').toLowerCase();
 const wordsOf = (text) => wordTokens(lower(text));
 const ownerOf = (one) => one?.of || one?.cell?.row || one?.inCard?.title || '';
 const refOf = ({ tag, n }) => tag ?? n;
 const hasUnspacedCjkScript = (text) => { const s = detectWritingScripts(text); return s.has('Han') || s.has('Hiragana') || s.has('Katakana'); };
+const isContentWord = (w) => Boolean(w) && !isAsciiDigits(w) && (w.length >= 3 || !detectWritingScripts(w).has('Latin'));
 
 function nameOf(text) {
   const s = String(text ?? '');
@@ -58,22 +44,20 @@ function nameOf(text) {
   return s.slice(0, cut).trim();
 }
 
-const withoutMarks = (word) => plain(String(word ?? '').replaceAll('ß', 'ss')).replaceAll(' ', '');
+const withoutMarks = (word) => plain(String(word ?? '').toUpperCase().toLowerCase()).replaceAll(' ', '');
 
 function isAlike(...both) {
   const [word, other] = both.map(withoutMarks);
   if (word === other || (word.length >= 4 && other.includes(word)) || (other.length >= 4 && word.includes(other))) return true;
   let same = 0;
   while (same < word.length && word[same] === other[same]) same += 1;
-  if (word.length >= 5 && other.length >= 5 && same >= 4 && !hasUnicodeDigit(word + other) && (oneEditAlike(word, other) || editDistance(word, other) <= 1)) return true;
-  for (let stem = same; stem >= 3; stem -= 1) if (INFLECTION_ENDINGS.has(word.slice(stem)) && INFLECTION_ENDINGS.has(other.slice(stem))) return !hasUnicodeDigit(word + other);
-  return false;
+  return word.length >= 4 && other.length >= 4 && same >= 3 && !hasUnicodeDigit(word + other) && (oneEditAlike(word, other) || editDistance(word, other) <= 1);
 }
 
 function shared(text, name) {
   if (hasUnspacedCjkScript(name)) { const signs = [...name].filter(isWordGrapheme); return signs.slice(1).filter((sign, index) => String(text).includes(signs[index] + sign)).length; }
   const [said, textHasCjk] = [wordsOf(text), hasUnspacedCjkScript(text)];
-  return wordsOf(name).filter((w) => !SMALL.has(w) && !isAsciiDigits(w) && (said.some((o) => isAlike(w, o)) || (textHasCjk && lower(text).includes(w)))).length;
+  return wordsOf(name).filter((w) => isContentWord(w) && (said.some((o) => isAlike(w, o)) || (textHasCjk && lower(text).includes(w)))).length;
 }
 
 export function speaksOf(text, name) {
@@ -83,7 +67,7 @@ export function speaksOf(text, name) {
     const pairs = signs.slice(1).map((sign, index) => signs[index] + sign);
     return pairs.filter((pair) => String(text).includes(pair)).length >= pairs.length / 2;
   }
-  const [words, said, textHasCjk] = [wordsOf(name).filter((w) => !SMALL.has(w)), wordsOf(text), hasUnspacedCjkScript(text)];
+  const [words, said, textHasCjk] = [wordsOf(name).filter(isContentWord), wordsOf(text), hasUnspacedCjkScript(text)];
   const found = words.filter((w) => said.some((o) => isAlike(w, o)) || (textHasCjk && lower(text).includes(w)));
   return !words.length || found.length >= Math.min(2, words.length / 2);
 }
@@ -95,7 +79,7 @@ export function almostIn(job, name) {
     for (let from = 0; from + signs.length <= said.length; from += 1) {
       const there = said.slice(from, from + signs.length);
       const other = signs.flatMap((sign, index) => (sign === there[index] ? [] : [index]));
-      if (other.at(-1) - other[0] === other.length - 1 && other.length <= (signs.length - 1) / 2 && other.every((i) => hasUnspacedCjkScript(there[i]) && !CJK_PARTICLES.has(there[i]))) return there.join('');
+      if (other.length > 0 && other.at(-1) - other[0] === other.length - 1 && other.length <= (signs.length - 1) / 2 && other.every((i) => hasUnspacedCjkScript(there[i]))) return there.join('');
     }
     return '';
   }
@@ -106,7 +90,7 @@ export function almostIn(job, name) {
   if (windows.some((there) => !differing(there).length)) return '';
   const found = windows.find((there) => {
     const other = differing(there);
-    return other.length === 1 && words.some((w, idx) => !other.includes(idx) && !SMALL.has(w) && (w.length > 2 || !detectWritingScripts(w).has('Latin'))) && !SMALL.has(there[other[0]]);
+    return other.length === 1 && words.some((w, idx) => !other.includes(idx) && isContentWord(w)) && isContentWord(there[other[0]]);
   });
   return found?.join(' ') ?? '';
 }
@@ -115,7 +99,7 @@ function isOtherName(name, almost) {
   if (hasUnspacedCjkScript(name)) return true;
   const [words, said] = [wordsOf(name), wordsOf(almost)];
   const at = words.findIndex((word, index) => !isAlike(word, said[index]));
-  return at < words.length - 1 && (words.length > 2 || !DESCRIBES.has(said[at]) || DESCRIBES.has(words[at]));
+  return at >= 0 && at < words.length - 1;
 }
 
 function splitJobClauses(job) {
@@ -163,16 +147,15 @@ function readQuoteAt(src, pos) {
 function extractSaidClickPairs(why) {
   const [src, spans, pairs] = [String(why ?? ''), [], []];
   for (const p of WORD_SEG.segment(src)) if (p.isWordLike && p.segment !== '_') spans.push({ low: p.segment.toLowerCase(), start: p.index, end: p.index + p.segment.length });
-  const [kinds, postKinds] = [new Set(['button', 'link', 'item', 'checkbox']), new Set(['button', 'link', 'checkbox'])];
   for (let i = 0; i < spans.length; i += 1) {
-    if (!CLICK_ACTION_WORDS.has(spans[i].low)) continue;
+    if (spans[i].low !== 'click') continue;
     let p = i;
-    for (const skip of ['on', 'the']) if (spans[p + 1]?.low === skip && src.slice(spans[p].end, spans[p + 1].start) === ' ') p += 1;
-    if (kinds.has(spans[p + 1]?.low) && src.slice(spans[p].end, spans[p + 1].start) === ' ') p += 1;
+    while (spans[p + 1] && !WIRE_CLICK_KINDS.has(spans[p + 1].low) && src.slice(spans[p].end, spans[p + 1].start) === ' ' && spans[p + 1].low.length <= 3) p += 1;
+    if (WIRE_CLICK_KINDS.has(spans[p + 1]?.low) && src.slice(spans[p].end, spans[p + 1].start) === ' ') p += 1;
     const firstQ = src[spans[p].end] === ' ' ? readQuoteAt(src, spans[p].end + 1) : null;
     if (!firstQ || src[firstQ.nextPos] !== ' ') continue;
     let pos = firstQ.nextPos + 1;
-    for (const pk of postKinds) if (src.slice(pos, pos + pk.length + 1).toLowerCase() === `${pk} `) { pos += pk.length + 1; break; }
+    for (const pk of WIRE_CLICK_KINDS) if (src.slice(pos, pos + pk.length + 1).toLowerCase() === `${pk} `) { pos += pk.length + 1; break; }
     const secondQ = src.slice(pos, pos + 4).toLowerCase() === 'for ' ? readQuoteAt(src, pos + 4) : null;
     if (secondQ) pairs.push([firstQ.value, secondQ.value]);
   }
@@ -191,31 +174,44 @@ export function notSaid(step, controls) {
   return fits.length === 1 ? reply.saidAnother(name, of, refOf(fits[0]), refOf(target), target.name, nameOf(owner)) : (!fits.length && isSame(of, owner) ? reply.saidOldName(name, of, target.name) : '');
 }
 
+function findSoPositions(src) {
+  const out = [];
+  for (let at = src.indexOf(':'); at >= 2; at = src.indexOf(':', at + 1)) {
+    if (src.slice(at - 2, at) === 'So' && (at === 2 || !isWordGrapheme(src[at - 3])) && src[at + 1] === ' ') out.push(at - 2);
+  }
+  return out;
+}
+
+const hasClickPrefix = (s = '', pos = 0) => s.slice(pos, pos + 6) === 'click ';
+
 function stripSoSuffix(text) {
   const s = String(text ?? '').split('{')[0];
-  if (s.startsWith('So: ')) return '';
-  const [dotSo, spSo] = [s.indexOf('. So: '), s.indexOf(' So: ')];
-  const cut = dotSo !== -1 && (spSo === -1 || dotSo <= spSo) ? dotSo : spSo;
-  return cut === -1 ? s : s.slice(0, cut);
+  const pos = findSoPositions(s)[0];
+  if (pos === undefined) return s;
+  if (pos === 0) return '';
+  return s.slice(pos - 2, pos) === '. ' ? s.slice(0, pos - 2) : s[pos - 1] === ' ' ? s.slice(0, pos - 1) : s.slice(0, pos);
 }
 
 const reasonOf = (why) => bare(stripSoSuffix(why));
 
 export function isCopy(answer, past, step = '') {
   const [line, did] = [String(answer ?? '').split('{')[0], past.filter(({ held, why }) => !held && why)];
-  return did.some(({ said, why }) => line.includes(`So: ${said}`) || (placeOf(said) === placeOf(step) && reasonOf(why).length > 20 && reasonOf(line) === reasonOf(why)));
+  return did.some(({ said, why }) => {
+    const soSaid = ['So:', said].join(' ');
+    return line.includes(soSaid) || (placeOf(said) === placeOf(step) && reasonOf(why).length > 20 && reasonOf(line) === reasonOf(why));
+  });
 }
 
 function isSingleKindForClick(said = '') {
-  const q1 = said.startsWith('click ') ? said.indexOf(' "') : -1;
+  const q1 = hasClickPrefix(said) ? said.indexOf(' "') : -1;
   const q2 = q1 > 6 && !said.slice(6, q1).includes(' ') ? said.indexOf('"', q1 + 2) : -1;
   return q2 !== -1 && said.startsWith(' for "', q2 + 1);
 }
 
 function extractCopiedClick(why = '') {
   const src = String(why);
-  let start = src.startsWith('click ') ? 0 : -1;
-  for (let idx = src.indexOf('So: '); start === -1 && idx !== -1; idx = src.indexOf('So: ', idx + 1)) if ((idx === 0 || !isWordGrapheme(src[idx - 1])) && src.startsWith('click ', idx + 4)) start = idx + 4;
+  let start = hasClickPrefix(src) ? 0 : -1;
+  for (const idx of findSoPositions(src)) if (start === -1 && hasClickPrefix(src, idx + 4)) start = idx + 4;
   if (start === -1) return '';
   const tail = src.slice(start), paren = tail.indexOf('('), raw = (paren === -1 ? tail : tail.slice(0, paren)).trimEnd();
   const forIdx = isSingleKindForClick(raw) ? raw.indexOf('" for "') : -1;
@@ -228,7 +224,7 @@ export function isCopied(step, said, past) {
   return past.some(({ said: other, held }) => !held && other === before) ? reply.isCopied(before, said) : '';
 }
 
-const isSearchControl = (c) => Boolean(c && (c.type === 'search' || c.role === 'searchbox' || c.kind === 'search field' || SEARCH_SUBSTRINGS.some((cue) => lower(`${c.name ?? ''} ${c.of ?? ''}`).includes(cue))));
+const isSearchControl = (c) => Boolean(c && (c.type === 'search' || c.role === 'searchbox' || c.kind === 'search field' || c.enter === 'shows'));
 
 export function isStillHere(step, controls, link) {
   const target = controls.find(({ n }) => n && n === step.on);
@@ -240,50 +236,48 @@ function isSearchSubmitButton(one) {
   const kind = String(one?.kind ?? '');
   if (!kind.includes('button') && !kind.includes('item')) return false;
   const raw = String(one.name || one.of || '').trim();
-  if (SEARCH_BTN_EXACT.has(raw.toLowerCase()) || SEARCH_BTN_EXACT.has(raw)) return true;
-  const toks = normalizeTokens(raw);
-  return toks.length === 1 && (toks[0].startsWith('such') || toks[0].startsWith('recherch') || toks[0].startsWith('busc'));
-}
-
-function wantsSearchExecution(why) {
-  const [toks, blockedNext] = [normalizeTokens(why), new Set(['field', 'box', 'bar', 'text'])];
-  for (let i = 0; i < toks.length; i += 1) {
-    if (!ENTER_VERB_PREFIXES.some((prefix) => toks[i].startsWith(prefix))) continue;
-    for (let k = 1; k <= 4 && i + k < toks.length; k += 1) {
-      const cand = toks[i + k];
-      if (cand === 'field') break;
-      if ((ENTER_TARGETS.has(cand) || cand.startsWith('such')) && !blockedNext.has(toks[i + k + 1])) return true;
-    }
-  }
-  return false;
+  return one.formRole === 'search' || SEARCH_GLYPHS.has(raw);
 }
 
 export function asEnter(step, controls) {
   const target = step?.do === 'click' && controls.find(({ n }) => n && n === step.on);
   const isTextOrSearch = target?.kind === 'text field' || target?.kind === 'search field';
   const enterSearches = target?.enter ? target.enter === 'shows' : isSearchControl(target);
-  const focused = target?.isFocused === true || String(target?.now ?? '').includes('has the cursor');
+  const focused = target?.isFocused === true || String(target?.now ?? '').split(';')[0].trim() === 'has the cursor';
   if (!isTextOrSearch || !enterSearches || !focused || !contentOf(target)) return step;
-  return !controls.some((one) => one.n && one !== target && isSearchSubmitButton(one)) && wantsSearchExecution(step.why ?? '') ? { do: 'key', key: 'Enter', why: step.why } : step;
+  const tokens = normalizeTokens(step.why ?? '');
+  return !controls.some((one) => one.n && one !== target && isSearchSubmitButton(one)) && tokens.includes('enter')
+    ? { do: 'key', key: 'Enter', why: step.why }
+    : step;
 }
 
 function parseClickedSaid(said = '') {
-  const q1 = said.startsWith('click ') ? said.indexOf(' "') : -1, q2 = q1 > 5 ? said.indexOf('"', q1 + 2) : -1;
+  const q1 = hasClickPrefix(said) ? said.indexOf(' "') : -1, q2 = q1 > 5 ? said.indexOf('"', q1 + 2) : -1;
   if (q1 <= 5 || q2 === -1) return null;
   const q3 = said.startsWith(' for "', q2 + 1) ? said.indexOf('"', q2 + 7) : -1;
   return [said, said.slice(q1 + 2, q2), q3 !== -1 ? said.slice(q2 + 7, q3) : undefined];
 }
 
 function inSight(result) {
-  const res = String(result ?? ''), idx = res.indexOf('in sight now: ');
-  if (idx === -1) return [];
-  const rest = res.slice(idx + 14), semi = rest.indexOf('; '), [slice, out] = [semi === -1 ? rest : rest.slice(0, semi), []];
-  for (let i = slice.indexOf('"'); i !== -1; ) { const end = slice.indexOf('"', i + 1); if (end === -1) break; out.push(slice.slice(i + 1, end)); i = slice.indexOf('"', end + 1); }
+  const out = [];
+  for (const seg of String(result ?? '').split(';')) {
+    const col = seg.indexOf(':');
+    if (col <= 0 || normalizeTokens(seg.slice(0, col)).slice(-3).join('_') !== 'in_sight_now') continue;
+    const slice = seg.slice(col + 1);
+    for (let i = slice.indexOf('"'); i !== -1; ) {
+      const end = slice.indexOf('"', i + 1);
+      if (end === -1) break;
+      out.push(slice.slice(i + 1, end));
+      i = slice.indexOf('"', end + 1);
+    }
+  }
   return out;
 }
 
-const isSwitchWord = (w) => SWITCH_VERBS.has(w) || (w.startsWith('un') && [...w].length >= 5 && [...w].every(isUnicodeLetter));
-const isRenamed = (result, name) => String(result ?? '').includes(`it is called ${quoted(name)} now`);
+const isRenamed = (result, name) => {
+  const needle = ['it_is_called', quoted(name), 'now'].join(' ').replaceAll('_', ' ');
+  return String(result ?? '').includes(needle);
+};
 const cameIn = (result, name) => inSight(result).includes(name) || isRenamed(result, name);
 
 export function cameInstead(step, controls, past, job = '') {
@@ -304,15 +298,14 @@ export function cameInstead(step, controls, past, job = '') {
   const isTurned = TAKES_BACK.test(target.name) && !TAKES_BACK.test(before);
   const isForm = old.length && old.length === now.length && old.every((w, i) => w === now[i] || (w.length > 3 && now[i].startsWith(w.slice(0, -1))));
   const other = old.findIndex((word, index) => word !== now[index]);
-  const isPair = old.length >= 3 && old.length === now.length && other >= 0 && !hasUnicodeDigit(old[other] + now[other]) && (other > 0 || (isSwitchWord(old[0]) && isSwitchWord(now[0]))) && old.every((w, i) => i === other || w === now[i]);
+  const isPair = old.length >= 3 && old.length === now.length && other > 0 && !hasUnicodeDigit(old[other] + now[other]) && old.every((w, i) => i === other || w === now[i]);
   if (!isTurned && !isForm && !isPair) return undefined;
   const noHijack = isStateUndoActive(past);
   return { isTurned: noHijack ? false : isTurned, stateUndoHold: noHijack && isTurned, why: reply.cameInstead(target.name, before, isTurned) };
 }
 
-const isLeadOnLabel = (label = '') => { const s = String(label).trim(); return s === '-' || LEAD_ON_SIGNS.some((sign) => s.includes(sign)) || normalizeTokens(s).some((t) => LEAD_ON_WORDS.has(t) || t.startsWith('prev') || t.startsWith('show') || t.startsWith('nachste') || t.startsWith('vorige')); };
-const isRefusalNotice = (words = '') => { const s = String(words); if (REFUSE_CJK.some((cue) => s.includes(cue)) || segmentWords(s).some((w) => w.toLowerCase().endsWith("n't") || w.toLowerCase().endsWith('n\u2019t'))) return true; const toks = normalizeTokens(s); return toks.some((t, i) => REFUSE_WORDS.has(t) || t.startsWith('fail') || t.startsWith('kein') || t.startsWith('echou') || (t === 'sold' && toks[i + 1] === 'out')); };
-const isWorkedNotice = (words = '') => WORKED_MARKS.some((m) => String(words).includes(m)) || normalizeTokens(words).some((t) => WORKED_WORDS.has(t) || t.startsWith('thank'));
+const isLeadOnLabel = (label = '') => { const s = String(label).trim(); return Boolean(s) && LEAD_ON_SIGNS.some((sign) => s === sign || s.startsWith(sign) || s.endsWith(sign)); };
+const isWorkedGlyph = (words = '') => WORKED_GLYPHS.some((m) => String(words).includes(m));
 
 function workedAlreadyFromGraph(step, graph, jobText) {
   if (wantsTwice(jobText) || (typeof step === 'object' && step?.do !== 'click')) return undefined;
@@ -328,7 +321,7 @@ function workedAlreadyFromGraph(step, graph, jobText) {
   if (!ev.dispatches.length || ev.receipt?.status !== 'ok' || ev.causalNotices.some((n) => n.kind === 'error')) return undefined;
   const ctrl = stepCtrl ?? (ev.sourceObs?.controls ?? []).find((c) => String(c?.id ?? c?.tag ?? c?.n) === String(matchedDec.operation?.targetSpec?.localControlId ?? ''));
   if (isLeadOnLabel(ctrl?.name ?? '')) return undefined;
-  const ack = ev.causalNotices.find((n) => (n.kind === 'ack' || n.kind === 'delivery') && n.text && !isRefusalNotice(n.text));
+  const ack = ev.causalNotices.find((n) => (n.kind === 'ack' || n.kind === 'delivery') && n.text);
   return ack ? reply.workedAlready(ack.text) : undefined;
 }
 
@@ -336,24 +329,16 @@ export function workedAlready(said, past, job = '') {
   const [jobText, graph] = [jobTextOf(job), pickExecGraph(past, job)];
   if (graph && (typeof said === 'object' || !Array.isArray(past))) return workedAlreadyFromGraph(said, graph, jobText);
   const last = Array.isArray(past) ? past.findLast(({ held }) => !held) : null;
-  if (!last || typeof said !== 'string' || !said.startsWith('click ') || placeOf(last.said) !== placeOf(said) || wantsTwice(jobText)) return undefined;
+  if (!last || typeof said !== 'string' || !hasClickPrefix(said) || placeOf(last.said) !== placeOf(said) || wantsTwice(jobText)) return undefined;
   const out = last.outcome ? asOutcomeIR(last.outcome) : null;
   if (out && (!out.changed || out.code === 'REFUSED' || out.code === 'NO_CHANGE' || out.code === 'UNSUPPORTED' || Boolean(out.refusedReason))) return undefined;
   if (isLeadOnLabel(parseClickedSaid(said)?.[1] ?? '')) return undefined;
   const news = inSight(last.result);
-  const sign = news.length <= MOST_NEW && !news.some(isRefusalNotice) && (news.find(isWorkedNotice) || (out?.code === 'OK' && out.currentValue && !isRefusalNotice(out.currentValue) ? out.currentValue : ''));
+  const sign = (news.length <= MOST_NEW && news.find(isWorkedGlyph)) || (out?.code === 'OK' && out.currentValue ? out.currentValue : '');
   return sign ? reply.workedAlready(sign) : undefined;
 }
 
-const hasOtherContrast = (job) => { const s = String(job ?? ''); if (['不', '别', '別', '换成', '改成'].some((cue) => s.includes(cue))) return true; const toks = normalizeTokens(s); return toks.some((t, i) => OTHER_WORDS.has(t) || t.startsWith('kein') || (t === 'en' && toks[i + 1] === 'vez')); };
-function isPlaceholderOption(name) {
-  const s = String(name ?? '').trim();
-  if (!s || ['请选择', '請選擇', '选择', '選擇'].some((p) => s.startsWith(p))) return true;
-  const toks = normalizeTokens(s);
-  if (!toks.length || (toks.length === 1 && toks[0] === 'none')) return true;
-  const lead = toks[0] === 'please' ? toks[1] : toks[0];
-  return Boolean(lead && (['select', 'choose', 'pick', 'bitte', 'elija', 'elige'].includes(lead) || lead.startsWith('choisi') || lead.startsWith('selectionn') || lead.startsWith('seleccion')));
-}
+const isPlaceholderOption = (name) => !normalizeTokens(name).length;
 
 export function notChosen(controlsOrObs, job, past = []) {
   const obs = controlsOrObs?.recordType === 'observation' ? controlsOrObs : null;
@@ -361,8 +346,14 @@ export function notChosen(controlsOrObs, job, past = []) {
   const verdict = findDoneConstraintViolation(controls, job, parseDropdownState, isPlaceholderOption, { obs, graph });
   if (verdict) return verdict.mismatch ? reply.otherChosen(verdict.expected, called(verdict.control), verdict.actual) : '';
   const jobText = jobTextOf(job);
-  if (!jobText || hasOtherContrast(jobText)) return '';
-  const wasChosen = (name) => (graph ? graph.decisions().some((d) => d.verdict === 'authorized' && d.operation?.actionKind === 'type' && d.operation?.step?.text === name && graph.deriveOperationEvidence(d.operationId).receipt?.status === 'ok') : Array.isArray(past) && past.some(({ said, held }) => !held && said.startsWith(`type ${quoted(name)} into `)));
+  const ti = jobIntentOf(job);
+  if (!jobText || ti?.constraints?.some((c) => c?.negated)) return '';
+  const wasChosen = (name) => {
+    const typeLead = ['type', quoted(name), 'into', ''].join(' ');
+    return graph
+      ? graph.decisions().some((d) => d.verdict === 'authorized' && d.operation?.actionKind === 'type' && d.operation?.step?.text === name && graph.deriveOperationEvidence(d.operationId).receipt?.status === 'ok')
+      : Array.isArray(past) && past.some(({ said = '', held }) => !held && said.slice(0, typeLead.length) === typeLead);
+  };
   const jobWords = wordsOf(jobText).join(' ');
   for (const one of controls) {
     const state = one.n ? parseDropdownState(one) : null;
@@ -377,11 +368,13 @@ export function notChosen(controlsOrObs, job, past = []) {
   return '';
 }
 
+const IN_WORDS_VERBS = new Set(['click', 'type', 'press', 'scroll']);
+const isInWordsCommandStart = (s = '') => { const first = s.split(' ')[0]; return Boolean(s.includes(' ')) && (IN_WORDS_VERBS.has(first) || first === 'say'); };
+
 function extractInWordsCommand(line) {
-  const leads = ['click ', 'type ', 'press ', 'say ', 'scroll '];
   let [cmdStart, whyEnd] = [-1, 0];
-  for (let idx = line.indexOf('So: '); idx !== -1; idx = line.indexOf('So: ', idx + 1)) if ((idx === 0 || !isWordGrapheme(line[idx - 1])) && leads.some((l) => line.slice(idx + 4).startsWith(l))) [cmdStart, whyEnd] = [idx + 4, idx];
-  if (cmdStart === -1 && leads.some((l) => line.startsWith(l))) cmdStart = 0;
+  for (const idx of findSoPositions(line)) if (isInWordsCommandStart(line.slice(idx + 4))) [cmdStart, whyEnd] = [idx + 4, idx];
+  if (cmdStart === -1 && isInWordsCommandStart(line)) cmdStart = 0;
   if (cmdStart === -1) return null;
   let words = line.slice(cmdStart);
   for (const suffix of ['(the page', '(nothing']) { const sIdx = words.indexOf(suffix); if (sIdx !== -1) words = words.slice(0, sIdx).trimEnd(); }

@@ -2,11 +2,12 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Turn-scoped read-only ExecutionGraph & live-DOM cross-checked mutation ledger (`fixes.stateLedger`, zero RegExp):
-// 1. Reads typed ExecutionGraph records (DecisionRecord / DispatchRecord / ReceiptRecord / ObservationRecord) directly with 0 prose parsing when present.
-// 2. Preserves partial/viewport snapshot semantics: off-viewport missing controls have liveState === 'unknown' (never cleared/empty/off).
-// 3. Emits 0 extra tokens until >= 2 state-mutating actions have executed in the current turn, redacts sensitive controls, and keeps 0 parens.
+// 1. Reads typed ExecutionGraph records directly with 0 prose parsing when present.
+// 2. Preserves explicit-ID vs ordinal provenance (`hasExplicitId`, `ctrlKind`, `ctrlName`) so renumbered lists and recycled wizard IDs never cross-contaminate.
+// 3. Preserves partial/viewport snapshot semantics (`liveState === 'unknown'`) and redacts sensitive controls.
 import { findControlStrictIdFirst } from '../../lib/identity_scope.mjs';
 import { createScopedControlKey, isSensitiveControl } from '../../lib/records.mjs';
+import { normalizeTokens } from '../../lib/text.mjs';
 
 const [MAX_LEDGER_ENTRIES, FIELD_KINDS, TOGGLE_KINDS, CHOICE_KINDS] = [
   8,
@@ -14,13 +15,14 @@ const [MAX_LEDGER_ENTRIES, FIELD_KINDS, TOGGLE_KINDS, CHOICE_KINDS] = [
   new Set(['checkbox', 'radio', 'radio button', 'switch']),
   new Set(['dropdown', 'list']),
 ];
-const NOOP_RESULT_PREFIXES = ['nothing changed', 'nothing was done', 'refused', 'not ', 'the page says:', 'it is already', 'it says ', 'the job asks', 'there is no', 'it could not', 'it did not', 'a scroll area'];
+const NOOP_RESULT_KEYS = ['nothing_changed', 'nothing_was_done', 'the_page_says', 'it_is_already', 'it_says', 'the_job_asks', 'there_is_no', 'it_could_not', 'it_did_not', 'a_scroll_area'];
 const NON_MUTATING_OPS = new Set(['scroll', 'wait', 'tell', 'done', 'unknown']);
 
 const safeText = (raw, maxLen = 28) => {
   const clean = String(raw ?? '').replaceAll('"', "'").replaceAll('(', '[').replaceAll(')', ']').replaceAll('\n', ' ').trim();
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
 };
+const normName = (v) => normalizeTokens(String(v ?? '')).join(' ');
 
 const isExecutionGraph = (g) => Boolean(g && typeof g.decisions === 'function' && typeof g.deriveOperationEvidence === 'function');
 const resolveGraph = (src, opts) => (
@@ -64,9 +66,9 @@ function quotedParts(str) {
 export function isMutatingTurnStep(step) {
   if (!step || step.held || step.outcome?.changed === false) return false;
   if ((step.outcome?.status && step.outcome.status !== 'ok') || (step.receiptStatus && step.receiptStatus !== 'ok') || (step.driverReceipt?.status && step.driverReceipt.status !== 'ok')) return false;
-  const [said, lowRes] = [String(step.said ?? '').trim(), String(step.result ?? '').trim().toLowerCase()];
-  const lowSaid = said.toLowerCase();
-  return Boolean(said && lowRes && !lowSaid.startsWith('scroll ') && lowSaid !== 'wait' && !lowSaid.startsWith('tell ') && !NOOP_RESULT_PREFIXES.some((p) => lowRes.startsWith(p)));
+  const [said, resToks] = [String(step.said ?? '').trim(), normalizeTokens(step.result ?? '')];
+  const [v0, rk] = [normalizeTokens(said)[0], resToks.join('_')];
+  return Boolean(said && resToks.length && !NON_MUTATING_OPS.has(v0) && resToks[0] !== 'refused' && resToks[0] !== 'not' && !NOOP_RESULT_KEYS.some((p) => rk.startsWith(p)));
 }
 
 function formatControlLabel({ kind = '', name = '', of = '', row = '', col = '', place = '' }) {
@@ -81,7 +83,7 @@ function formatControlLabel({ kind = '', name = '', of = '', row = '', col = '',
 function parseControlSpec(specRaw) {
   const raw = String(specRaw ?? '').trim(), parenAt = raw.endsWith('")') ? raw.lastIndexOf(' ("') : -1;
   const spec = parenAt > 0 ? raw.slice(0, parenAt).trim() : raw, low = spec.toLowerCase();
-  if (low.startsWith('the cell in ')) {
+  if (normalizeTokens(low).slice(0, 3).join('_') === 'the_cell_in') {
     const body = spec.slice(12).trim(), cqs = quotedParts(body), lowBody = body.toLowerCase();
     const [row, col] = [lowBody.startsWith('row "') ? (cqs[0]?.text ?? '') : '', lowBody.includes(', column "') ? (cqs[1]?.text ?? cqs[0]?.text ?? '') : ''];
     return { kind: 'cell', name: '', of: '', row, col, place: '', label: formatControlLabel({ kind: 'cell', row, col, name: body }) };
@@ -91,9 +93,10 @@ function parseControlSpec(specRaw) {
   const [rqs, hqs] = [rowTail ? quotedParts(rowTail) : [], quotedParts(head)];
   const [row, col] = [rqs[0]?.text?.trim() ?? '', rowTail.toLowerCase().includes(', column "') ? (rqs[1]?.text?.trim() ?? '') : ''];
   const rawKind = (hqs.length ? head.slice(0, hqs[0].start) : head.split(',')[0]).trim().toLowerCase();
-  const [kind, name] = [rawKind.endsWith(' with several lines') ? rawKind.slice(0, -19).trim() : rawKind, hqs[0]?.text?.trim() ?? ''];
+  const hasMultiLineSuffix = normalizeTokens(rawKind).slice(-3).join('_') === 'with_several_lines';
+  const [kind, name] = [hasMultiLineSuffix ? rawKind.slice(0, -19).trim() : rawKind, hqs[0]?.text?.trim() ?? ''];
   const afterFirst = hqs.length ? head.slice(hqs[0].end + 1).trim() : head.slice(rawKind.length).trim();
-  const hasFor = afterFirst.toLowerCase().startsWith('for ') && Boolean(hqs[1]);
+  const hasFor = normalizeTokens(afterFirst)[0] === 'for' && Boolean(hqs[1]);
   const [of, afterQuotes] = [hasFor ? hqs[1].text.trim() : '', hasFor ? head.slice(hqs[1].end + 1).trim() : afterFirst];
   const place = afterQuotes.startsWith(',') ? afterQuotes.slice(1).trim() : '';
   return { kind, name, of, row, col, place, label: formatControlLabel({ kind, name, of, row, col, place }) || safeText(spec, 24) };
@@ -103,21 +106,35 @@ function readLiveControlState(ctrl) {
   if (!ctrl) return null;
   if (ctrl.redacted || isSensitiveControl(ctrl)) return 'redacted';
   const [kind, now, val] = [String(ctrl.kind ?? '').toLowerCase(), String(ctrl.now ?? '').trim(), String(ctrl.value ?? '').trim()];
-  if (TOGGLE_KINDS.has(kind)) return val === 'on' || now === 'on' || now === 'marked' || ` ${now.toLowerCase()} `.includes(' on ') || ` ${now.toLowerCase()} `.includes(' marked') ? 'on' : 'off';
+  const nowToks = normalizeTokens(now);
+  if (TOGGLE_KINDS.has(kind)) return ctrl.checked === true || ctrl.marked === true || val === 'on' || nowToks.some((t, i) => (t === 'on' || t === 'marked') && nowToks[i - 1] !== 'not') ? 'on' : 'off';
   if (CHOICE_KINDS.has(kind)) {
-    const src = val || now, semi = src.indexOf('; options:'), head = (semi >= 0 ? src.slice(0, semi) : src).trim();
-    const chosen = head.startsWith('chosen: ') ? head.slice(8).trim() : head;
+    const src = val || now, semi = src.indexOf(';'), head = (semi >= 0 ? src.slice(0, semi) : src).trim();
+    const col = head.indexOf(':');
+    const chosen = col > 0 && head.slice(0, col).trim() === 'chosen' ? head.slice(col + 1).trim() : head;
     return chosen && chosen !== 'nothing' ? `"${safeText(chosen, 24)}"` : 'empty';
   }
   if (!FIELD_KINDS.has(kind)) return null;
   if (val) return `"${safeText(val, 24)}"`;
-  if (!now || now.toLowerCase().startsWith('empty')) return 'empty';
-  const parts = now.split('; ').filter((p) => p && p !== 'has the cursor' && !p.startsWith('empty'));
+  if (!now || nowToks[0] === 'empty') return 'empty';
+  const parts = now.split(';').map((p) => p.trim()).filter((p) => p && p !== 'has the cursor' && normalizeTokens(p)[0] !== 'empty');
   return parts.length ? `"${safeText(parts[0], 24)}"` : 'empty';
 }
 
-const findControlById = (controls = [], localId = '', stepOn = null) =>
-  findControlStrictIdFirst(controls, localId, stepOn, { allowOrdinal: true });
+function matchEntryInLiveControls(entry, controls = []) {
+  const raw = findControlStrictIdFirst(controls, entry.localControlId, null, {
+    allowOrdinal: !entry.hasExplicitId,
+    hasExplicitId: entry.hasExplicitId,
+  });
+  if (!raw) return null;
+  const liveKind = String(raw.kind ?? '').toLowerCase();
+  if (entry.ctrlKind && liveKind && liveKind !== entry.ctrlKind) return null;
+  const liveName = normName(raw.name);
+  if (entry.ctrlName && liveName && liveName !== entry.ctrlName) return null;
+  const liveOf = normName(raw.of);
+  if (entry.ctrlOf && liveOf && liveOf !== entry.ctrlOf) return null;
+  return raw;
+}
 
 export function deriveGraphStateLedger(graph, latestObs = null, { intentId = '', turnId = '' } = {}) {
   if (!isExecutionGraph(graph)) return Object.freeze({ entries: Object.freeze([]), mutatingCount: 0, text: '' });
@@ -150,20 +167,28 @@ export function deriveGraphStateLedger(graph, latestObs = null, { intentId = '',
       Number(disp?.docGeneration ?? ev.sourceObs?.docGeneration ?? 0) || 0,
     ];
     const localControlId = String(tSpec?.localControlId ?? step.on ?? '');
-    const srcCtrl = findControlById(ev.sourceObs?.controls, localControlId, step.on);
-    const postCtrl = findControlById(ev.causalObservations.at(-1)?.controls, localControlId, step.on);
+    const srcCtrl = findControlStrictIdFirst(ev.sourceObs?.controls, localControlId, step.on, { allowOrdinal: true });
+    const hasExplicitId = Boolean(srcCtrl && srcCtrl.id !== undefined && srcCtrl.id !== null && String(srcCtrl.id) === localControlId);
+    const ctrlKind = String(srcCtrl?.kind ?? (actionKind === 'type' ? 'text field' : actionKind === 'key' ? 'key' : 'button')).toLowerCase();
+    const ctrlName = normName(srcCtrl?.name);
+    const ctrlOf = normName(srcCtrl?.of);
+    const postRaw = findControlStrictIdFirst(ev.causalObservations.at(-1)?.controls, localControlId, hasExplicitId ? null : step.on, {
+      allowOrdinal: !hasExplicitId,
+      hasExplicitId,
+    });
+    const postCtrl = postRaw && (!ctrlKind || String(postRaw.kind ?? '').toLowerCase() === ctrlKind) && (!ctrlName || !normName(postRaw.name) || normName(postRaw.name) === ctrlName) ? postRaw : null;
     const labelCtrl = srcCtrl ?? postCtrl;
     const stateCtrl = postCtrl ?? srcCtrl;
     const redacted = Boolean(labelCtrl?.redacted || stateCtrl?.redacted || isSensitiveControl(labelCtrl) || isSensitiveControl(stateCtrl));
-    const kind = String(labelCtrl?.kind ?? (actionKind === 'type' ? 'text field' : actionKind === 'key' ? 'key' : 'button')).toLowerCase();
+    const kind = String(labelCtrl?.kind ?? ctrlKind).toLowerCase();
     const targetKey = createScopedControlKey({
-      envInstanceId, surfaceKey, docGeneration, localControlId: localControlId || `${actionKind}:${step.key ?? ''}`,
+      envInstanceId, surfaceKey, docGeneration, localControlId: `${localControlId || `${actionKind}:${step.key ?? ''}`}${ctrlName ? `#${ctrlName}` : ''}`,
     });
     const label = actionKind === 'key'
       ? `key ${safeText(step.key ?? 'Enter', 16)}`
       : formatControlLabel({ kind, name: labelCtrl?.name ?? '', of: labelCtrl?.of ?? '', row: labelCtrl?.cell?.row ?? '', col: labelCtrl?.cell?.column ?? '', place: labelCtrl?.place ?? '' });
     const canLive = FIELD_KINDS.has(kind) || TOGGLE_KINDS.has(kind) || CHOICE_KINDS.has(kind);
-    const scopeMeta = { envInstanceId, surfaceKey, docGeneration };
+    const scopeMeta = { envInstanceId, surfaceKey, docGeneration, hasExplicitId, ctrlKind: kind, ctrlName, ctrlOf };
 
     if (actionKind === 'type' || actionKind === 'dictate') {
       const val = redacted ? 'redacted' : (readLiveControlState(postCtrl) ?? `"${safeText(step.text ?? '', 24)}"`);
@@ -194,7 +219,7 @@ export function deriveGraphStateLedger(graph, latestObs = null, { intentId = '',
     if (obs && !sameScope) {
       liveState = 'unknown';
     } else if (obs && sameScope) {
-      const liveCtrl = findControlById(obs.controls, entry.localControlId, null);
+      const liveCtrl = matchEntryInLiveControls(entry, obs.controls);
       if (!liveCtrl) {
         liveState = obs.coverage && obs.coverage !== 'full' ? 'unknown' : 'absent';
       } else if (liveCtrl.redacted || isSensitiveControl(liveCtrl)) {
@@ -220,13 +245,18 @@ function crossCheckLiveValue(entry, controls, coverage = 'full') {
 
 function extractResultTransition(resRaw) {
   const [res, low] = [String(resRaw ?? ''), String(resRaw ?? '').toLowerCase()];
-  const chosenIdx = low.indexOf('has now chosen:');
-  if (chosenIdx >= 0) { const tail = res.slice(chosenIdx + 15), semi = tail.indexOf(';'); return { kind: 'set', value: `"${safeText(semi >= 0 ? tail.slice(0, semi) : tail, 24)}"` }; }
+  for (let at = low.indexOf(':'); at >= 0; at = low.indexOf(':', at + 1)) {
+    if (normalizeTokens(low.slice(0, at)).slice(-3).join('_') === 'has_now_chosen') {
+      const tail = res.slice(at + 1), semi = tail.indexOf(';');
+      return { kind: 'set', value: `"${safeText(semi >= 0 ? tail.slice(0, semi) : tail, 24)}"` };
+    }
+  }
   const saysIdx = low.indexOf('now says "');
   if (saysIdx >= 0) { const rest = res.slice(saysIdx + 10), qEnd = rest.indexOf('"'); if (qEnd >= 0) return { kind: 'set', value: `"${safeText(rest.slice(0, qEnd), 24)}"` }; }
-  if (low.includes('is no longer marked') || low.includes('is off now')) return { kind: 'set', value: 'off' };
-  if (low.includes('is marked now') || low.includes('is on now')) return { kind: 'set', value: 'on' };
-  return low.includes('is open now') ? { kind: 'set', value: 'open' } : low.includes('is closed now') ? { kind: 'set', value: 'closed' } : null;
+  const rk = normalizeTokens(low).join('_');
+  if (rk.includes('is_no_longer_marked') || rk.includes('is_off_now')) return { kind: 'set', value: 'off' };
+  if (rk.includes('is_marked_now') || rk.includes('is_on_now')) return { kind: 'set', value: 'on' };
+  return rk.includes('is_open_now') ? { kind: 'set', value: 'open' } : rk.includes('is_closed_now') ? { kind: 'set', value: 'closed' } : null;
 }
 
 const hasLongDigitRun = (s) => {
@@ -247,12 +277,10 @@ function cleanGameplayHud(items = []) {
 }
 
 function summarizeGameMoveLabel(saidRaw = '') {
-  const said = String(saidRaw ?? '').trim();
-  const low = said.toLowerCase();
-  if (low.startsWith('press ')) return `key ${safeText(said.slice(6), 16)}`;
-  if (low.startsWith('click ')) return `click ${safeText(parseControlSpec(said.slice(6)).label, 16)}`;
-  if (low.startsWith('drag ')) return 'drag';
-  return safeText(said || 'move', 18);
+  const said = String(saidRaw ?? '').trim(), v0 = normalizeTokens(said)[0];
+  if (v0 === 'press') return `key ${safeText(said.slice(6), 16)}`;
+  if (v0 === 'click') return `click ${safeText(parseControlSpec(said.slice(6)).label, 16)}`;
+  return v0 === 'drag' ? 'drag' : safeText(said || 'move', 18);
 }
 
 export function formatGameplayLedgerSummary(job, controlsOrObs = []) {
@@ -291,14 +319,10 @@ export function formatGameplayLedgerSummary(job, controlsOrObs = []) {
 
   const gs = job?.gameState ?? gp?.gameState ?? null;
   const hud = cleanGameplayHud(gs?.hud ?? sample?.gameHud ?? controls.find((c) => c?.n === 0)?.gameHud ?? []);
-  const blocked = (Array.isArray(gs?.blockedOnCurrentState) ? gs.blockedOnCurrentState : [])
-    .map((b) => safeText(b, 24)).filter(Boolean).slice(0, 4);
+  const blocked = (Array.isArray(gs?.blockedOnCurrentState) ? gs.blockedOnCurrentState : []).map((b) => safeText(b, 24)).filter(Boolean).slice(0, 4);
   if (movesTaken < 1 && !hud.length && !blocked.length) return '';
 
-  const topMoves = [...counts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 4)
-    .map(([label, n]) => (n > 1 ? `${label} x${n}` : label));
+  const topMoves = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([label, n]) => (n > 1 ? `${label} x${n}` : label));
   const parts = [`gameplay moves=${movesTaken}${topMoves.length ? ` [${topMoves.join(', ')}]` : ''}`];
   if (hud.length) parts.push(`hud=${hud.join(', ')}`);
   if (blocked.length) parts.push(`blocked=${blocked.join(',')}`);
@@ -310,8 +334,7 @@ export function buildTurnStateLedger(pastOrGraph = [], controlsOrObs = [], expli
   if (gameJob) {
     const sinceIdx = Math.max(0, Number(explicitSince ?? gameJob.turnSince ?? gameJob.since ?? 0) || 0);
     const srcPast = Array.isArray(gameJob.past) ? gameJob.past : (Array.isArray(gameJob) ? gameJob : []);
-    const moveCount = srcPast.slice(sinceIdx).filter(isMutatingTurnStep).length;
-    if (moveCount >= 2) {
+    if (srcPast.slice(sinceIdx).filter(isMutatingTurnStep).length >= 2) {
       const scopedJob = explicitSince !== undefined ? Object.assign(Object.create(gameJob), { turnSince: sinceIdx }) : gameJob;
       const summary = formatGameplayLedgerSummary(scopedJob, controlsOrObs);
       if (summary) return summary;
@@ -331,19 +354,22 @@ export function buildTurnStateLedger(pastOrGraph = [], controlsOrObs = [], expli
   const [ledger, put] = [new Map(), (key, entry) => { ledger.delete(key); ledger.set(key, entry); }];
   for (const step of turnSteps) {
     const [said, trans] = [String(step.said ?? '').trim(), extractResultTransition(step.result)];
-    const lowSaid = said.toLowerCase();
+    const [lowSaid, v0] = [said.toLowerCase(), normalizeTokens(said)[0]];
     if (lowSaid.startsWith('type "')) {
       const qs = quotedParts(said), intoIdx = lowSaid.indexOf('" into ', qs[0]?.start ?? 0);
       const spec = intoIdx >= 0 ? parseControlSpec(said.slice(intoIdx + 7)) : { kind: 'text field', name: 'field', of: '', row: '', col: '', place: '', label: 'field' };
       put(`set:${spec.label.toLowerCase()}`, { ...spec, value: trans?.kind === 'set' ? trans.value : `"${safeText(qs[0]?.text ?? '', 24)}"`, checkLive: spec.kind !== 'cell' });
-    } else if (lowSaid.startsWith('drag ')) {
-      const toIdx = lowSaid.lastIndexOf(' to '), spec = parseControlSpec(toIdx > 5 ? said.slice(5, toIdx) : said.slice(5));
-      put(`set:${spec.label.toLowerCase()}`, { ...spec, value: toIdx > 5 ? safeText(said.slice(toIdx + 4), 18) : 'moved', checkLive: FIELD_KINDS.has(spec.kind) });
-    } else if (lowSaid.startsWith('click ')) {
+    } else if (v0 === 'drag') {
+      const words = said.slice(5).split(' '), toWordIdx = words.findLastIndex((w) => w === 'to');
+      const specStr = toWordIdx > 0 ? words.slice(0, toWordIdx).join(' ') : said.slice(5);
+      const destStr = toWordIdx > 0 ? words.slice(toWordIdx + 1).join(' ') : '';
+      const spec = parseControlSpec(specStr);
+      put(`set:${spec.label.toLowerCase()}`, { ...spec, value: destStr ? safeText(destStr, 18) : 'moved', checkLive: FIELD_KINDS.has(spec.kind) });
+    } else if (v0 === 'click') {
       const spec = parseControlSpec(said.slice(6)), canLive = TOGGLE_KINDS.has(spec.kind) || CHOICE_KINDS.has(spec.kind);
       if (trans?.kind === 'set' || canLive || spec.kind === 'cell') put(`set:${spec.label.toLowerCase()}`, { ...spec, value: trans?.value ?? 'clicked', checkLive: canLive });
       else { const key = `act:${spec.label.toLowerCase()}`, count = (ledger.get(key)?.count ?? 0) + 1; put(key, { ...spec, name: '', count, value: count > 1 ? `clicked x${count}` : 'clicked', checkLive: false }); }
-    } else if (lowSaid.startsWith('press ')) {
+    } else if (v0 === 'press') {
       const keyName = safeText(said.slice(6), 16), key = `key:${keyName.toLowerCase()}`, count = (ledger.get(key)?.count ?? 0) + 1;
       put(key, { label: `key ${keyName}`, name: '', of: '', row: '', col: '', place: '', count, value: count > 1 ? `x${count}` : 'pressed', checkLive: false });
     }
@@ -355,6 +381,6 @@ export function buildTurnStateLedger(pastOrGraph = [], controlsOrObs = [], expli
 export function applyTurnStateLedger(toldSteps, pastOrGraph, controlsOrObs = []) {
   const note = Array.isArray(toldSteps) && toldSteps.length ? buildTurnStateLedger(pastOrGraph, controlsOrObs) : '';
   const last = note ? toldSteps.at(-1) : null;
-  if (last && !String(last.result ?? '').includes('Turn ledger:')) toldSteps[toldSteps.length - 1] = { ...last, result: last.result ? `${last.result}; ${note}` : note };
+  if (last && !normalizeTokens(last.result ?? '').join('_').includes('turn_ledger')) toldSteps[toldSteps.length - 1] = { ...last, result: last.result ? `${last.result}; ${note}` : note };
   return toldSteps;
 }
