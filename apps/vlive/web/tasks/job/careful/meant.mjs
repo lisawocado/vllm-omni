@@ -11,8 +11,8 @@ import { isAboutPlace } from '../map/order.mjs';
 import { earlyTellRedirect } from '../navigate.mjs';
 import { placeOf } from '../replies.mjs';
 import { called, told } from '../steps.mjs';
-import { findDoneConstraintViolation, findIntentConstraintViolation, isStateUndoActive, parseTurnIntent } from '../universal_intent.mjs';
-import { contentOf } from '../words.mjs';
+import { findDoneConstraintViolation, findIntentConstraintViolation, isStateUndoActive } from '../universal_intent.mjs';
+import { contentOf, parseTurnIntent } from '../words.mjs';
 import { parseDropdownState, TAKES_BACK, wantsTwice } from './index.mjs';
 
 const WORD_SEG = new Intl.Segmenter('und', { granularity: 'word' });

@@ -4,8 +4,7 @@
 // Language-agnostic Unicode question-mark & TurnIntent answer detection (`hasQuestionMark`, `resolveQuestionIntent`, `inFull`, `inOwnWords`).
 // Contains ZERO natural-language word lists and ZERO regular expressions.
 import { endsWithTerminalPunct, hasCjkOrKana, isWordGrapheme, segmentGraphemes, segmentWords } from '../../lib/text.mjs';
-import { resolveQuestionIntent } from './universal_intent.mjs';
-import { bare, unquoted } from './words.mjs';
+import { bare, resolveQuestionIntent, unquoted } from './words.mjs';
 
 export { resolveQuestionIntent };
 
