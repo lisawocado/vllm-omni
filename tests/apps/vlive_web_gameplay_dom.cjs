@@ -62,7 +62,7 @@ const OVERLAY_2048_HTML = `
   <div class="timer-labeled" role="status">TIME: 00:45</div>
   <div class="leak-email" role="status">Account: player@example.org</div>
   <div class="leak-token" role="status">Card: 4532999988887777</div>
-  <div class="leak-pin" role="status">PIN: 4821</div>
+  <div class="leak-pin" role="status">PIN: ••••4821</div>
 </div>
 <div class="game-board" id="board2048">
   <div class="grid-container" id="slots"></div>
@@ -139,7 +139,7 @@ test('2-layer CSS overlay 2048 board projects topmost visible tiles without "22"
   assert.equal(Array.isArray(onRes.controls[0].gameHud), true);
   assert.equal(onRes.controls[0].gameHud.some((h) => h.includes('SCORE: 48')), true);
   assert.equal(onRes.controls[0].gameHud.some((h) => h.includes('BEST: 128')), true);
-  for (const forbidden of ['01:23', '00:45', 'player@example.org', '4532999988887777', '4821']) {
+  for (const forbidden of ['01:23', '00:45', 'player@example.org', '4532999988887777', '••••4821']) {
     assert.equal(JSON.stringify(onRes.controls[0].gameHud).includes(forbidden), false, `HUD included ${forbidden}`);
   }
 

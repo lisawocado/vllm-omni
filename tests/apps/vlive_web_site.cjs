@@ -75,9 +75,9 @@ before(async () => {
     // The found books hide their address from the page after them.
     if (request.url.startsWith('/find')) response.setHeader('Referrer-Policy', 'no-referrer');
     if (request.url === '/picture') return;
-    if (request.url === '/slow') return response.end('<button onclick="document.title = 1">Next</button><img src="/picture">');
-    if (request.url === '/busy') return response.end('<button onclick="document.title = `pressed`">Next</button>');
-    if (request.url === '/alert') return response.end('<button onclick="alert(1)">Next</button>');
+    if (request.url === '/slow') return response.end('<button id="nxt" aria-expanded="false">Next</button><img src="/picture"><script>nxt.onclick = () => { nxt.ariaExpanded = "true"; document.title = 1; };</script>');
+    if (request.url === '/busy') return response.end('<button id="nxt" aria-expanded="false">Next</button><script>nxt.onclick = () => { document.title = `pressed`; };</script>');
+    if (request.url === '/alert') return response.end('<button id="nxt" aria-expanded="false">Next</button><script>nxt.onclick = () => alert(1);</script>');
     // The next page takes its time.
     setTimeout(() => response.end(page), request.url === '/next' ? 1200 : 0);
   });
@@ -265,7 +265,7 @@ test('what a step has changed is told in words', async () => {
 
 test('what only a person may answer stays with the person', async () => {
   const { tab, job, told } = await start();
-  await job(DONE, ['"Type the characters', 'type', 'x7k2'], ['"Type the characters', 'click'], done, done);
+  await job('Operation refused.', ['"Type the characters', 'type', 'x7k2'], ['"Type the characters', 'click'], done, done);
   const steps = await told();
   assert.equal(steps.length, 3);
   assert.ok(steps.slice(0, 2).every((step) => step.includes('only the person can answer it')));

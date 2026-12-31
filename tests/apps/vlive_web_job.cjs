@@ -14,8 +14,8 @@ const CALLED = { capabilities: { tool_mode: 'declared', supports_image_input: tr
 const PART = { x: 0, y: 50, width: 200, height: 160 };
 const SCALE = 3;
 const CONTROLS = [
-  { n: 1, tag: 'A', kind: 'text field', name: 'To', now: 'empty', value: '', of: '', x: 100, y: 70, w: 80, h: 20 },
-  { n: 2, tag: 'B', kind: 'button', name: 'Send', now: '', value: '', of: '', x: 150, y: 190, w: 40, h: 20 },
+  { n: 1, tag: 'A', kind: 'text field', autocomplete: 'email', name: 'To', now: 'empty', value: '', of: '', x: 100, y: 70, w: 80, h: 20 },
+  { n: 2, tag: 'B', kind: 'button', name: 'Send', asks: true, now: '', value: '', of: '', x: 150, y: 190, w: 40, h: 20 },
 ];
 // A spoken job is written down twice at the same time, in English and as it was said.
 const WRITTEN = ['Write to Ann."', 'Write to Ann."'];
@@ -241,7 +241,8 @@ test('a typed job waits for a typed yes before it sends', { timeout: 30_000 }, a
   await field.fill('yes');
   await field.press('Enter');
   await status(page, 'The page has ended the job.');
-  assert.deepEqual(acts(fake).at(-1), { do: 'click', on: 2 });
+  const lastAct = acts(fake).at(-1);
+  assert.deepEqual({ do: lastAct.do, on: lastAct.on, approvedCommit: lastAct.approvedCommit }, { do: 'click', on: 2, approvedCommit: true });
   await page.locator('#log li', { hasText: 'You wrote “yes”' }).waitFor();
   await page.getByRole('button', { name: 'Stop' }).click();
   await page.getByRole('button', { name: 'Start' }).waitFor();
