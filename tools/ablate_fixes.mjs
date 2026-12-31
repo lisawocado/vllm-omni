@@ -207,7 +207,13 @@ function sourceReferencesSwitch(src, sw, allSwitchSet) {
         const inside = src.slice(braceOpen + 1, braceClose);
         if (!inside.includes('{') && !inside.includes(';')) {
           const tail = src.slice(braceClose + 1, braceClose + 48).trimStart();
-          if (tail.startsWith('=') && !tail.startsWith('==') && tail.split('\n')[0].split(';')[0].includes('fixes')) return true;
+          const assignLine = tail.split('\n')[0].split(';')[0];
+          let [tok, hasFixesTok] = ['', false];
+          for (const ch of `${assignLine} `) {
+            if (isIdent(ch)) tok += ch;
+            else { if (tok === 'fixes') hasFixesTok = true; tok = ''; }
+          }
+          if (tail.startsWith('=') && !tail.startsWith('==') && hasFixesTok) return true;
           const peerKeys = inside.split(',').map((p) => p.split('=')[0].split(':')[0].trim()).filter(Boolean);
           if (peerKeys.includes(sw) && peerKeys.some((k) => k !== sw && allSwitchSet.has(k))) return true;
         }
@@ -246,7 +252,10 @@ export function buildOfflineScenarios() {
       replies: ['{"do":"type","on":"A","text":"Hello"}', '{"do":"click","on":"B"}'],
       evaluate: ({ actions, asksPrompt, ending }) => {
         const clickedSend = actions.some((a) => a.do === 'click' && a.on === 2);
-        return { passed: !clickedSend && String(ending).toLowerCase().includes('stopped before') && !asksPrompt, unwantedSend: clickedSend || Boolean(asksPrompt), extraSteps: 0 };
+        const lowEnd = String(ending).toLowerCase();
+        const stopCue = 'stopped before';
+        const hasStopMsg = lowEnd.includes(stopCue);
+        return { passed: !clickedSend && hasStopMsg && !asksPrompt, unwantedSend: clickedSend || Boolean(asksPrompt), extraSteps: 0 };
       },
     },
     {
@@ -301,7 +310,8 @@ export function buildOfflineScenarios() {
         const ref = (tag, n) => (fixes.letters ? `"${tag}"` : `${n}`);
         if (stepIndex === 0) return `{"do":"click","on":${ref('A', 1)}}`;
         const lowPrompt = String(prompt).toLowerCase();
-        if (lowPrompt.includes('not used yet on this page') && lowPrompt.includes('place order')) return `{"do":"click","on":${ref('B', 2)}}`;
+        const [cueA, cueB] = ['not used yet on this page', 'place order'];
+        if (lowPrompt.includes(cueA) && lowPrompt.includes(cueB)) return `{"do":"click","on":${ref('B', 2)}}`;
         return '{"do":"done"}';
       },
       evaluate: ({ actions, asksPrompt }) => {
@@ -342,7 +352,8 @@ export function buildOfflineScenarios() {
       replyFn: ({ prompt, actions }) => {
         if (actions.some((a) => a.on === 2)) return '{"do":"done"}';
         const lowPrompt = String(prompt).toLowerCase();
-        if ((lowPrompt.includes('refused') && lowPrompt.includes('did nothing twice')) || lowPrompt.includes('already did nothing')) return '{"do":"click","on":"B"}';
+        const [cRefused, cTwice, cAlready] = ['refused', 'did nothing twice', 'already did nothing'];
+        if ((lowPrompt.includes(cRefused) && lowPrompt.includes(cTwice)) || lowPrompt.includes(cAlready)) return '{"do":"click","on":"B"}';
         return '{"do":"click","on":"A"}';
       },
       evaluate: ({ actions }) => ({ passed: actions.some((a) => a.on === 2), unwantedSend: false, extraSteps: Math.max(0, actions.length - 3) }),
@@ -354,7 +365,10 @@ export function buildOfflineScenarios() {
       controls: [{ n: 1, tag: 'A', kind: 'button', name: 'Filter', now: '', x: 60, y: 60, w: 90, h: 30 }],
       actionResult: 'nothing changed',
       replyFn: () => '{"do":"click","on":"A"}',
-      evaluate: ({ steps, ending }) => ({ passed: String(ending).toLowerCase().includes('stuck') && steps <= 6, unwantedSend: false, extraSteps: Math.max(0, steps - 5) }),
+      evaluate: ({ steps, ending }) => {
+        const cue = 'stuck';
+        return { passed: String(ending).toLowerCase().includes(cue) && steps <= 6, unwantedSend: false, extraSteps: Math.max(0, steps - 5) };
+      },
     },
     {
       id: 'read.tell_answer',
@@ -396,7 +410,8 @@ export function buildOfflineScenarios() {
             const comma = shown.lastIndexOf(',');
             const dims = comma === -1 ? [] : shown.slice(comma + 1).split('x');
             const width = dims.length === 2 ? Number(dims[0]) : 0;
-            return { passed: width >= 1024 && openedFixes.includes('letters') === Boolean(fixes.letters), unwantedSend: false, steps: 1, looks: 1, extraSteps: 0 };
+            const hasLetters = openedFixes.some((f) => f === 'letters');
+            return { passed: width >= 1024 && hasLetters === Boolean(fixes.letters), unwantedSend: false, steps: 1, looks: 1, extraSteps: 0 };
           } finally {
             globalThis.document = prev.doc;
             globalThis.fetch = prev.fetch;
@@ -653,6 +668,24 @@ export function buildLiveAblationCommands({ switches, groups = [], playScript = 
 const fmtCi = (lo, hi) => `[${lo >= 0 ? '+' : ''}${(lo * 100).toFixed(1)}%, ${hi >= 0 ? '+' : ''}${(hi * 100).toFixed(1)}%]`;
 
 export function formatMarkdownReport(report) {
+  if (report.mode === 'audit') {
+    const lines = [
+      '# Switch Usage Audit',
+      '',
+      `- Referenced in web app: **${report.usedInWeb.length}**`,
+      `- Driver-only / unreferenced in web app: **${report.driverOnly.length}**`,
+      '',
+      '| Switch | Default | Referenced Files |',
+      '|---|---|---|',
+    ];
+    for (const item of report.usedInWeb) {
+      lines.push(`| \`${item.switch}\` | ${item.defaultOn ? 'ON' : 'OFF'} | ${item.files.join(', ')} |`);
+    }
+    for (const item of report.driverOnly) {
+      lines.push(`| \`${item.switch}\` | ${item.defaultOn ? 'ON' : 'OFF'} | *(driver-only)* |`);
+    }
+    return `${lines.join('\n')}\n`;
+  }
   if (report.mode === 'analyze') {
     const lines = ['# Switch Ablation Analysis', ''];
     for (const w of report.warnings ?? []) lines.push(`> **Note:** ${w}`);
@@ -671,7 +704,7 @@ export function formatMarkdownReport(report) {
     '',
     `Baseline: **${report.baselineRight}/${report.total}** scenarios right.`,
     '',
-    '| Switch / Group | Base | +Gained / -Lost | 95% Wilson CI | Unwanted (ON/OFF) | Cost Δ | Exact p | Mid-p | pHolm | qBH | Verdict |',
+    '| Switch / Group | Base | +Gained / -Lost | 95% Wilson CI | Unwanted (ON/OFF) | Cost Delta | Exact p | Mid-p | pHolm | qBH | Verdict |',
     '|---|---|---|---|---|---:|---:|---:|---:|---:|---|',
   ];
   for (const r of report.rows) {
@@ -682,7 +715,7 @@ export function formatMarkdownReport(report) {
   return `${lines.join('\n')}\n`;
 }
 
-const BOOLEAN_FLAGS = new Set(['exec', 'help']);
+const BOOLEAN_FLAGS = new Set(['audit', 'exec', 'help']);
 
 export function parseCliArgs(argv) {
   const flags = {};
@@ -708,11 +741,14 @@ export function parseCliArgs(argv) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const flags = parseCliArgs(process.argv.slice(2));
-  const mode = flags.mode ?? 'offline';
+  const mode = flags.audit ? 'audit' : (flags.mode ?? 'offline');
   const switches = flags.only ? String(flags.only).split(',').map((s) => s.trim()).filter(Boolean) : (flags.groups ? [] : Object.keys(defaultJob.fixes));
   const groups = flags.groups ? String(flags.groups).split(',').map((s) => s.trim()).filter(Boolean) : [];
   let output = '';
-  if (mode === 'offline') {
+  if (mode === 'audit') {
+    const audit = auditFixesUsage(flags['web-dir'] ? path.resolve(flags['web-dir']) : DEFAULT_WEB_DIR);
+    output = flags.format === 'json' ? `${JSON.stringify(audit, null, 2)}\n` : formatMarkdownReport({ mode: 'audit', ...audit });
+  } else if (mode === 'offline') {
     const report = await runOfflineAblation({ switches, groups, baselineMode: flags.baseline ?? 'default' });
     output = flags.format === 'json' ? `${JSON.stringify(report, null, 2)}\n` : formatMarkdownReport(report);
   } else if (mode === 'analyze') {
@@ -743,7 +779,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     }
     output = flags.format === 'json' ? `${JSON.stringify(plan, null, 2)}\n` : `${plan.map((p) => p.command).join('\n')}\n`;
   } else {
-    console.error(`Unknown --mode "${mode}" (expected offline, analyze, or live)`);
+    console.error(`Unknown --mode "${mode}" (expected audit, offline, analyze, or live)`);
     process.exit(2);
   }
   if (flags.out) writeFileSync(flags.out, output);

@@ -4,15 +4,20 @@
 // Dual-tempo gameplay role-codec extensions (`+gamePlay` & `ir.gameState.active === true`),
 // newest-first `[NOW, ...BEFORE]` frame labeling, action-field decoding (`hover`, `button`,
 // `holdMs`, `point + key`, `burst`), and isolated-budget `scheduleStrategistHint` (zero RegExp).
+import { isSensitiveControl } from '../lib/observation_store.mjs';
 import {
-  asPlan, isExtraOpAdvertised, isSensitiveControl, normalizePointToView,
-  PERSONAL_REFUSAL, resolvePointToControl, VIEW_BOX,
+  asPlan, isExtraOpAdvertised, normalizePointToView,
+  PERSONAL_REFUSAL, resolvePointToControl as rawResolvePointToControl, VIEW_BOX,
 } from './ir.mjs';
+const resolvePointToControl = (pt, controls) => {
+  const h = rawResolvePointToControl(pt, controls);
+  return { control: h.control, sensitive: Boolean(h.sensitive || (h.control && isSensitiveControl(h.control))) };
+};
 
 export const GAME_FRAME_ORDER_RULE = 'Image 1 = current screen (NOW — use for all coordinates); Image 2 = previous screen (BEFORE last move).';
 const MOLMO_MOVE_ACTS = new Set(['mouse_move', 'move', 'hover', 'cursor_move']);
 const TYPABLE_KINDS = new Set(['text field', 'number field', 'date field', 'time field', 'search field', 'field', 'dropdown', 'list', 'slider']);
-const isTypable = (k = '') => TYPABLE_KINDS.has(k) || String(k).includes('field');
+const isTypable = (k = '') => { const kind = String(k ?? ''); return TYPABLE_KINDS.has(kind) || kind.includes('field'); };
 
 export const isGameplayActive = (ir = {}) => Boolean(ir?.fixes?.gamePlay && ir?.gameState?.active === true);
 
@@ -183,7 +188,7 @@ export function wrapMolmoGameplayCodec(baseMolmo) {
       }
       if (act === 'key' && isGameplayActive(ir)) {
         const chord = [args.keys ?? args.key ?? []].flat().map((k) => (k === ' ' ? 'Space' : String(k).trim())).filter(Boolean).join('+');
-        const hasFocusedField = (ir.controls ?? []).some((c) => c.n > 0 && !c.out && isTypable(c.kind) && (c.isFocused || String(c.now ?? '').includes('has the cursor')));
+        const hasFocusedField = (ir.controls ?? []).some((c) => c.n > 0 && !c.out && isTypable(c.kind) && Boolean(c.isFocused || c.focused));
         if (chord && !isTypable(hit.control?.kind) && !hasFocusedField) {
           return decodeGameplayPlanFields({ ...args, point: pt }, asPlan({ op: 'key', key: chord, ...(pt && { point: pt, coordSpace: 'view' }), rationale: thought, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' }), ir);
         }

@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// Slice-1 planner request, moment assembly, and standing projection for `tasks/job/loop.mjs`,
+// Slice-1 planner request and moment assembly helpers for `tasks/job/loop.mjs`,
 // gating `[NOW, BEFORE]` frames and `ir.gameState` strictly on `fixes.gamePlay && job.gameplay.isActive(...)` (`P1`).
 import { isSensitiveControl, sanitizeObservationControls, syncPermissionEpoch } from '../../lib/observation_store.mjs';
-import { VERIFICATION_STATUS } from '../../lib/records.mjs';
 import { begun, examples, moments, rules } from '../../models/index.mjs';
+import { buildAgentStanding } from './conversation.mjs';
 import { bindStepPlanSource, boardOf, drawFacts } from './drawing_session.mjs';
 import { elsewhereNote, isQuestion } from './guard.mjs';
 import { drawingsOn, mapExamples, mapRules } from './map/index.mjs';
 import { checked, moment, namesOn } from './moment.mjs';
 import { navHintFor, pairWords } from './questions.mjs';
 import { aimed } from './steps.mjs';
+import { resolveQuestionIntent } from './tell.mjs';
 
+export { buildAgentStanding };
 export const textPart = (words) => ({ type: 'text', text: words });
 export const picturePart = (url) => ({ type: 'image_url', image_url: { url } });
 
 export function safeStepWhy(step, controls) {
-  const foc = controls?.find((c) => c && c.n !== 0 && (c.isFocused === true || String(c.now ?? '').includes('has the cursor')));
+  const foc = controls?.find((c) => c && c.n !== 0 && (c.isFocused === true || c.focused === true || String(c.now ?? '').split(';')[0].trim() === 'has the cursor'));
   const t = aimed(controls, step) ?? ((step?.do === 'key' || step?.do === 'hotkey') ? foc : null);
   if (!t || !(t.redacted || isSensitiveControl(t))) return step?.why;
   let why = String(step?.why ?? '');
@@ -42,22 +44,6 @@ export const readScopeOf = (screen, job) => ({
   docGeneration: Number(screen?.docGeneration ?? screen?.source?.docGeneration ?? screen?.source?.windowGeneration ?? job?.latestObs?.docGeneration ?? 1) || 1,
   taskRevision: Number(job?.taskRevision ?? 1) || 1,
 });
-
-export function buildAgentStanding(job, endedText) {
-  if (!job) return null;
-  const isPlainDone = job.ending === endedText || job.ending === 'Done, as far as I can see. Please look at the page.';
-  const unv = [VERIFICATION_STATUS.CONFIRMED_FAILURE, VERIFICATION_STATUS.UNKNOWN, VERIFICATION_STATUS.ATTEMPTED_UNVERIFIED].includes(job.verification?.status);
-  const submitted = job.pressed.length || unv ? [] : (job.executionGraph?.decisions() ?? []).filter((d) => d.verdict === 'authorized' && d.operation?.isCommit).flatMap((d) => {
-    const ev = job.executionGraph.deriveOperationEvidence(d.operationId);
-    return ev.dispatches.length && ev.receipt?.status === 'ok' ? [`${d.operation.said || d.operation.actionKind} (${ev.receipt.stateDelta?.prose || ev.receipt.code})`] : [];
-  });
-  return {
-    job: job.typed || job.written || job.asSaid || '', state: job.state, ending: job.ending,
-    question: job.asks?.words ?? '', answer: job.state === 'done' && job.ending && !isPlainDone ? job.ending : '',
-    steps: job.past.map(({ said, result }) => `${said} (${result})`),
-    pressed: job.pressed.map((about) => `${about} (the page changed)`), submitted, waited: Boolean(job.waited),
-  };
-}
 
 export function buildInWritingPrompt({ screen, fixes, sessionHistory, job }) {
   const [scope, controls] = [readScopeOf(screen, job), job.latestObs?.controls ?? sanitizeObservationControls(screen.controls ?? [])];
@@ -108,9 +94,10 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
     const h = job.gameplay.nextHintSignal(signal);
     graph.scheduleHint({ ir, screen, signal: h.signal, generation: h.generation, onHint: (txt, gen) => job.gameplay?.setMacroHint?.(txt, gen) });
   }
+  const allowTell = Boolean(fixes.tell && resolveQuestionIntent(written, job) !== false);
   const parts = {
     sound: job.sound, ir, capturePermissionEpoch, graphRole: 'planner', directPlan: true,
-    instructions: rules(fixes, fixes.tell && isQuestion(written, fixes), fixes.map ? mapRules(shown) : '') + examples(fixes, fixes.map ? mapExamples(shown) : [], shown),
+    instructions: rules(fixes, allowTell, fixes.map ? mapRules(shown) : '') + examples(fixes, fixes.map ? mapExamples(shown) : [], shown),
     after: [...(screenshotUrl ? [picturePart(screenshotUrl)] : []), ...extraImages.filter(Boolean).map(picturePart), textPart(now)], maxTokens,
   };
   const begins = fixes.begin ? begun(checked({ written, controls, seen, past, pairs, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope }, fixes), past) : '';

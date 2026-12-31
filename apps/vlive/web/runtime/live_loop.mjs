@@ -11,11 +11,13 @@ import {
 } from './duplex_guard.mjs';
 import { ClickTracker } from './live_clicks.mjs';
 import { OrderSettlement } from './live_order.mjs';
+import { PATIENT_PAUSE_MS, speakerGate } from './speaker_gate.mjs';
 import { Steps, toolsOf } from './steps.mjs';
 
 export { negotiateVisualTransport, stripDataUrlPrefix, supportsDuplexVideoFrames };
 
 const [REPROMPT_MS, AFTER_SPEECH_MS, UNANSWERED_MS, MAX_FRUITLESS] = [1000, 2000, 3000, 3];
+const IGNORED_STEP_OUTCOMES = new Set(Object.keys({ stale: 1, replaced: 1, speaking: 1, spoken: 1, dropped: 1, cancelled: 1, failed: 1 }));
 
 export function sessionUpdate(model, sampleRate, task) {
   const autoResponse = Boolean((resolveAdapterForModel?.(model) ?? activeModel())?.capabilities?.supportsModelNativeTurnPolicy);
@@ -32,7 +34,7 @@ export function sessionUpdate(model, sampleRate, task) {
 }
 
 export class Agent {
-  #timer = null; #screenshots = new Map(); #steps; #order; #clicks; #plan = null; #calls = new Set();
+  #timer = null; #patientTimer = null; #screenshots = new Map(); #steps; #order; #clicks; #plan = null; #calls = new Set();
   #asked = false; #askWhenMoved = false; #busy = false; #called = false; #waited = false; #fruitless = 0;
   #shownLayout = null; #last = null; #request = null; #replayedMs = 0; #replayed = false; #restart = false;
   #passedOver = false; #askedAgain = false; #replay = null; #admittedLayout = null; #settled = true;
@@ -71,7 +73,7 @@ export class Agent {
     this.#supportsTextTurn = capabilities?.supports_text_only_turn === true || (!this.#nativeTurnPolicy && capabilities?.supports_text_only_turn !== false);
     const transport = negotiateVisualTransport(capabilities, adapterCaps);
     if (transport !== 'none') this.#visualTransport = transport;
-    this.#videoEveryAppend = Boolean(capabilities?.required_input_modalities?.includes?.('video'));
+    this.#videoEveryAppend = Boolean(capabilities?.required_input_modalities?.some?.((m) => m === 'video'));
     const [period, sr] = [Number(capabilities?.chunk_period_ms), Number(capabilities?.sample_rate_hz)];
     this.#chunkPeriodMs = Number.isFinite(period) && period > 0 ? period : 1000;
     if (Number.isFinite(sr) && sr > 0) this.#sampleRate = sr;
@@ -105,7 +107,8 @@ export class Agent {
 
   #resume() {
     const replay = this.#replay;
-    [this.#replay, this.#busy, this.#awaitingNextObs] = [null, false, false];
+    clearTimeout(this.#patientTimer);
+    [this.#patientTimer, this.#replay, this.#busy, this.#awaitingNextObs] = [null, null, false, false];
     this.#respGuard.tombstone();
     this.#calls.clear();
     const isEarlier = this.#request?.goesOn && !this.#steps.done.length;
@@ -120,6 +123,8 @@ export class Agent {
     this.active = false;
     this.#respGuard.tombstone();
     clearTimeout(this.#timer);
+    clearTimeout(this.#patientTimer);
+    this.#patientTimer = null;
     this.screen.forget?.();
     this.#steps.stop();
     this.waitFor(0);
@@ -199,6 +204,11 @@ export class Agent {
         this.#admittedLayout = this.#screenshots.get(event.item?.id) ?? this.#admittedLayout;
         break;
       case 'input_audio_buffer.speech_started':
+        if (this.#patientTimer) {
+          clearTimeout(this.#patientTimer);
+          this.#patientTimer = null;
+          break;
+        }
         this.#respGuard.tombstone();
         this.#replayed = event.audio_start_ms < this.#replayedMs;
         [this.#askWhenMoved, this.#awaitingNextObs, this.#order.comparing] = [false, false, false];
@@ -208,23 +218,15 @@ export class Agent {
         if (!this.#replayed) this.waitFor(0);
         this.#clicks.decided();
         break;
-      case 'input_audio_buffer.speech_stopped': {
-        const leftOver = !this.#replayed && !this.#settled;
-        if (!this.#replayed) {
-          this.#clicks.keepLast(this.#request, this.#steps.done);
-          this.#clicks.keepBefore(this.#steps.done);
-          this.#order.reset();
-          if (!leftOver) this.screen.forget?.();
-          [this.#request, this.#settled, this.#clicks.meant, this.#clicks.hits, this.#askedAgain] = [null, false, null, 0, false];
+      case 'input_audio_buffer.speech_stopped':
+        if (speakerGate.mode === 'patient' || Boolean(this.task?.fixes?.patientPause)) {
+          clearTimeout(this.#patientTimer);
+          this.#patientTimer = setTimeout(() => { this.#patientTimer = null; if (this.active) this.#finishSpeechStopped(event); }, PATIENT_PAUSE_MS);
+          this.#patientTimer.unref?.();
+          break;
         }
-        this.#steps.speechStopped({ sameRequest: this.#replayed });
-        [this.#passedOver, this.#waited, this.#fruitless, this.#restart, this.#last] = [false, false, 0, false, null];
-        this.#clicks.clearPressed();
-        if (this.task.asksStop) this.hold(MAX_HOLD_MS);
-        this.note('speech_stopped', { ms: event.audio_end_ms, replayed: this.#replayed, ...(leftOver && { leftOver }) });
-        this.#askIn(AFTER_SPEECH_MS);
+        this.#finishSpeechStopped(event);
         break;
-      }
       case 'response.created': {
         clearTimeout(this.#timer);
         const nextId = typeof event.response?.id === 'string' ? event.response.id : '';
@@ -258,6 +260,23 @@ export class Agent {
     }
   }
 
+  #finishSpeechStopped(event) {
+    const leftOver = !this.#replayed && !this.#settled;
+    if (!this.#replayed) {
+      this.#clicks.keepLast(this.#request, this.#steps.done);
+      this.#clicks.keepBefore(this.#steps.done);
+      this.#order.reset();
+      if (!leftOver) this.screen.forget?.();
+      [this.#request, this.#settled, this.#clicks.meant, this.#clicks.hits, this.#askedAgain] = [null, false, null, 0, false];
+    }
+    this.#steps.speechStopped({ sameRequest: this.#replayed });
+    [this.#passedOver, this.#waited, this.#fruitless, this.#restart, this.#last] = [false, false, 0, false, null];
+    this.#clicks.clearPressed();
+    if (this.task.asksStop) this.hold(MAX_HOLD_MS);
+    this.note('speech_stopped', { ms: event.audio_end_ms, replayed: this.#replayed, ...(leftOver && { leftOver }) });
+    this.#askIn(AFTER_SPEECH_MS);
+  }
+
   #call(item, respId = '') {
     if (this.#respGuard.isStale(respId)) return;
     if (this.#clicks.later(() => this.#call(item, respId))) return;
@@ -280,7 +299,7 @@ export class Agent {
       if (outcome === 'hit') {
         this.#fruitless = 0;
         this.#clicks.hits += 1;
-      } else if (!['stale', 'replaced', 'speaking', 'spoken', 'dropped', 'cancelled', 'failed'].includes(outcome) && !this.screen.wasFixed) this.#fruitless += 1;
+      } else if (!IGNORED_STEP_OUTCOMES.has(outcome) && !this.screen.wasFixed) this.#fruitless += 1;
       const missed = !this.task.plans && ['empty', 'another'].includes(outcome);
       if (missed && step.arguments === this.#last && this.#clicks.hits > 0) this.#restart = true;
       this.#last = step.arguments;

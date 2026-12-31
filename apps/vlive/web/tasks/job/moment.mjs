@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// Zero-regex step prompt formatter (`moment`): the job, steps so far, controls in/out of sight, scroll reach, and verified page facts.
+// Zero-regex, zero-wordlist step prompt formatter (`moment`): the job, steps so far, controls in/out of sight, scroll reach, and verified page facts.
 import { colourOf, detectWritingScripts, isWordGrapheme, normalizeTokens } from '../../lib/text.mjs';
 import { moments } from '../../models/index.mjs';
 import { formatDomFacts } from './dom_check.mjs';
@@ -17,66 +17,58 @@ import { bare, isMarked } from './words.mjs';
 
 const MOST_STEPS = 20;
 const BESIDE_A_NAME = 3;
-const PRESS_VERBS = new Set(['click', 'press', 'hit', 'push', 'tap']);
-const NO_NAME_SET = new Set(['on', 'the', 'it', 'them', 'their', 'any', 'all', 'one', 'here', 'below', 'above', 'button', 'link', 'enter']);
-const ROLE_WORDS = new Set(['button', 'link', 'item', 'tab']);
-const NAMED_WORDS = new Set(['named', 'labeled', 'called']);
+const QUOTE_DELIMS = [['"', '"'], ['“', '”'], ['「', '」'], ['«', '»']];
 
-const isDrawing = ({ kind = '' }) => kind.includes('drawn') || kind.includes('corners');
-const isAsciiWord = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_';
 const isAsciiDigit = (c) => c >= '0' && c <= '9';
 const isUnicodeLetter = (ch) => Boolean(ch) && (ch.toLowerCase() !== ch.toUpperCase() || (isWordGrapheme(ch) && detectWritingScripts(ch).size > 0 && !isAsciiDigit(ch)));
+const isDrawing = ({ kind = '' }) => {
+  const parts = String(kind ?? '').split(' ');
+  return parts[0] === 'drawn' || parts.at(-1) === 'corners';
+};
 
-function consumePrefixWord(s, pos, allowed) {
-  if (s[pos] !== ' ') return pos;
-  let end = pos + 1;
-  while (end < s.length && isAsciiWord(s[end])) end += 1;
-  const word = s.slice(pos + 1, end).toLowerCase();
-  return allowed.has(word) ? end : pos;
+export function sanitizeDomPromptText(raw) {
+  if (raw == null || raw === false) return raw;
+  let out = '';
+  for (const ch of String(raw)) {
+    if (ch === '\r' || ch === '\n') out += ' ';
+    else if (ch !== '"' && ch !== '“' && ch !== '”') out += ch;
+  }
+  return out;
 }
 
-export function wantedIn(job, onlyQuoted) {
-  const s = String(job ?? '');
-  const found = [];
-  for (let i = 0; i < s.length;) {
-    if (!isAsciiWord(s[i])) { i += 1; continue; }
-    let j = i;
-    while (j < s.length && isAsciiWord(s[j])) j += 1;
-    const verb = s.slice(i, j).toLowerCase();
-    if (PRESS_VERBS.has(verb)) {
-      let p = j;
-      p = consumePrefixWord(s, p, new Set(['on']));
-      p = consumePrefixWord(s, p, new Set(['the']));
-      if (s.slice(p).toLowerCase().startsWith(' folder or file') && !isAsciiWord(s[p + 15] ?? '')) p += 15;
-      else p = consumePrefixWord(s, p, ROLE_WORDS);
-      p = consumePrefixWord(s, p, NAMED_WORDS);
-      if (s[p] === ' ') {
-        const q = p + 1;
-        if (s[q] === '"') {
-          const close = s.indexOf('"', q + 1);
-          if (close > q + 1) {
-            const name = s.slice(q + 1, close);
-            if (!NO_NAME_SET.has(name.toLowerCase())) found.push(name);
-            i = close + 1;
-            continue;
-          }
-        } else if (!onlyQuoted && isAsciiWord(s[q] ?? '')) {
-          let wEnd = q;
-          while (wEnd < s.length && isAsciiWord(s[wEnd])) wEnd += 1;
-          const word = s.slice(q, wEnd);
-          const tail = s.slice(wEnd);
-          const tailLow = tail.toLowerCase();
-          const okEnd = !tail || tail[0] === '.' || tail[0] === ',' || tail[0] === '\n' || tail[0] === '\r' ||
-            (tailLow.startsWith(' button') && !isAsciiWord(tailLow[7] ?? '')) ||
-            (tailLow.startsWith(' when done') && !isAsciiWord(tailLow[10] ?? '')) ||
-            ((tail[0] === '.' || tail[0] === ',') && tailLow.slice(1).startsWith(' when done') && !isAsciiWord(tailLow[11] ?? ''));
-          if (okEnd && !NO_NAME_SET.has(word.toLowerCase())) found.push(word);
-        }
-      }
-    }
-    i = j;
+function sanitizeDomNow(raw) {
+  if (raw == null || raw === false) return raw;
+  const s = String(raw);
+  const q1 = s.indexOf(' "');
+  if (q1 > 0 && s.endsWith('"')) {
+    const head = sanitizeDomPromptText(s.slice(0, q1));
+    const inner = sanitizeDomPromptText(s.slice(q1 + 2, -1));
+    return `${head} "${inner}"`;
   }
-  return found;
+  return sanitizeDomPromptText(s);
+}
+
+function extractQuotedTargets(text) {
+  const [s, out] = [String(text ?? ''), []];
+  for (let i = 0; i < s.length; ) {
+    const pair = QUOTE_DELIMS.find(([open]) => s.startsWith(open, i));
+    const end = pair ? s.indexOf(pair[1], i + pair[0].length) : -1;
+    if (!pair || end === -1) { i += 1; continue; }
+    if (end > i + pair[0].length) out.push(s.slice(i + pair[0].length, end));
+    i = end + pair[1].length;
+  }
+  return out;
+}
+
+export function wantedIn(job, onlyQuoted = false) {
+  void onlyQuoted;
+  if (job && typeof job === 'object') {
+    const refs = job.turnIntent?.references ?? job.references ?? [];
+    const fromRefs = Array.isArray(refs) ? refs.map((r) => String(r?.anchorLabel ?? r?.hint ?? '').trim()).filter(Boolean) : [];
+    const text = String(job.written ?? job.typed ?? job.asSaid ?? job.text ?? '');
+    return [...new Set([...fromRefs, ...extractQuotedTargets(text)])];
+  }
+  return extractQuotedTargets(job);
 }
 
 const wordsIn = (text) => bare(text).split(' ').length;
@@ -90,30 +82,41 @@ function extractBelowDy(now) {
   return p > idx + 15 ? s.slice(idx + 15, p) : '';
 }
 
+const hasMoreAbove = (c) =>
+  Boolean(c?.moreAbove) ||
+  String(c?.now ?? '').split(', ').some((part) => {
+    const toks = normalizeTokens(part);
+    return toks.length === 2 && toks[0] === 'more' && toks[1] === 'above';
+  });
+
+const hasMoreBelow = (c) =>
+  Boolean(c?.moreBelow || extractBelowDy(c?.now)) ||
+  String(c?.now ?? '').split(', ').some((part) => {
+    const toks = normalizeTokens(part);
+    return toks[0] === 'more' && toks[1] === 'below';
+  });
+
 function reach(box, isOnly, fixes) {
-  const now = box.now ?? '';
-  const down = extractBelowDy(now);
-  const up = now.includes('more above');
+  const down = extractBelowDy(box.now ?? '');
+  const up = hasMoreAbove(box);
   const plain = isOnly ? moments.THE_PAGE : moments.scrollArea(box.tag ?? box.n, box.x, box.y);
-  const area = box.name ? moments.namedArea(box.name, !isOnly && marked(box.n, fixes)) : plain;
+  const cleanBoxName = sanitizeDomPromptText(box.name);
+  const area = cleanBoxName ? moments.namedArea(cleanBoxName, !isOnly && marked(box.n, fixes)) : plain;
   return down ? moments.goesOnBelow(area, down, up) : moments.endsHere(area, up);
 }
 
 function around({ controls, job }, fixes) {
   const boxes = controls.filter(({ kind }) => kind === 'scroll area');
-  const inner = controls.filter(({ kind, now = '' }) => kind !== 'scroll area' && (now.includes('more below') || now.includes('more above')));
+  const inner = controls.filter((c) => c.kind !== 'scroll area' && (hasMoreBelow(c) || hasMoreAbove(c)));
   const far = boxes.length
     ? boxes.map((box) => reach(box, boxes.length === 1, fixes)).join(' ')
     : inner.length
       ? ''
       : moments.NO_SCROLL;
-  const drawing =
-    fixes.point && controls.some(({ kind = '' }) => kind.startsWith('drawn') || kind.includes('corners'))
-      ? moments.FREE_PLACE
-      : '';
+  const drawing = fixes.point && controls.some(isDrawing) ? moments.FREE_PLACE : '';
 
   const texts =
-    fixes.finds && controls.some(({ opens, now }) => opens || normalizeTokens(now ?? '').includes('closed'))
+    fixes.finds && controls.some(({ opens, value, now }) => opens || value === 'closed' || normalizeTokens(now ?? '')[0] === 'closed')
       ? controls.filter(({ n }) => !n).map(({ name }) => name)
       : [];
   const isPart = (text, name) => texts.includes(text) && wordsIn(text) > wordsIn(name) + BESIDE_A_NAME;
@@ -137,6 +140,11 @@ function around({ controls, job }, fixes) {
     .join(' ');
 }
 
+function sanitizeBeside(beside) {
+  if (!beside || typeof beside !== 'object') return beside;
+  return Object.fromEntries(Object.entries(beside).map(([k, v]) => [k, sanitizeDomPromptText(v)]));
+}
+
 function line(one, fixes) {
   const { n, tag, now, opens, colour, out, x, y, w, h, down } = one;
   const round = (...place) => place.map(Math.round).join(',');
@@ -144,14 +152,26 @@ function line(one, fixes) {
     fixes.point && down !== undefined
       ? moments.fromTo(round(x - w / 2, y + ((down ? -1 : 1) * h) / 2), round(x + w / 2, y + ((down ? 1 : -1) * h) / 2))
       : moments.sized(w, h);
-  const thing = called(one);
+  const safeCtrl = {
+    ...one,
+    name: sanitizeDomPromptText(one.name),
+    of: sanitizeDomPromptText(one.of),
+    place: sanitizeDomPromptText(one.place),
+    sign: sanitizeDomPromptText(one.sign),
+  };
+  const thing = called(safeCtrl);
   return moments.listLine({
     letter: n && (tag ?? n),
     thing,
-    ...(fixes.map && { sign: !thing.startsWith(one.sign) && one.sign, beside: one.beside, under: one.under, seat: one.seat }),
-    now,
+    ...(fixes.map && {
+      sign: !thing.startsWith(safeCtrl.sign) && safeCtrl.sign,
+      beside: sanitizeBeside(one.beside),
+      under: sanitizeDomPromptText(one.under),
+      seat: one.seat,
+    }),
+    now: sanitizeDomNow(now),
     opens: fixes.opens && opens,
-    colour: colour && (fixes.colour ? colourOf(colour).name : colour),
+    colour: colour && (fixes.colour ? colourOf(colour).name : sanitizeDomPromptText(colour)),
     at: !out && `${x},${y}`,
     size: !out && isDrawing(one) && size,
   });
@@ -166,10 +186,16 @@ function withCards(some, fixes) {
     const parts = some.filter((other) => other.inCard?.id === inCard.id);
     const isFirst = !done.has(`group ${inCard.group}`);
     done.add(inCard.id).add(`group ${inCard.group}`);
+    const cleanTitle = sanitizeDomPromptText(inCard.title ?? '');
+    const titleParts = String(inCard.title ?? '').split(': ');
     const said = parts
-      .filter(({ n, name }) => n || !inCard.title.split(': ').includes(name))
-      .map((part) => (part.n ? line({ ...part, place: '', of: part.name === part.of || part.of === inCard.title ? '' : part.of, out: part.out || 'here' }, fixes) : part.name));
-    return [{ told: (isFirst ? moments.cardsHead(inCard.count, inCard.layout) : '') + moments.cardLine(inCard.at, inCard.title, said) }];
+      .filter(({ n, name }) => n || !titleParts.includes(name))
+      .map((part) =>
+        part.n
+          ? line({ ...part, place: '', of: part.name === part.of || part.of === inCard.title ? '' : part.of, out: part.out || 'here' }, fixes)
+          : sanitizeDomPromptText(part.name),
+      );
+    return [{ told: (isFirst ? moments.cardsHead(inCard.count, sanitizeDomPromptText(inCard.layout)) : '') + moments.cardLine(sanitizeDomPromptText(inCard.at), cleanTitle, said) }];
   });
 }
 
@@ -185,7 +211,8 @@ function placeFacts(controls, job) {
   for (const group of parts.values()) {
     const cards = [...Map.groupBy(group, ({ inCard }) => inCard.id).values()].map((all) => {
       const { title, at, seat } = all[0].inCard;
-      return { title, text: title, words: all.map(({ name }) => name).join(' · '), where: at, ...seat };
+      const safeTitle = sanitizeDomPromptText(title);
+      return { title: safeTitle, text: safeTitle, words: all.map(({ name }) => sanitizeDomPromptText(name)).join(' · '), where: sanitizeDomPromptText(at), ...seat };
     });
     if (cards.length < 3 || cards.length < group[0].inCard.count) continue;
     const isInRows = cards.every(({ row }) => row !== undefined) && cards.some(({ row }) => row > 0);
@@ -198,10 +225,12 @@ function placeFacts(controls, job) {
     if (job && isInRows) facts.push(...countedInRows(job, cards));
     const inLine = cards.toSorted((one, other) => parseInt(one.where, 10) - parseInt(other.where, 10)).map(({ title, where }) => title || where);
     const { layout = '' } = group[0].inCard;
-    if (job && layout.startsWith('from ')) facts.push(...countedBack(job, layout === 'from top to bottom' ? inLine : [], layout === 'from left to right' ? inLine : []).map(moments.countedCards));
+    const isVertical = layout === 'from top to bottom';
+    const isHorizontal = layout === 'from left to right';
+    if (job && (isVertical || isHorizontal)) facts.push(...countedBack(job, isVertical ? inLine : [], isHorizontal ? inLine : []).map(moments.countedCards));
   }
   const areas = controls.filter(({ beside }) => beside);
-  if (!job || isAboutAmount(job)) facts.push(...inOrder(areas.map(({ name }) => ({ text: name, where: headBeforePunct(name) }))));
+  if (!job || isAboutAmount(job)) facts.push(...inOrder(areas.map(({ name }) => ({ text: sanitizeDomPromptText(name), where: sanitizeDomPromptText(headBeforePunct(name)) }))));
   return facts.filter(Boolean);
 }
 
@@ -225,25 +254,31 @@ function tiles(controls) {
   return [moments.markedNow(listed(on), listed(off))];
 }
 
-const didNothing = (r = '') => r.startsWith('nothing') || r.startsWith('not ') || r.startsWith('refused') || r.includes('the page says: ');
+function didNothing(entry) {
+  const st = entry?.outcome?.status ?? entry?.driverReceipt?.status ?? entry?.receiptStatus;
+  if (st) return st !== 'ok';
+  const [first, second, third] = normalizeTokens(entry?.result ?? '');
+  return first === 'nothing' || first === 'not' || first === 'refused' || (first === 'the' && second === 'page' && third === 'says');
+}
 
 function cleanReason(why = '') {
-  const idx = why.includes('. So: ') ? why.indexOf('. So: ') : why.indexOf(' So: ');
+  const idx = why.indexOf('. So: ');
   let head = idx >= 0 ? why.slice(0, idx) : why;
   while (head.endsWith(' ') || head.endsWith('.')) head = head.slice(0, -1);
-  return head;
+  return sanitizeDomPromptText(head);
 }
 
 function stepsSoFar(past, fixes, controls = [], latestObs = null) {
   const steps = [];
-  for (const { said, result, why } of past) {
+  for (const entry of past) {
+    const { said, result, why } = entry;
     const last = steps.at(-1);
     if (last?.said === said && last.result === result) last.times += 1;
-    else steps.push({ said, result, why, times: 1 });
+    else steps.push({ said, result, why, entry, times: 1 });
   }
   const shown = steps.slice(-MOST_STEPS);
-  const reasons = shown.map(({ result, why }) => (fixes.careful && why && !didNothing(result) ? cleanReason(why) : ''));
-  const told = shown.map((step, index) => ({ ...step, why: reasons.indexOf(reasons[index]) === index && reasons[index] }));
+  const reasons = shown.map(({ entry, why }) => (fixes.careful && why && !didNothing(entry) ? cleanReason(why) : ''));
+  const told = shown.map(({ said, result, times }, index) => ({ said, result, times, why: reasons.indexOf(reasons[index]) === index && reasons[index] }));
   if (fixes.stateLedger && told.length) inTime.applyLedger?.(told, past?.executionGraph ?? past, latestObs ?? controls);
   return moments.stepsSoFar(told, steps.length > shown.length);
 }
@@ -285,9 +320,10 @@ function hasLiveWatchControl(controls) {
   return controls.some((c) => {
     if (c.restless) return true;
     if (c.out) return false;
-    if (c.kind === 'drawing' || c.kind === 'corners') return true;
-    const hay = `${c.name ?? ''} ${c.now ?? ''}`.toLowerCase();
-    return hay.includes('switched off') || hay.includes('loading') || hay.includes('waiting') || hay.includes('°c') || hay.includes('°f');
+    if (c.disabled === true || c.busy === true) return true;
+    if (c.kind === 'drawing' || c.kind === 'corners' || c.kind === 'progressbar' || c.kind === 'timer') return true;
+    if (c.role === 'progressbar' || c.role === 'timer' || c.role === 'status') return true;
+    return `${c.name ?? ''} ${c.now ?? ''}`.includes('°');
   });
 }
 
@@ -304,11 +340,11 @@ export function moment({ job: rawJob, written = '', spoken = true, past, control
       .join('\n');
   const [here, below, above] = [side(''), side('below'), side('above')];
 
-  const names = namesOn(controls);
+  const names = namesOn(controls).map(sanitizeDomPromptText);
   const similar = fixes.alike && spoken && written ? alike(written, names) : [];
   const earlier =
     fixes.alike && fixes.met && spoken && written
-      ? alike(written, [...names, ...met]).filter(([name]) => !similar.some(([one]) => one === name))
+      ? alike(written, [...names, ...met.map(sanitizeDomPromptText)]).filter(([name]) => !similar.some(([one]) => one === name))
       : [];
   const asOnPage = similar.length ? asSeen(written, names) : written;
   const facts = [

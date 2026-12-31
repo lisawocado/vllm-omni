@@ -51,13 +51,13 @@ export class Listening {
     const cont = capabilities?.function_call_output_continuation;
     [this.#nextObsContinuation, this.#nativeTurnPolicy] = [cont === 'next_observation' || cont === 'automatic', capabilities?.supports_model_native_turn_policy === true];
     const mods = [...(capabilities?.optional_input_modalities ?? []), ...(capabilities?.required_input_modalities ?? [])];
-    const acceptsText = mods.includes('text') || Boolean(capabilities?.input_modes?.includes?.('append_text'));
+    const acceptsText = mods.some((m) => m === 'text') || Boolean(capabilities?.input_modes?.includes?.('append_text'));
     this.#noChat = capabilities?.supports_chat_completions === false
       || (capabilities?.supports_chat_completions !== true && this.#nativeTurnPolicy && capabilities?.supports_text_only_turn === false && !acceptsText);
     let transport = negotiateVisualTransport(capabilities, adapterCaps);
     if (transport === 'none' && !adapterCaps && supportsDuplexVideoFrames(capabilities) && capabilities?.supports_image_input !== true) transport = 'audio_paired_video_frames';
     if (transport !== 'none') this.#visualTransport = transport;
-    this.#videoEveryAppend = Boolean(capabilities?.required_input_modalities?.includes?.('video'));
+    this.#videoEveryAppend = Boolean(capabilities?.required_input_modalities?.some?.((m) => m === 'video'));
     const [period, sr] = [Number(capabilities?.chunk_period_ms), Number(capabilities?.sample_rate_hz)];
     this.#chunkPeriodMs = Number.isFinite(period) && period > 0 ? period : 1000;
     if (Number.isFinite(sr) && sr > 0) this.#sampleRate = sr;

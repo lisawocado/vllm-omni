@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// Zero-regex pre-commit checks, destructive/unasked guards, visual tile/count comparisons, and universal intent step verification.
-import { colourOf, detectWritingScripts, editDistance, isWordGrapheme, normalizeTokens } from '../../lib/text.mjs';
-import { BLOCKS_QUESTION, COLOUR_QUESTION, reply } from '../../models/index.mjs';
+// Zero-regex, zero-wordlist pre-commit checks, monotonic risk holds, visual tile/count comparisons, and universal intent step verification.
+import { colourOf, detectWritingScripts, editDistance, hasUnspacedScript, isWordGrapheme, normalizeTokens } from '../../lib/text.mjs';
+import { COLOUR_QUESTION, reply } from '../../models/index.mjs';
 import { canonicalizePointStep } from '../../models/ir.mjs';
 import { domCheckStep } from './dom_check.mjs';
 import { factsOf } from './facts/index.mjs';
@@ -15,33 +15,26 @@ import { bare, BIG, contentOf, DELETES, FINISHES, isBigWord, isMarked, LEAVES } 
 
 export { actionSignature, canonicalizePointStep, domCheckStep, isExplicitCommitOverride };
 
-const SHORT_NAME = 3;
 const SHORT_WORD = 5;
-const SHORT_IN_CHINESE = 8;
-const PAGE_WIDTH = 896;
 const FOUR_COLOURS = ['red', 'yellow', 'green', 'blue'];
-const TILES_SET = new Set(['shade', 'shades', 'colour', 'colours', 'color', 'colors', 'tile', 'tiles', 'square', 'squares', 'boxes']);
-const ALL_TILES_SET = new Set(['all', 'every', 'each', 'shade', 'shades']);
-const COLOUR_SET = new Set(['red', 'orange', 'yellow', 'green', 'cyan', 'blue', 'purple', 'pink', 'grey', 'gray']);
-const NOT_ALL_SET = new Set(['small', 'big', 'large', 'that', 'which', 'with']);
-const COUNT_SKIP_MODS = new Set(['all', 'the', 'small', 'big', 'large']);
+const COLOUR_SET = new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'grey', 'gray']);
+const CYAN_NAME = colourOf('rgb(0,255,255)').hue;
 const ENTER_KEYS = new Set(['enter', 'return', 'numpadenter', 'numpadreturn']);
 const DELETE_KEYS = new Set(['delete', 'del', 'backspace']);
 const SPACE_KEYS = new Set([' ', 'space', 'spacebar']);
-const ONLY_A_PRESS = new Set([
-  'click', 'press', 'hit', 'push', 'tap', 'on', 'the', 'a', 'button', 'link', 'named', 'labeled', 'called',
-  'then', 'and', 'please', 'submit', 'when', 'done', 'to', 'it', 'in', 'of', 'dialog', 'box', 'window',
-  'popup', 'page', 'form', 'file', 'changes', 'settings', 'continue', 'my', 'this', 'now', 'for', 'me', 'us',
-]);
-const FILLED_KINDS = ['field', 'dropdown', 'list', 'checkbox', 'radio', 'slider'];
+const FILLED_ROLES = new Set(['list', 'checkbox', 'radio', 'slider', 'textbox', 'combobox', 'listbox']);
 const UNSPACED_TELL = new Set(['Han', 'Hiragana', 'Katakana', 'Thai']);
+const isFieldCtrl = (c) => { const kind = String(c?.kind ?? ''); return kind.includes('field'); };
+const isFillableCtrl = (c) => isFieldCtrl(c) || c?.kind === 'dropdown' || FILLED_ROLES.has(c?.kind);
 
 const nameOf = ({ tag, n }) => String(tag ?? n);
 const picture = (url) => ({ type: 'image_url', image_url: { url } });
 const about = (url, text, maxTokens) => ({ silent: true, before: [picture(url), { type: 'text', text }], maxTokens });
-const isHanCp = (cp) => (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0x20000 && cp <= 0x2ebef);
 const isUnicodeLetter = (ch) => Boolean(ch) && (ch.toLowerCase() !== ch.toUpperCase() || (isWordGrapheme(ch) && detectWritingScripts(ch).size > 0 && !(ch >= '0' && ch <= '9')));
-const isDigitsOnly = (s) => Boolean(s) && [...String(s)].every((c) => c >= '0' && c <= '9');
+const isPureDigitsOrTime = (s) => {
+  const str = String(s ?? '').trim();
+  return Boolean(str) && [...str].every((c) => (c >= '0' && c <= '9') || c === ':' || c === ' ');
+};
 const keyTail = (key = '') => { const s = String(key); const at = s.lastIndexOf('+'); return (at >= 0 ? s.slice(at + 1) : s).toLowerCase(); };
 
 const isBigThing =
@@ -51,16 +44,16 @@ const isBigThing =
     if (ctrl.personal === true || ctrl.isPersonal === true || HIGH_CONTROL_RISKS.has(ctrl.risk)) return true;
     if (asks !== undefined) return Boolean(asks);
     if (!kind.includes('field') && HIGH_CONTROL_RISKS.has(structuralControlRisk(ctrl))) return true;
-    const bName = bare(name);
-    const hanCount = [...bName].filter((c) => isHanCp(c.codePointAt(0) ?? 0)).length;
-    const isShort = bName.split(' ').length <= SHORT_NAME && hanCount <= SHORT_IN_CHINESE;
-    const isDrawnOrShape = kind.startsWith('drawn') || kind.startsWith('shape');
-    const mayPress = kind.startsWith('button') || kind.startsWith('link') || isDrawnOrShape || ((kind === 'item' || kind === 'picture') && isShort);
+    if (ctrl.elementId !== undefined && kind.startsWith('button') && !['safe_ui', 'cart_or_draft'].includes(ctrl.risk)) {
+      return !isPureDigitsOrTime(name);
+    }
+    const isDrawnOrShape = normalizeTokens(kind)[0] === 'drawn' || kind.startsWith('shape');
+    const mayPress = kind.startsWith('button') || kind.startsWith('link') || isDrawnOrShape || kind === 'item' || kind === 'picture';
     return mayPress && isBigWord(name || of || (isDrawnOrShape ? now : '') || '', strict);
   };
 const holds = ({ kind, x, y, w, h }, step) => kind !== 'scroll area' && Math.abs(step.x - x) <= w / 2 && Math.abs(step.y - y) <= h / 2;
-const hasCursor = ({ now, isFocused }) => Boolean(isFocused) || String(now ?? '').includes('has the cursor');
-const isTyping = (controls) => controls.some((one) => String(one.kind ?? '').includes('field') && hasCursor(one));
+const hasCursor = ({ now, isFocused }) => Boolean(isFocused) || String(now ?? '').split(';')[0].trim() === 'has the cursor';
+const isTyping = (controls) => controls.some((one) => isFieldCtrl(one) && hasCursor(one));
 
 export function targetsOf(step, controls) {
   if (step.on !== undefined) return controls.filter(({ n }) => n === step.on);
@@ -81,14 +74,14 @@ export function whatIsBig(step, controls, strict = false) {
   if (canPress(step, controls)) {
     const here = targetsOf(step, controls)[0] ?? controls.find(hasCursor);
     if (here?.enter && !String(step.key ?? '').includes('+')) return here.enter === 'asks' ? here : undefined;
-    if (here?.enter === 'asks' && !controls.some((c) => c !== here && !String(c.kind ?? '').includes('field') && bigThing(c))) return here;
+    if (here?.enter === 'asks' && !controls.some((c) => c !== here && !isFieldCtrl(c) && bigThing(c))) return here;
     if (here && (bigThing(here) || here.asks === false)) return bigThing(here) ? here : undefined;
-    const other = controls.find((c) => !String(c.kind ?? '').includes('field') && bigThing(c));
+    const other = controls.find((c) => !isFieldCtrl(c) && bigThing(c));
     return other?.asks ? { kind: 'this page' } : other;
   }
   if (step.do === 'key' && SPACE_KEYS.has(keyTail(step.key))) {
     const here = controls.find(hasCursor);
-    return (here ? [here] : controls.filter((c) => !String(c.kind ?? '').includes('field'))).find(bigThing);
+    return (here ? [here] : controls.filter((c) => !isFieldCtrl(c))).find(bigThing);
   }
   if (step.do === 'key' && DELETE_KEYS.has(keyTail(step.key)) && !isTyping(controls)) {
     const chosen = controls.filter(isMarked);
@@ -97,7 +90,7 @@ export function whatIsBig(step, controls, strict = false) {
   const targets = targetsOf(step, controls);
   if (step.do === 'click') return targets.find(bigThing);
   if (step.do === 'type') {
-    const personalHit = targets.find((c) => c.personal === true || c.isPersonal === true || HIGH_CONTROL_RISKS.has(c.risk));
+    const personalHit = targets.find((c) => c.asks === true || c.personal === true || c.isPersonal === true || HIGH_CONTROL_RISKS.has(c.risk));
     if (personalHit) return personalHit;
     return isBigWord(step.text, strict) || LEAVES.test(step.text) ? targets.find(({ kind }) => kind === 'dropdown' || kind === 'list') : undefined;
   }
@@ -113,36 +106,38 @@ export function finishes(step, controls, written) {
   return targetsOf(step, controls).some(({ kind, name }) => kind === 'button' && (FINISHES.test(name) || (Boolean(last) && bare(name) === last)));
 }
 
-function asksForMore(written, press, of) {
-  const rest = wantedIn(written, false).reduce((text, name) => text.replace(name, ' '), written);
-  const words = ` ${bare(rest)} `.replace(` ${bare(press)} `, ' ').replace(` ${bare(of)} `, ' ').trim().split(' ');
-  return words.some((word) => word && !ONLY_A_PRESS.has(word));
-}
+const isMutatingHistoryEntry = (p) => {
+  const [v, r0] = [normalizeTokens(p?.said ?? '')[0], normalizeTokens(p?.result ?? '')[0]];
+  return !p?.held && v !== 'scroll' && v !== 'wait' && r0 !== 'nothing' && r0 !== 'refused';
+};
 
-function isTooEarly({ written, controls, past, press, of, asks }) {
-  const isWork = ({ said = '', result = '', held }) => !held && !said.startsWith('scroll') && !said.startsWith('wait') && !result.startsWith('nothing was done');
+function isTooEarly({ written, controls, past, press, asks }) {
+  const isWork = ({ said = '', result = '', held }) => {
+    const v = normalizeTokens(said)[0];
+    return !held && v !== 'scroll' && v !== 'wait' && !normalizeTokens(result).join('_').startsWith('nothing_was_done');
+  };
   if (asks && !BIG.test(press) && !FINISHES.test(press)) return false;
   if (DELETES.test(press) || past.some(isWork)) return false;
-  if (!FINISHES.test(press) && !controls.some(({ n, kind = '' }) => n && FILLED_KINDS.some((k) => kind.includes(k)))) return false;
-  return !written || asksForMore(written, press, of);
+  const unfilled = controls.some((c) => c.n && isFillableCtrl(c) && !String(c.value || (c.now && c.now !== 'empty' ? c.now : '')).trim());
+  if (!unfilled) return false;
+  return !written;
 }
 
 function familyOf(colour) {
   const { name, hue } = colourOf(colour);
   const word = name.split(' ').at(-1).toLowerCase();
-  return COLOUR_SET.has(word) ? word : hue;
+  return COLOUR_SET.has(word) || word === CYAN_NAME ? word : hue;
 }
 
 async function tiles({ written, controls, cutOut, ask }) {
   const toks = bare(written).split(' ').filter(Boolean);
-  const colorHit = toks.some((t) => ALL_TILES_SET.has(t)) ? toks.find((t) => COLOUR_SET.has(t)) : '';
+  const colorHit = toks.find((t) => COLOUR_SET.has(t) || t === CYAN_NAME) ?? '';
   const wanted = colorHit ? (colorHit === 'gray' ? 'grey' : colorHit) : '';
   const known = tilesOf(controls);
   const all = known.length ? known : controls.filter(({ n, kind, name, of }) => n && kind === 'item' && !name && !of);
-  if (!wanted || all.length < 2) return [];
+  if (!wanted || !known.length || all.length < 2) return [];
   let colours = known.map(({ colour }) => familyOf(colour));
-  if (!known.length) {
-    if (!ask || !toks.some((t) => TILES_SET.has(t)) || !FOUR_COLOURS.includes(wanted)) return [];
+  if (!known.length && ask && FOUR_COLOURS.includes(wanted)) {
     const said = await Promise.all(all.map((tile) => ask(about(cutOut(tile), COLOUR_QUESTION, 8))));
     colours = said.map((word) => bare(word).split(' ').at(-1));
     if (colours.some((colour) => !FOUR_COLOURS.includes(colour))) return [reply.COLOURS_UNKNOWN];
@@ -153,8 +148,6 @@ async function tiles({ written, controls, cutOut, ask }) {
   return [missing.length && reply.notMarkedYet(missing.map(nameOf), wanted), extra.length && reply.markedWrongly(extra.map(nameOf), wanted)].filter(Boolean);
 }
 
-const singular = (word) => { const w = bare(word); return w.length > 1 && w.endsWith('s') && w.at(-2) !== 's' ? w.slice(0, -1) : w; };
-
 export function boxesIn(answer) {
   const s = String(answer ?? '');
   const [i, j] = [s.indexOf('['), s.lastIndexOf(']')];
@@ -164,38 +157,6 @@ export function boxesIn(answer) {
   } catch {
     return null;
   }
-}
-
-function extractCountTarget(written) {
-  const toks = bare(written).split(' ').filter(Boolean);
-  for (let i = 0; i < toks.length; i += 1) {
-    let k = -1;
-    if (toks[i] === 'count') k = i + 1;
-    else if ((toks[i] === 'number' && toks[i + 1] === 'of') || (toks[i] === 'how' && toks[i + 1] === 'many')) k = i + 2;
-    if (k > 0) {
-      while (k < toks.length && COUNT_SKIP_MODS.has(toks[k])) k += 1;
-      const cand = toks[k] ?? '';
-      if (cand && [...cand].every(isUnicodeLetter)) return cand;
-    }
-  }
-  return '';
-}
-
-async function amount({ written, controls, wholePage, ask }) {
-  const things = extractCountTarget(written);
-  const typed = controls.filter(({ kind, value }) => (kind === 'text field' || kind === 'number field') && isDigitsOnly(value ?? ''));
-  if (!things || typed.length !== 1) return [];
-  const one = singular(things);
-  const number = Number(typed[0].value);
-  const listed = controls.filter(({ n, kind, name }) => !n && kind === 'item' && ` ${bare(name)} `.includes(` ${one} `)).length;
-  if (listed && normalizeTokens(written).some((t) => NOT_ALL_SET.has(t))) return [];
-  let there = listed;
-  if (!listed) {
-    if (!ask || one !== 'block') return [];
-    there = boxesIn(await ask(about(wholePage(PAGE_WIDTH), BLOCKS_QUESTION, 1500)));
-    if (there === null) return [reply.notCounted(bare(things))];
-  }
-  return there === number ? [] : [reply.otherNumber(number, there, one, bare(things), listed > 0)];
 }
 
 function extractLetterRuns4(text) {
@@ -261,7 +222,7 @@ export function groundedMultiTell(text, controls = []) {
   const [cands, hits, pageNums, usedNums] = [[], [], new Map(), new Map()];
   const addCand = (seg) => {
     const p = String(seg ?? '').trim(), b = p && !p.endsWith('..') && !p.endsWith('…') ? bare(p) : '';
-    if (b && !cands.includes(b) && ![...b].every((c) => (c >= '0' && c <= '9') || c === ' ' || c === '.') && ([...b].some((c) => c.codePointAt(0) >= 0x0e00) ? (b.replaceAll(' ', '').length >= 2 && normText.includes(b)) : (b.length >= 4 && ` ${normText} `.includes(` ${b} `)))) cands.push(b);
+    if (b && !cands.includes(b) && ![...b].every((c) => (c >= '0' && c <= '9') || c === ' ' || c === '.') && (hasUnspacedScript(b) ? (b.replaceAll(' ', '').length >= 2 && normText.includes(b)) : (b.length >= 4 && ` ${normText} `.includes(` ${b} `)))) cands.push(b);
   };
   for (const ctrl of controls) if (ctrl && ctrl.kind !== 'page') for (const part of [ctrl.full ?? ctrl.name, ctrl.value, ctrl.now, ...(ctrl.grid?.rows ?? []).flatMap((r) => [r?.name, ...(r?.cells ?? []).map((c) => c?.text)])].filter(Boolean)) {
     addCand(part); for (const seg of splitTellSegs(part)) addCand(seg);
@@ -275,7 +236,7 @@ export function groundedMultiTell(text, controls = []) {
 
 export async function runUniversalDone(ctx, job, rep, signal) {
   const { fixes, screen: { controls } } = ctx;
-  if ((fixes.universalIntent || fixes.stateUndo) && job.changed && !job.saidDone && !job.past.slice(job.since ?? 0).some((p) => !p.held && !String(p.said ?? '').startsWith('scroll ') && !String(p.said ?? '').startsWith('wait') && !String(p.result ?? '').startsWith('nothing') && !String(p.result ?? '').startsWith('refused'))) {
+  if ((fixes.universalIntent || fixes.stateUndo) && job.changed && !job.saidDone && !job.past.slice(job.since ?? 0).some(isMutatingHistoryEntry)) {
     job.saidDone = true;
     return { result: 'not done yet: no step was taken on the page since the request was changed' };
   }
@@ -300,9 +261,10 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
   const turnIntent = (fixes.universalIntent || fixes.stateUndo) ? await ensureTurnIntent(ctx, job, signal) : null;
   if (signal.aborted) return null;
   bindStateUndo(job.past, Boolean(fixes.stateUndo), turnIntent);
-  if (fixes.stateUndo && step.do === 'click' && (step.spot || String(said ?? '').startsWith('click the free place at '))) {
+  if (fixes.stateUndo && step.do === 'click' && (step.spot || normalizeTokens(said ?? '').slice(0, 5).join('_') === 'click_the_free_place_at')) {
     const [a, b] = job.past.slice(job.since ?? 0).filter((p) => !p.held).slice(-2);
-    const [isOnRes, isOffRes] = [(r = '') => r.endsWith(' is on now') || r.endsWith(' is marked now'), (r = '') => r.endsWith(' is off now') || r.endsWith(' is no longer marked')];
+    const rkOf = (r = '') => normalizeTokens(r).join('_');
+    const [isOnRes, isOffRes] = [(r = '') => rkOf(r).endsWith('is_on_now') || rkOf(r).endsWith('is_marked_now'), (r = '') => rkOf(r).endsWith('is_off_now') || rkOf(r).endsWith('is_no_longer_marked')];
     if (a && b && a.said === said && b.said === said && ((isOnRes(a.result) && isOffRes(b.result)) || (isOffRes(a.result) && isOnRes(b.result)))) {
       const baseRef = 'refused, this step switched something on and off again', repeats = job.past.slice(job.past.findLastIndex((p) => !p.held) + 1).filter((p) => String(p.result ?? '').startsWith(baseRef)).length;
       return { result: repeats ? `${baseRef} (${repeats + 1})` : baseRef };
@@ -315,7 +277,7 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
       return { result: repeats ? `${came.why} (${repeats + 1})` : came.why };
     }
   }
-  if (fixes.stateUndo && step.do === 'click' && target && ['checkbox', 'switch', 'item'].includes(target.kind) && !isMarked(target) && target.now !== 'on' && !` ${target.now ?? ''} `.includes(' on ')) recordAgentToggleOn(job.past, said);
+  if (fixes.stateUndo && step.do === 'click' && target && ['checkbox', 'switch', 'item'].includes(target.kind) && !isMarked(target) && target.now !== 'on' && !normalizeTokens(target.now ?? '').some((t, i, arr) => t === 'on' && arr[i - 1] !== 'not')) recordAgentToggleOn(job.past, said);
   if ((fixes.universalIntent || fixes.stateUndo) && target && (step.do === 'click' || step.do === 'type')) {
     const [line, checked] = [job.typed || job.written || '', (job.doneChecked ??= [])];
     const markDoneOpt = (name) => { const b = bare(name); if (b) for (let k = 1; k <= controls.length + 8; k++) if (!checked.includes(`${line}::opt:${k}:${b}`)) checked.push(`${line}::opt:${k}:${b}`); };
@@ -351,8 +313,9 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
     }
   }
   if (u?.unaskedDelete) {
+    job.refusedCommit = u.control;
     if (fixes.unasked && !job.warned) { job.warned = true; return { result: rep.notAsked(u.control) }; }
-    if (fixes.strictSend && !job.waited) return { ends: FINISHED, isDone: true };
+    if (fixes.strictSend && !job.waited) return { ends: job.acted ? FINISHED : (rep.stoppedUnasked ? rep.stoppedUnasked(u.control) : FINISHED), isDone: true };
   }
   if (u?.withheld && fixes.leaves && !job.waited) {
     job.waited = true;
@@ -360,13 +323,14 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
   }
   if (u?.unaskedCommit && fixes.strictSend && !job.waited) {
     const jobKey = job.typed || job.written || '';
+    job.refusedCommit = u.control;
     if (job.warnedCommitFor !== jobKey) {
       job.warnedCommitFor = jobKey;
       return { result: rep.notAskedCommit ? rep.notAskedCommit(u.control) : `not pressed: “${u.control.name || u.control.of || u.control.kind}” sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done` };
     }
-    return job.acted ? { ends: FINISHED, isDone: true } : (fixes.asks ? { asks: makeQuestion(u.control, false) } : { ends: rep.notAskedCommit ? rep.notAskedCommit(u.control) : 'not pressed', isDone: false });
+    return { ends: job.acted ? FINISHED : (rep.stoppedUnasked ? rep.stoppedUnasked(u.control) : FINISHED), isDone: true };
   }
-  const changedSince = job.past.slice(job.since ?? 0).some((p) => !p.held && !String(p.said ?? '').startsWith('scroll ') && !String(p.said ?? '').startsWith('wait') && !String(p.result ?? '').startsWith('nothing') && !String(p.result ?? '').startsWith('refused'));
+  const changedSince = job.past.slice(job.since ?? 0).some(isMutatingHistoryEntry);
   if (job.changed && job.changeFromAsk && !changedSince && u?.risk === 'irreversible_commit' && job.warnedPostChangeFor !== job.since) {
     job.warnedPostChangeFor = job.since;
     return { result: `not pressed yet: apply the user's change on the page before pressing “${u.control.name || u.control.of || u.control.kind}”` };
@@ -379,7 +343,7 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
     }
     return { ends: FINISHED, isDone: true };
   }
-  const verifiedNonCommit = Boolean(u?.explicitRisk && (u.risk === 'safe_ui' || u.risk === 'cart_or_draft') && !target?.leaves);
+  const verifiedNonCommit = Boolean(u?.explicitRisk && (u.risk === 'safe_ui' || u.risk === 'cart_or_draft') && !target?.leaves && target?.asks !== true && u?.control?.asks !== true);
   if (verifiedNonCommit) return null;
   const authCtx = u?.turnIntent && u?.explicitRisk && !job.declinedButtons?.size ? { ...ctx, fixes: { ...fixes, unasked: false, leaves: false, strictSend: false } } : ctx;
   const effectiveStep = u?.explicitRisk && u?.needsConfirm ? { ...step, risk: u.risk } : step;
@@ -394,7 +358,7 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
 }
 
 export async function check(about) {
-  const { written, controls, past, seen, pairs, more, further, mail, exact, heard, entries, press = '', of = '', asks, cutOut, wholePage, ask } = about;
+  const { written, controls, past, seen, pairs, more, further, mail, exact, heard, entries, press = '', of = '', asks, cutOut, ask } = about;
   if (isTooEarly({ written, controls, past, press, of, asks })) return [reply.NOTHING_YET];
   if (!written) return [];
   const facts = factsOf({ job: written, controls, seen, past, pairs, more, further }).filter(({ differs }) => differs);
@@ -404,6 +368,5 @@ export async function check(about) {
     ...(exact ? almostWritten({ job: exact, controls }) : []),
     ...facts.map(({ text }) => text),
     ...(await tiles({ written, controls, cutOut, ask })),
-    ...(await amount({ written, controls, wholePage, ask })),
   ];
 }

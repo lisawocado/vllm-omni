@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { SAMPLE_RATE } from '../lib/protocol.mjs';
-import { activeModel, isMiniCpmModelId, leadsOf, modelFor, parseRequest, requestQuestion, resolveAdapterForModel } from '../models/index.mjs';
+import {
+  activeModel, leadsOf, modelFor, parseMiniCpmXmlToolCall,
+  parseRequest, requestQuestion, resolveAdapterForModel, stripThinkingBlocks,
+} from '../models/index.mjs';
 
 export const QUESTION_TIMEOUT_MS = 25_000;
 
@@ -17,6 +20,12 @@ export function replyText(message) {
   const prose = typeof message?.content === 'string' ? message.content.trim() : '';
   if (!prose && calls.length === 1) return JSON.stringify(calls[0]);
   return [prose, ...calls.map((c) => `<tool_call>\n${JSON.stringify(c)}\n</tool_call>`)].filter(Boolean).join('\n');
+}
+
+function normalizeXmlFunctionText(raw) {
+  if (typeof raw !== 'string' || !raw.toLowerCase().includes('<function')) return raw;
+  const xml = parseMiniCpmXmlToolCall(raw);
+  return xml ? JSON.stringify({ name: xml.name, arguments: xml.arguments }) : stripThinkingBlocks(raw);
 }
 
 function stripOuterQuotes(raw) {
@@ -65,7 +74,7 @@ export class Questions {
         choice = await this.#choice(withoutLogprobs, signal);
       }
       const { message, logprobs } = choice;
-      return { ...parseFn(replyText(message)), ...(question.leads && { leads: leadsFn(question, logprobs) }) };
+      return { ...parseFn(normalizeXmlFunctionText(replyText(message))), ...(question.leads && { leads: leadsFn(question, logprobs) }) };
     } catch (error) {
       return { kind: 'unclear', error: error.message };
     }
@@ -81,8 +90,7 @@ export class Questions {
       choice = await this.#choice({ ...body, max_tokens: cap }, signal, timeout);
     }
     if (choice.finish_reason === 'length' && Number(body?.max_tokens) > 0) throw new Error('the answer was cut off at the token limit');
-    const raw = replyText(choice.message);
-    return typeof raw === 'string' && isMiniCpmModelId?.(this.model) && raw.includes('<function') ? modelFor('minicpm_o').adapter.calls.normalizeText(raw) : raw;
+    return normalizeXmlFunctionText(replyText(choice.message));
   }
 
   async transcribe(wavBuffer, opts = {}, signal = undefined, timeout = QUESTION_TIMEOUT_MS) {

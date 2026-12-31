@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// Recursive N×M×K model graph: `(ir, ctx) => Promise<ir>` combinators (`leaf`, `route`, `parallel`, `pipe`, `iterate`)
-// with capability-driven role/media/environment routing across all roles (`listener`, `planner`, `grounder`, `verifier`, `speaker`, `fallback`).
+// Recursive N×M×K model graph: `(ir, ctx) => Promise<ir>` combinators (`leaf`, `route`, `parallel`, `pipe`, `iterate`).
+import { collectNonLoopbackTopologyServers } from '../lib/endpoint.mjs';
 import { isCommitControl, isSensitiveControl, syncPermissionEpoch } from '../lib/observation_store.mjs';
 import { SAMPLE_RATE } from '../lib/protocol.mjs';
 import { adapterCapabilities, asObservation, canUsePixelGrounding, classifyRawRole, decodeRole, deriveRoutingContext, encodeRole, evalTypedPredicate, extractLegacyJobText, hydrateObservation, inferAdapterForModel, intentToWireText, isConfirmPhase, isOpSupported, leadsOf, listModels, modelFor, negotiateRoleMedia, normalizeAdapterCapabilities, parseRequest, planToJobStep, planToWireText, question, rankCouncilPlans, reduceListeners, refinePlanWithPoint, requestQuestion, resolveEnvironmentCapabilities, ROUTE_PRED_KEYS, scheduleStrategistHint, VERIFICATION_STATUS, verifyRoleOutput } from '../models/index.mjs';
-import { Questions } from './transport.mjs';
+import { Questions, replyText } from './transport.mjs';
 export { deriveRoutingContext, reduceListeners };
 
 const GRAPH_TIMEOUT_MS = 30_000;
 const PARENTS = { listener: 'default', planner: 'default', strategist: 'planner', grounder: 'planner', verifier: 'planner', speaker: 'listener', fallback: 'default', default: null };
-const [NODE_KINDS, FALLBACK_CLIENTS] = [new Set(['leaf', 'route', 'parallel', 'pipe', 'iterate']), new Map()];
+const [NODE_KINDS, FALLBACK_CLIENTS] = [{ leaf: 1, route: 1, parallel: 1, pipe: 1, iterate: 1 }, new Map()];
+const hasItem = (arr, x) => Array.isArray(arr) && arr.some((v) => v === x);
 const toHttp = (u) => (u.startsWith('wss://') ? `https://${u.slice(6)}` : u.startsWith('ws://') ? `http://${u.slice(5)}` : u);
 const originOf = (u) => { if (!u) return ''; try { return new URL(String(u).includes('://') ? toHttp(String(u)) : `http://${u}`).origin; } catch { return String(u); } };
 const checkAbort = (s) => { if (s?.aborted) throw s.reason instanceof Error ? s.reason : new DOMException('Aborted', 'AbortError'); };
@@ -28,38 +29,23 @@ const resolveNodeSpec = (node, ir = {}, ctx = {}, pref = {}) => (typeof node?.__
 const withResolve = (fn, res) => ((fn.__mgResolve = res), fn);
 const hydrateObs = (raw, screen, extra) => hydrateObservation(asObservation, raw, screen, extra);
 
-const supportsModalities = (spec, { wantsAudioIn = false, wantsAudioOut = false } = {}) => {
-  if (!spec || (!spec.adapter && !spec.capabilities)) return true;
-  const caps = leafCapsOf(spec);
-  return !(wantsAudioOut && !caps.mediaOut.includes('audio')) && !(wantsAudioIn && !caps.mediaIn.includes('audio') && !caps.audioTranscription);
-};
+const supportsModalities = (spec, { wantsAudioIn = false, wantsAudioOut = false } = {}) => (!spec || (!spec.adapter && !spec.capabilities) ? true : ((caps) => !(wantsAudioOut && !hasItem(caps.mediaOut, 'audio')) && !(wantsAudioIn && !hasItem(caps.mediaIn, 'audio') && !caps.audioTranscription))(leafCapsOf(spec)));
 const carriesAudio = (body) => Boolean(body?.transcribeWav || (Array.isArray(body?.messages) && body.messages.some((m) => Array.isArray(m?.content) && m.content.some((c) => c?.type === 'input_audio'))));
-function replyTextOf(message) {
-  if (message?.content) return message.content;
-  const fn = message?.tool_calls?.[0]?.function;
-  if (!fn) return message?.content ?? '';
-  let args = fn.arguments;
-  if (typeof args === 'string') try { args = JSON.parse(args); } catch {}
-  return JSON.stringify({ name: fn.name, arguments: args });
-}
 
 function buildRawBody(input, model, adapter = '', caps = null) {
   if (!input || typeof input !== 'object') return input;
   if (Array.isArray(input.messages) || input.transcribeWav) return model ? { ...input, model } : input;
   const effCaps = caps ?? normalizeAdapterCapabilities(adapterCapabilities(adapter));
   let srcInput = input;
-  if (Array.isArray(input.videoFrames) && input.videoFrames.length && effCaps.mediaIn.includes('image')) {
-    const [after, revVid] = [input.after ?? [], [...input.videoFrames].reverse()];
-    const imgs = [...new Set([...after.filter((p) => p?.type === 'image_url').map((p) => p.image_url?.url), ...revVid].filter(Boolean))];
+  if (Array.isArray(input.videoFrames) && input.videoFrames.length && hasItem(effCaps.mediaIn, 'image')) {
+    const [after, imgs] = [input.after ?? [], [...new Set([...(input.after ?? []).filter((p) => p?.type === 'image_url').map((p) => p.image_url?.url), ...[...input.videoFrames].reverse()].filter(Boolean))]];
     srcInput = { ...input, videoFrames: [], after: [...imgs.map((url) => ({ type: 'image_url', image_url: { url } })), ...after.filter((p) => p?.type !== 'image_url')] };
   }
-  const maxTokens = srcInput.max_tokens ?? srcInput.maxTokens ?? 120;
-  const full = adapter ? listModels().find((m) => m.id === adapter) : null;
+  const [maxTokens, full] = [srcInput.max_tokens ?? srcInput.maxTokens ?? 120, adapter ? listModels().find((m) => m.id === adapter) : null];
   const noContinue = Boolean(srcInput.begins && adapter && (full ? full.capabilities?.continueFinalMessage === false : adapterCapabilities(adapter)?.continueFinalMessage !== true));
   const normParts = noContinue ? { ...srcInput, begins: '', after: [...(srcInput.after ?? []), { type: 'text', text: `Begin your answer with: ${srcInput.begins}` }], maxTokens } : { ...srcInput, maxTokens };
-  const build = full ? modelFor(adapter).question : question;
-  const allowAud = !normParts.silent && (effCaps.mediaIn.includes('audio') || effCaps.audioTranscription);
-  const built = build(model, normParts, allowAud ? (srcInput.sound ?? []) : [], SAMPLE_RATE);
+  const allowAud = !normParts.silent && (hasItem(effCaps.mediaIn, 'audio') || effCaps.audioTranscription);
+  const built = (full ? modelFor(adapter).question : question)(model, normParts, allowAud ? (srcInput.sound ?? []) : [], SAMPLE_RATE);
   return srcInput.temperature !== undefined ? { ...built, temperature: srcInput.temperature } : built;
 }
 
@@ -86,7 +72,7 @@ export function leaf(targetIn = {}) {
     const effAdapter = effAdapterOf(spec, ctx.defaultModel);
     const [role, caps] = [(ctx.fallbackFrom ? ctx.role : spec.role) || ctx.role || 'planner', leafCapsOf(spec, ctx.defaultModel)];
     const explicitSilent = Boolean(ctx.silent || irIn?.silent || ctx.parts?.silent);
-    const silent = explicitSilent || (role !== 'listener' && !caps.audioTranscription && (!caps.mediaIn.includes('audio') || Boolean(caps.silentWorker || spec.silent) || Boolean(spec.server && ctx.defaultServer && originOf(spec.server) !== originOf(ctx.defaultServer))));
+    const silent = explicitSilent || (role !== 'listener' && !caps.audioTranscription && (!hasItem(caps.mediaIn, 'audio') || Boolean(caps.silentWorker || spec.silent) || Boolean(spec.server && ctx.defaultServer && originOf(spec.server) !== originOf(ctx.defaultServer))));
     let ir = (irIn?.coverage === 'access_denied' || ctx?.screen?.coverage === 'access_denied') && irIn && typeof irIn === 'object'
       ? { ...irIn, screenshotUrl: '', extraImages: [], videoFrames: [] } : irIn;
     if (role === 'planner' && silent && !explicitSilent && ir?.sound?.length && (!ir.jobText || ir.jobText === 'what the person says in the recording') && typeof ctx.transcribeForPlanner === 'function') {
@@ -95,7 +81,7 @@ export function leaf(targetIn = {}) {
     }
     const transport = ctx.transport || 'http', mediaOpts = { transport };
     const negotiated = role === 'listener' && !explicitSilent ? negotiateRoleMedia(ir, { ...caps, mediaIn: [...caps.mediaIn, 'audio'] }, role, mediaOpts) : negotiateRoleMedia(silent && ir?.sound?.length ? { ...ir, sound: [] } : ir, caps, role, mediaOpts);
-    const callSpec = (sp, b, sig = ctx.signal) => (spendBudget(ctx.budget, sig), spec.ask && sp === spec ? spec.ask(b, sig, sp) : (ctx.askTransport ? ctx.askTransport(sp, b, sig, spec.timeoutMs) : askEndpoint(FALLBACK_CLIENTS, ctx, sp, b, sig, spec.timeoutMs)));
+    const callSpec = (sp, b, sig = ctx.signal) => (spendBudget(ctx.budget, sig), sp.ask ? sp.ask(b, sig, sp) : (ctx.askTransport ? ctx.askTransport(sp, b, sig, spec.timeoutMs) : askEndpoint(FALLBACK_CLIENTS, ctx, sp, b, sig, spec.timeoutMs)));
     const body = encodeRole(effAdapter, role, negotiated, { ...ctx, transport, role, silent, model: spec.model || ctx.defaultModel, maxTokens: spec.maxTokens });
     if (role === 'listener' && !explicitSilent && ir?.sound?.length && !carriesAudio(body)) {
       throw new Error(`Listener adapter "${effAdapter || 'default'}" cannot accept audio input and no audio-capable fallback is configured`);
@@ -103,7 +89,8 @@ export function leaf(targetIn = {}) {
     const [t0, raw] = [performance.now(), await callSpec(spec, body)];
     checkAbort(ctx.signal);
     ctx.trace?.({ role, node: spec.name || 'leaf', adapter: effAdapter || 'default', model: body.model || '', ms: Math.round(performance.now() - t0) });
-    const clsSpec = { server: spec.classifierServer || ctx.classifierServer || ctx.defaultServer || spec.server, model: spec.classifierModel || ctx.classifierModel || ctx.defaultModel || spec.model };
+    const clsSrv = spec.classifierServer || ctx.classifierServer || ctx.defaultServer || spec.server;
+    const clsSpec = { ...(!clsSrv && spec.ask && { ask: spec.ask }), server: clsSrv, model: spec.classifierModel || ctx.classifierModel || ctx.defaultModel || spec.model };
     const canClassify = !ctx.budget || ctx.budget.calls < ctx.budget.maxCalls;
     const out = await decodeRole(effAdapter, role, raw, negotiated, { ...ctx, transport, role, askClassifier: canClassify ? (b, sig) => callSpec(clsSpec, b, sig) : undefined, classifierModel: clsSpec.model });
     return out?.irKind === 'plan' && out.pixelGrounder === undefined ? { ...out, pixelGrounder: Boolean(caps.pixelGrounder) } : out;
@@ -201,7 +188,7 @@ export function defineRole(name, spec, reg) {
 function compileDesc(d) {
   if (typeof d === 'function') return d;
   if (!d || typeof d === 'string') return leaf(d || {});
-  if (d.kind && !NODE_KINDS.has(d.kind)) throw new Error(`Unknown topology node kind "${d.kind}"`);
+  if (d.kind && !Object.hasOwn(NODE_KINDS, d.kind)) throw new Error(`Unknown topology node kind "${d.kind}"`);
   if (d.kind === 'route') return route((d.branches ?? []).map((b) => ({ ...b, node: compileDesc(b.node) })), d.fallback && compileDesc(d.fallback));
   if (d.kind === 'parallel') return parallel((d.nodes ?? []).map(compileDesc), d.reducer === 'listeners' ? reduceListeners : votePlans, d);
   if (d.kind === 'pipe') return pipe(...(d.stages ?? []).map((s) => (s.node ? { ...s, node: compileDesc(s.node) } : compileDesc(s))));
@@ -220,7 +207,9 @@ export function parseTopologySpec(raw) {
 
 export function resolveTopology(explicit) {
   if (explicit !== undefined) return parseTopologySpec(explicit);
-  const v = new URLSearchParams(globalThis.location?.search ?? '').get('topology') || globalThis.TOPOLOGY_OVERRIDE || globalThis.document?.getElementById?.('topology-spec')?.value?.trim() || '';
+  let urlTopo = new URLSearchParams(globalThis.location?.search ?? '').get('topology')?.trim() || '';
+  if (urlTopo && globalThis.location?.protocol !== 'chrome-extension:') { try { if (collectNonLoopbackTopologyServers(parseTopologySpec(urlTopo)).length) urlTopo = ''; } catch { urlTopo = ''; } }
+  const v = urlTopo || globalThis.TOPOLOGY_OVERRIDE || globalThis.document?.getElementById?.('topology-spec')?.value?.trim() || '';
   try { return parseTopologySpec(v || globalThis.localStorage?.getItem?.('vlive.topology') || ''); } catch { return v ? parseTopologySpec(v) : null; }
 }
 
@@ -229,11 +218,8 @@ export function createModelGraph(topologyIn = null, env = {}) {
   const askTransport = (spec, body, signal, timeoutMs) => askEndpoint(clients, env, spec, body, signal, timeoutMs);
   for (const [role, desc] of Object.entries(topo.roles ?? {})) baseNodes.set(role, compileDesc(desc));
   if (topo.escalateGrounder || (topo.roles?.grounder && !topo.roles?.planner?.stages)) {
-    baseNodes.set('planner', pipe(baseNodes.get('planner') ?? baseNodes.get('default'), {
-      role: 'grounder',
-      when: (_cur, ctx) => Boolean(_cur?.needsGrounding) && ctx?.observation?.coverage !== 'empty_loading' && ctx?.observation?.coverage !== 'access_denied',
-      node: (ir, ctx) => run('grounder', ir, ctx),
-    }));
+    const gWhen = (_c, ctx) => Boolean(_c?.needsGrounding && !_c.unreadable && _c.op !== 'wait' && _c.op !== 'invalid' && String(_c.targetLabel ?? '').trim()) && ctx?.observation?.coverage !== 'empty_loading' && ctx?.observation?.coverage !== 'access_denied';
+    baseNodes.set('planner', pipe(baseNodes.get('planner') ?? baseNodes.get('default'), { role: 'grounder', when: gWhen, node: (ir, ctx) => run('grounder', ir, ctx) }));
   }
   const under = (r, root) => r === root || (Boolean(r && r !== 'default' && r !== 'speaker' && r !== 'fallback') && under(reg.custom.get(r)?.parent ?? PARENTS[r], root));
   const hasRole = (root) => Object.keys(topo.roles ?? {}).some((k) => under(k, root)) || [...reg.custom.values()].some((r) => r.enabled && under(r.parent, root));
@@ -263,7 +249,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
     const pSpec = resolveNodeSpec(reg.compiled.get('planner') ?? reg.compiled.get('default'), asObservation({ sound: [new ArrayBuffer(2)], screenshotUrl: 'data:image/png;base64,AA==' }), { role: 'planner', defaultServer: env.defaultServer });
     if (!pSpec || pSpec.customNode) return false;
     const caps = leafCapsOf(pSpec, env.defaultModel);
-    return !caps.audioTranscription && (!caps.mediaIn.includes('audio') || Boolean(caps.silentWorker || pSpec.silent) || Boolean(pSpec.server && env.defaultServer && originOf(pSpec.server) !== originOf(env.defaultServer)));
+    return !caps.audioTranscription && (!hasItem(caps.mediaIn, 'audio') || Boolean(caps.silentWorker || pSpec.silent) || Boolean(pSpec.server && env.defaultServer && originOf(pSpec.server) !== originOf(env.defaultServer)));
   };
   const transcribeForPlanner = async (ir, ctx) => String((await run('listener', asObservation({ sound: ir.sound, language: ir.language, turnPhase: 'initial' }), { ...ctx, role: 'listener', isTurn1: true, midJob: false, transcribeForPlanner: null }))?.transcript ?? '').trim();
 
@@ -310,7 +296,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
       return out;
     }
     const wantsTranscribe = mode === 'transcribe' || Boolean(bodyOrParts?.transcribeWav);
-    const wantsAudioOut = Array.isArray(bodyOrParts?.modalities) && bodyOrParts.modalities.includes('audio');
+    const wantsAudioOut = hasItem(bodyOrParts?.modalities, 'audio');
     const wantsAudioIn = wantsTranscribe || (Array.isArray(bodyOrParts?.messages) ? bodyOrParts.messages.some((m) => Array.isArray(m?.content) && m.content.some((c) => c?.type === 'input_audio')) : Boolean(!bodyOrParts?.silent && bodyOrParts?.sound?.length));
     const rCtx = { defaultServer: env.defaultServer, defaultModel: env.defaultModel, role, parts: Array.isArray(bodyOrParts?.messages) ? null : bodyOrParts, screen: opts.screen };
     let [traceNode, spec] = [role, resolveNodeSpec(reg.compiled.get(role) ?? reg.compiled.get('default'), opts.ir ?? bodyOrParts?.ir ?? {}, rCtx, { wantsTranscribe }) ?? {}];
@@ -325,8 +311,11 @@ export function createModelGraph(topologyIn = null, env = {}) {
         }
       }
     }
-    if (!wantsTranscribe && !spec.ask && !spec.customNode && adapterCapabilities(spec.adapter).audioTranscription) {
-      spec = { ...spec, server: spec.classifierServer || env.defaultServer || spec.server, model: spec.classifierModel || env.defaultModel || spec.model };
+    if (!wantsTranscribe && !spec.customNode && adapterCapabilities(spec.adapter).audioTranscription) {
+      const clsSrv = spec.classifierServer || env.defaultServer;
+      if (clsSrv || (!spec.ask && spec.server) || typeof opts.fallback === 'function') {
+        spec = { ...spec, adapter: '', ask: clsSrv ? undefined : (typeof opts.fallback === 'function' ? undefined : spec.ask), server: clsSrv || (typeof opts.fallback === 'function' ? '' : spec.server), model: spec.classifierModel || env.defaultModel || spec.model };
+      }
     }
     const resolvedModel = spec.model || (Array.isArray(bodyOrParts?.messages) ? bodyOrParts.model : '') || env.defaultModel || '';
     const effAdapter = effAdapterOf(spec, resolvedModel);
@@ -342,13 +331,13 @@ export function createModelGraph(topologyIn = null, env = {}) {
       const raw = await askFn(reqBody, signal, spec);
       if (mode === 'answer') {
         const choice = typeof raw === 'object' && raw ? (raw.choices?.[0] ?? (raw.message ? raw : { message: { content: String(raw.text ?? '') } })) : { message: { content: String(raw ?? '') } };
-        out = { ...(opts.parse ?? ((t) => parseRequest(q, t)))(replyTextOf(choice.message)), ...(q?.leads && { leads: leadsOf(q, choice.logprobs) }) };
+        out = { ...(opts.parse ?? ((t) => parseRequest(q, t)))(replyText(choice.message)), ...(q?.leads && { leads: leadsOf(q, choice.logprobs) }) };
       } else if (mode === 'complete') {
         const choices = Array.isArray(raw?.choices) ? raw.choices : null, msgs = choices ? choices.map((c) => c.message).filter(Boolean) : [];
         out = typeof raw === 'object' && raw && ('text' in raw || 'sound' in raw) ? { cut: Boolean(raw.cut), text: String(raw.text ?? ''), sound: raw.sound }
           : choices ? { cut: choices.some((c) => c.finish_reason === 'length'), text: String(msgs.find((m) => m.content)?.content ?? '').trim(), sound: msgs.find((m) => m.audio)?.audio?.data }
             : { cut: false, text: String(raw ?? '').trim(), sound: undefined };
-      } else out = typeof raw === 'string' ? raw : String(raw?.choices?.[0]?.message?.content ?? raw?.text ?? '');
+      } else out = typeof raw === 'string' ? raw : String((raw?.choices?.[0]?.message ? replyText(raw.choices[0].message) : undefined) ?? raw?.text ?? '');
     } else {
       const qClient = getEndpointClient(clients, env, spec, resolvedModel);
       out = mode === 'answer' ? await qClient.answer(opts.question, opts.said, signal, opts.parse, opts.about)
@@ -364,6 +353,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
   function guardEmptyOrNoAxSurface(obs, rCtx) {
     const epochBad = obs.capturePermissionEpoch !== undefined && rCtx?.screen && obs.capturePermissionEpoch !== syncPermissionEpoch(rCtx.screen);
     if (epochBad || obs.coverage === 'access_denied' || (obs.coverage === 'empty_loading' && !(obs.controls ?? []).length)) return { do: 'wait', noMutationRequired: true, verificationStatus: VERIFICATION_STATUS.UNKNOWN, blockedReason: `nothing was done: coverage_${epochBad ? 'access_denied' : obs.coverage}`, why: '' };
+    if (!String(obs.jobText ?? '').trim() && (rCtx?.silent || !obs.sound?.length)) return { do: 'wait', noMutationRequired: true, verificationStatus: VERIFICATION_STATUS.UNKNOWN, blockedReason: 'nothing was done: empty_job_text', why: '' };
     if (!rCtx.envCaps.hasAccessibilityTree) {
       const gRole = hasOwnRole('grounder') ? 'grounder' : 'planner';
       const check = canUsePixelGrounding(obs, rCtx.envCaps, leafCapsOf(resolveNodeSpec(reg.compiled.get(gRole) ?? reg.compiled.get('default'), obs, { ...rCtx, role: gRole })));
@@ -384,7 +374,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
     const pCaps = leafCapsOf(resolveNodeSpec(reg.compiled.get('planner') ?? reg.compiled.get('default'), obs, pCtx));
     const blockedStep = guardEmptyOrNoAxSurface(obs, pCtx);
     if (blockedStep) return parts?.returnPlan ? { op: 'wait', irKind: 'plan', ...blockedStep } : parts?.directPlan ? blockedStep : JSON.stringify({ do: 'wait' });
-    const openedTab = (obs.past ?? []).some((s) => String(s?.said ?? '').startsWith('open a new tab at ') || String(s?.said ?? '').startsWith('switched to tab ')) || (!parts?.ir && (txts.includes('open a new tab at ') || txts.includes('switched to tab ')));
+    const openedTab = (obs.past ?? []).some((s) => s?.do === 'open_tab' || s?.do === 'switch_tab' || s?.op === 'open_tab' || s?.op === 'switch_tab') || Boolean(obs.executionGraph?.decisions?.().some((d) => d.verdict === 'authorized' && (d.operation?.actionKind === 'open_tab' || d.operation?.actionKind === 'switch_tab')));
     const surf = ((obs.fixes?.multiTab && isOpSupported('open_tab', obs, pCtx)) || txts.includes('"open_tab"')) && Boolean(pCaps?.pixelGrounder && !pCaps?.actionFirst && env.defaultServer) && !openedTab;
     const plan = surf ? await baseNodes.get('default')(obs, pCtx) : await run('planner', obs, pCtx);
     const finalPlan = surf && plan?.needsGrounding ? refinePlanWithPoint(plan, await run('planner', { ...obs, targetQuery: plan.targetLabel || obs.jobText }, { ...pCtx, role: 'grounder' }), obs.controls, obs.view) : plan;
@@ -396,14 +386,20 @@ export function createModelGraph(topologyIn = null, env = {}) {
     if (parts?.response_format) return askRaw(parts, signal, { screen, fallback: fallback && ((p, sig) => fallback(p, sig)) });
     const [all, beg, frm] = [[...(parts?.before ?? []), ...(parts?.after ?? [])], String(parts?.begins ?? ''), String(parts?.form ?? '')];
     const [imgs, txts] = [all.filter((c) => c?.type === 'image_url').map((c) => c.image_url?.url).filter(Boolean), all.filter((c) => c?.type === 'text').map((c) => c.text).join('\n')];
-    const phase = parts?.turnPhase || (frm.includes('yes') ? 'confirm' : (beg.startsWith('The speaker') || frm.includes('stop_request') || (Boolean(parts?.before?.length) && !beg.startsWith('The job is now'))) ? 'mid_job' : 'initial');
+    const [isJobMerge, isSpeakerBeg] = [beg.split(':')[0] === 'The job is now', beg.split(' ').slice(0, 2).join(' ') === 'The speaker'];
+    const phase = parts?.turnPhase || ((frm === 'yes' || frm.includes('"yes"')) ? 'confirm' : (isSpeakerBeg || frm.includes('stop_request') || (Boolean(parts?.before?.length) && !isJobMerge)) ? 'mid_job' : 'initial');
     const [mid, controls, cells] = [phase !== 'initial', Array.isArray(screen?.controls) ? screen.controls : [], Array.isArray(screen?.cells) ? screen.cells : []];
     const screenOps = typeof screen?.supportedOps === 'function' ? screen.supportedOps() : (typeof screen?.task?.supportedOps === 'function' ? screen.task.supportedOps() : null);
     if (!parts?.ir && !parts?.silent && parts?.sound?.length && !imgs.length && (hasRole('listener') || Boolean(topo.roles?.default))) {
       const [lObs, lCtx] = [asObservation({ sound: parts.sound, jobText: txts, turnPhase: phase }), { signal, midJob: mid, turnPhase: phase, awaitingConfirm: phase === 'confirm', isTurn1: !mid, parts }];
       if (Boolean(topo.roles?.listener || topo.roles?.default) || matchesCustomListener(lObs, lCtx)) {
         const intent = await run('listener', lObs, lCtx);
-        return (Array.isArray(parts.sound) && Object.defineProperty(parts.sound, '__mgAction', { value: intent?.action || '', configurable: true }), intentToWireText(intent, parts));
+        const [lSpec, tr] = [resolveNodeSpec(reg.compiled.get('listener') ?? reg.compiled.get('default'), lObs, { ...lCtx, role: 'listener' }, { wantsTranscribe: true }), String(intent?.transcript ?? '').trim()];
+        if (Array.isArray(parts.sound)) Object.defineProperties(parts.sound, { __mgAction: { value: intent?.action || '', configurable: true }, __mgTurnIntent: { value: intent?.turnIntent || null, configurable: true }, ...(tr && { __mgTranscript: { value: tr, configurable: true } }) });
+        if (isJobMerge && tr && (leafCapsOf(lSpec, env.defaultModel).audioTranscription || intent?.turnIntent !== undefined)) {
+          return askRaw({ ...parts, silent: true, sound: [], before: [{ type: 'text', text: `${txts} "${tr}"` }], after: [] }, signal, { screen, fallback: fallback && ((p, sig) => fallback(p, sig)), ...extraOpts });
+        }
+        return intentToWireText(intent, parts);
       }
     }
     if (parts?.ir && (parts.graphRole === 'planner' || !parts.graphRole)) {
@@ -411,7 +407,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
       const obs = hydrateObs({ ...parts.ir, ...(parts.silent && { silent: true, sound: [] }), controls: parts.ir.controls ?? controls, cells: parts.ir.cells ?? cells, ...(screenOps && !parts.ir.supportedOps && { supportedOps: screenOps }) }, screen, extraOpts);
       return runPlannerObs(obs, parts, txts, signal, screen);
     }
-    if (!parts?.ir && imgs.length && (hasRole('planner') || Boolean(topo.roles?.default)) && Array.isArray(parts?.after) && !parts?.form && txts.includes('The job: ') && (txts.includes('\nWhat can be seen') || txts.includes('\nSteps so far'))) {
+    if (!parts?.ir && imgs.length && (hasRole('planner') || Boolean(topo.roles?.default)) && Array.isArray(parts?.after) && !parts?.form && txts.split('\n').some((l) => l.split(': ')[0] === 'The job') && txts.split('\n').some((l) => { const h = l.split(':')[0]; return h === 'What can be seen' || h === 'Steps so far'; })) {
       const obs = hydrateObs({ jobText: extractLegacyJobText(txts), ...(parts.asSaid && { asSaid: parts.asSaid }), silent: Boolean(parts.silent), sound: parts.silent ? [] : (parts.sound ?? []), screenshotUrl: imgs[0] ?? '', extraImages: imgs.slice(1), ...(Array.isArray(parts.videoFrames) && parts.videoFrames.length && { videoFrames: parts.videoFrames }), controls, cells, past: parts.past ?? [], hints: parts.hints ?? [], ...(screenOps && { supportedOps: screenOps }) }, screen, extraOpts);
       return runPlannerObs(obs, parts, txts, signal, screen);
     }
@@ -428,7 +424,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
       const okEp = () => o?.ir?.coverage !== 'access_denied' && scr?.coverage !== 'access_denied' && (startEp === undefined || !scr || syncPermissionEpoch(scr) === startEp);
       if (!okEp()) return Promise.resolve('');
       const rawNode = o.node ?? ((hasOwnRole('strategist') || hasRole('planner') || Boolean(topo.roles?.default)) ? (ir, c) => run(hasOwnRole('strategist') ? 'strategist' : 'planner', hydrateObs(ir, c?.screen ?? scr, c), { ...c, screen: c?.screen ?? scr, skipCritic: true }) : null);
-      return scheduleStrategistHint({ ...o, node: rawNode && (async (ir, c) => (!okEp() ? '' : (await rawNode(ir, c), !okEp() ? '' : undefined))) ? async (ir, c) => { if (!okEp()) return ''; const res = await rawNode(ir, c); return okEp() ? res : ''; } : null, onHint: o.onHint && ((txt, gen) => { if (okEp()) o.onHint(txt, gen); }) });
+      return scheduleStrategistHint({ ...o, node: rawNode ? async (ir, c) => { if (!okEp()) return ''; const res = await rawNode(ir, c); return okEp() ? res : ''; } : null, onHint: o.onHint && ((txt, gen) => { if (okEp()) o.onHint(txt, gen); }) });
     },
     defineRole: (n, s) => defineRole(n, { ...s, node: compileDesc(s.node) }, reg),
     setRoleEnabled: (n, on) => { const r = reg.custom.get(n); if (r) { r.enabled = Boolean(on); compile(); } },

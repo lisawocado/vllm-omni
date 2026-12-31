@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { HEIGHT, WIDTH } from './lib/canvas.mjs';
-import { validateEndpointInput } from './lib/endpoint.mjs';
+import * as endpoint from './lib/endpoint.mjs';
 import { listModels, selectModel, syncModelAdapterControls } from './models/index.mjs';
 import { Session } from './runtime/session.mjs';
 import { attachTab, TASKS } from './tasks/registry.mjs';
@@ -38,15 +38,8 @@ if (byId('phrasebook')) {
   for (const { id, label } of listModels()) byId('phrasebook').add(new Option(label, id));
 }
 syncModelAdapterControls(byId('model'), byId('phrasebook'));
-let task;
-let screen;
-let pointer;
-let session = null;
-let trace = [];
-let changedAt = null;
-let prompted = '';
-let mouse;
-let pressed = null;
+let [task, screen, pointer, session, trace, changedAt, prompted, mouse, pressed] = [undefined, undefined, undefined, null, [], null, '', undefined, null];
+const urlDisclosures = [];
 
 if (globalThis.tabCall) byId('task').add(new Option('Browser job', 'job'));
 if (tabId) {
@@ -107,7 +100,9 @@ function showTask() {
   byId('hint').textContent = task.hint;
   byId('names').disabled = !task.asksRecallAgain;
   byId('pacing').hidden = !task.automatic;
-  if (byId('fixes-box')) byId('fixes-box').hidden = !base.fixes;
+  const searchParams = new URLSearchParams(location.search);
+  const hasUrlFixes = searchParams.has('fixes') || searchParams.get('bare') === '1';
+  if (byId('fixes-box')) byId('fixes-box').hidden = !base.fixes && !hasUrlFixes;
   byId('dictating').hidden = !task.dictation;
   byId('typing').hidden = !task.typed;
   byId('marker').hidden = true;
@@ -120,6 +115,7 @@ function clearLog() {
   byId('log').replaceChildren();
   const words = byId('words');
   if (words) words.textContent = '';
+  for (const [who, txt] of urlDisclosures) addLine(who, txt);
 }
 
 function status(text) {
@@ -233,18 +229,8 @@ function clicked({ x, y }, stale = false) {
   note('click', { by: 'user', outcome: stale ? 'stale' : target ? 'hit' : 'empty', [task.target]: target, x, y, layout });
 }
 
-window.addEventListener(
-  'pointermove',
-  (event) => {
-    if (!mouse) pointer?.shifted(placeOf(event));
-    mouse = event;
-  },
-  true,
-);
-canvas.addEventListener('pointermove', (event) => {
-  const { x, y } = placeOf(event);
-  pointer?.move(x, y);
-});
+window.addEventListener('pointermove', (event) => { if (!mouse) pointer?.shifted(placeOf(event)); mouse = event; }, true);
+canvas.addEventListener('pointermove', (event) => { const { x, y } = placeOf(event); pointer?.move(x, y); });
 canvas.addEventListener('pointerleave', () => pointer?.leave());
 canvas.addEventListener('pointerdown', (event) => {
   const { x, y } = placeOf(event);
@@ -262,8 +248,9 @@ canvas.addEventListener('click', (event) => {
 for (const type of ['scroll', 'resize']) window.addEventListener(type, () => pointer?.shifted(mouse && placeOf(mouse)));
 
 function wireTopologyInput() {
+  if (byId('topology-box')) byId('topology-box').hidden = !resolveTopology;
   const el = byId('topology-spec');
-  if (!el || wireTopologyInput.wired === el) return;
+  if (!resolveTopology || !el || wireTopologyInput.wired === el) return;
   wireTopologyInput.wired = el;
   try {
     const saved = globalThis.localStorage?.getItem?.('vlive.topology') || '';
@@ -281,6 +268,12 @@ function wireTopologyInput() {
   });
 }
 wireTopologyInput();
+endpoint.inspectUrlSecurityOverrides?.(document, location, (who, txt) => {
+  if (!resolveTopology && String(txt ?? '').includes('?topology=')) return;
+  urlDisclosures.push([who, txt]);
+  addLine(who, txt);
+});
+if (!resolveTopology && byId('topology-spec')) byId('topology-spec').value = '';
 
 function ended(reason) {
   session = null;
@@ -304,13 +297,13 @@ function showRunning(running) {
 }
 
 for (const [epId, allowEmpty] of [['server', false], ['worker-server', true]]) {
-  for (const ev of ['input', 'change']) byId(epId)?.addEventListener?.(ev, () => validateEndpointInput(byId(epId), { allowEmpty }));
+  for (const ev of ['input', 'change']) byId(epId)?.addEventListener?.(ev, () => endpoint.validateEndpointInput(byId(epId), { allowEmpty }));
 }
 
 byId('controls').addEventListener('submit', (event) => {
   event.preventDefault();
   if (session) return;
-  const [srvOk, workOk] = [validateEndpointInput(byId('server'), { allowEmpty: false }).ok, validateEndpointInput(byId('worker-server'), { allowEmpty: true }).ok];
+  const [srvOk, workOk] = [endpoint.validateEndpointInput(byId('server'), { allowEmpty: false }).ok, endpoint.validateEndpointInput(byId('worker-server'), { allowEmpty: true }).ok];
   if (!srvOk || !workOk) { (srvOk ? byId('worker-server') : byId('server'))?.reportValidity?.(); return; }
   clearLog();
   if (screen.sent) showTask();
@@ -323,7 +316,7 @@ byId('controls').addEventListener('submit', (event) => {
   // (end of active task options)
   if (byId('phrasebook')?.value) selectModel(byId('phrasebook').value);
   if (byId('bare')?.checked && task.fixes) {
-    task = { ...task, fixes: Object.fromEntries(Object.keys(task.fixes).map((k) => [k, false])) };
+    task = { ...task, bare: true, resolveFixes: undefined, fixes: Object.fromEntries(Object.keys(task.fixes).map((k) => [k, false])) };
   }
 
   // ---- 2. Session wiring & lifecycle callbacks
@@ -385,15 +378,13 @@ byId('typing').addEventListener('submit', (event) => {
   event.target.reset();
 });
 
-const stop = () => session?.end('Stopped');
-byId('stop').addEventListener('click', stop);
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape') stop();
-});
-
-window.addEventListener('pagehide', stop);
-
 import { speakerGate } from './runtime/speaker_gate.mjs';
+import { describeStopWithPriorCommit } from './tasks/job/conversation.mjs';
+
+const stop = () => session?.end(describeStopWithPriorCommit(session?.agent?.executionGraph, Boolean(session?.agent?.asking), 'Stopped') || 'Stopped');
+byId('stop').addEventListener('click', stop);
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape') stop(); });
+window.addEventListener('pagehide', stop);
 
 const micMode = byId('mic-mode');
 const pttBtn = byId('ptt-talk');

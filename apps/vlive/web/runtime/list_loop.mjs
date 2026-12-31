@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { FATAL_ERRORS } from '../lib/protocol.mjs';
-import { extractNumbers, goesOn, normalizeTokens, plain, tellsApart, without } from '../lib/text.mjs';
+import { extractNumbers, goesOn, normalizeTokens, tellsApart, without } from '../lib/text.mjs';
 import { listing, talk, writeDown } from '../models/index.mjs';
 import { Listening } from './listening.mjs';
 
@@ -10,16 +10,15 @@ import { Listening } from './listening.mjs';
 const MOST_QUESTIONS = 3;
 // Structured tool-field checks (`wish` from `steps` tool schema + `Intl.Segmenter` quantifier check).
 const isNothingWish = (wish) => {
-  const p = plain(wish);
-  return p === 'nothing' || p === 'do nothing';
+  const toks = normalizeTokens(wish);
+  return (toks.length === 1 && toks[0] === 'nothing') || (toks.length === 2 && toks[0] === 'do' && toks[1] === 'nothing');
 };
 const STEP_WISH_HEADS = new Set(['add', 'write', 'put', 'run']);
 const needsFurtherStep = (wished) => STEP_WISH_HEADS.has(normalizeTokens(wished)[0] ?? '');
-const PLURAL_QUANTIFIERS = new Set(['all', 'both', 'each', 'two', 'three', 'four', 'five', 'rest', 'others']);
 const meansSeveralTargets = (meant, list = null) =>
   Boolean(list?.multipleTargets) ||
   extractNumbers(meant).some((n) => n >= 2) ||
-  normalizeTokens(meant).some((tok) => PLURAL_QUANTIFIERS.has(tok) || tok.startsWith('every'));
+  normalizeTokens(meant).some((tok) => tok === 'all' || tok === 'both');
 // The user can see each step and speak up before the next one.
 const PAUSE_MS = 400;
 const NOTHING_DONE = 'Nothing was done.';

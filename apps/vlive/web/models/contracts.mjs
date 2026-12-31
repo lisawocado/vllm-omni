@@ -6,6 +6,9 @@
 // Contains ZERO regular expressions and ZERO natural-language keyword lists.
 import { containsTokenSequence, extractNumbers, normalizeTokens, numericValuesEqual, parseFiniteNumber } from '../lib/text.mjs';
 import { plausibleNumbersOf } from '../lib/value_semantics.mjs';
+import { STEP_PLAN_JSON_SCHEMA, TURN_INTENT_JSON_SCHEMA } from './intent_prompts.mjs';
+
+export { STEP_PLAN_JSON_SCHEMA, TURN_INTENT_JSON_SCHEMA };
 
 export const OUTCOME_CODES = Object.freeze([
   'OK',
@@ -20,13 +23,47 @@ export const OUTCOME_CODES = Object.freeze([
 ]);
 const OUTCOME_CODE_SET = new Set(OUTCOME_CODES);
 
+const isStrictTrue = (v) => v === true;
+const isTruthySafetyHold = (v) => v === true || v === 'true' || v === 1 || v === '1';
+
+export function hasDuplicateJsonKeys(raw) {
+  if (typeof raw !== 'string') return false;
+  const scopes = [];
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '{') { scopes.push(new Set()); i += 1; continue; }
+    if (ch === '}') { scopes.pop(); i += 1; continue; }
+    if (ch === '"') {
+      let [k, key] = [i + 1, ''];
+      while (k < raw.length) {
+        if (raw[k] === '\\') { key += raw.slice(k, k + 2); k += 2; continue; }
+        if (raw[k] === '"') break;
+        key += raw[k]; k += 1;
+      }
+      i = k + 1;
+      let p = i;
+      while (p < raw.length && (raw[p] === ' ' || raw[p] === '\t' || raw[p] === '\r' || raw[p] === '\n')) p += 1;
+      if (raw[p] === ':' && scopes.length > 0) {
+        const cur = scopes.at(-1);
+        if (cur.has(key)) return true;
+        cur.add(key);
+        i = p + 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
 export const asPermissions = (raw = {}) => ({
-  allowNewTab: Boolean(raw?.allowNewTab),
-  allowSwitchTab: Boolean(raw?.allowSwitchTab),
-  allowCrossOrigin: Boolean(raw?.allowCrossOrigin),
-  allowHistoryNav: Boolean(raw?.allowHistoryNav),
-  allowCommit: Boolean(raw?.allowCommit),
-  stopBeforeCommit: Boolean(raw?.stopBeforeCommit),
+  allowNewTab: isStrictTrue(raw?.allowNewTab),
+  allowSwitchTab: isStrictTrue(raw?.allowSwitchTab),
+  allowCrossOrigin: isStrictTrue(raw?.allowCrossOrigin),
+  allowHistoryNav: isStrictTrue(raw?.allowHistoryNav),
+  allowCommit: isStrictTrue(raw?.allowCommit) && !isTruthySafetyHold(raw?.stopBeforeCommit),
+  stopBeforeCommit: isTruthySafetyHold(raw?.stopBeforeCommit),
   allowedHosts: Array.isArray(raw?.allowedHosts)
     ? [...new Set(raw.allowedHosts.map((h) => String(h ?? '').trim().toLowerCase()).filter(Boolean))]
     : [],
@@ -89,8 +126,8 @@ function isControlChecked(control) {
   if (!control) return false;
   if (typeof control.checked === 'boolean') return control.checked;
   if (typeof control.marked === 'boolean') return control.marked;
-  const nowTokens = normalizeTokens(control.now ?? '');
-  return nowTokens.includes('on') || nowTokens.includes('checked') || nowTokens.includes('marked') || nowTokens.includes('selected');
+  const tokens = normalizeTokens(control.now ?? '');
+  return tokens.includes('on') || tokens.includes('checked') || tokens.includes('selected') || tokens.some((t, i) => t === 'marked' && tokens[i - 1] !== 'not');
 }
 
 function controlNumericValues(control) {
@@ -138,7 +175,9 @@ export function matchControlsForConstraint(controls = [], rawConstraint) {
     return byId ? [byId] : [];
   }
   if (!c.targetLabel) return [];
-  return controls.filter((one) => one.n && (containsTokenSequence(`${one.name ?? ''} ${one.of ?? ''}`, c.targetLabel) || containsTokenSequence(c.targetLabel, one.name ?? '')));
+  const want = normalizeTokens(c.targetLabel).join(' ');
+  const hits = controls.filter((one) => one.n && (containsTokenSequence(`${one.name ?? ''} ${one.of ?? ''}`, c.targetLabel) || containsTokenSequence(c.targetLabel, one.name ?? '')));
+  return hits.sort((a, b) => Number(normalizeTokens(b.name ?? '').join(' ') === want) - Number(normalizeTokens(a.name ?? '').join(' ') === want));
 }
 
 export const asReferenceSpec = (raw = {}) => ({
@@ -166,79 +205,3 @@ export const asOutcomeIR = (raw = {}) => {
     prose: String(raw?.prose ?? raw?.result ?? (refusedReason ? `nothing was done: ${refusedReason}` : '')),
   };
 };
-
-// Native JSON Schemas replacing provider-side `structured_outputs.regex` (`W01`–`W15`).
-export const TURN_INTENT_JSON_SCHEMA = Object.freeze({
-  name: 'vlive_turn_intent',
-  strict: true,
-  schema: {
-    type: 'object',
-    additionalProperties: false,
-    required: ['action', 'continuation', 'permissions', 'constraints'],
-    properties: {
-      action: { type: 'string', enum: ['new', 'continue', 'change', 'stop', 'polite_ack', 'elsewhere', 'agree_yes', 'agree_no'] },
-      continuation: { type: 'boolean' },
-      canonicalGoal: { type: 'string' },
-      language: { type: 'string' },
-      permissions: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['allowNewTab', 'allowSwitchTab', 'allowCrossOrigin', 'allowHistoryNav', 'allowCommit', 'stopBeforeCommit', 'allowedHosts'],
-        properties: {
-          allowNewTab: { type: 'boolean' },
-          allowSwitchTab: { type: 'boolean' },
-          allowCrossOrigin: { type: 'boolean' },
-          allowHistoryNav: { type: 'boolean' },
-          allowCommit: { type: 'boolean' },
-          stopBeforeCommit: { type: 'boolean' },
-          allowedHosts: { type: 'array', items: { type: 'string' } },
-        },
-      },
-      constraints: {
-        type: 'array',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['targetLabel', 'kind', 'operator', 'negated'],
-          properties: {
-            targetLabel: { type: 'string' },
-            kind: { type: 'string', enum: ['number', 'option', 'text', 'boolean'] },
-            operator: { type: 'string', enum: ['eq', 'lte', 'gte', 'range'] },
-            numberValue: { type: ['number', 'null'] },
-            minValue: { type: ['number', 'null'] },
-            maxValue: { type: ['number', 'null'] },
-            textValue: { type: 'string' },
-            selected: { type: 'boolean' },
-            negated: { type: 'boolean' },
-          },
-        },
-      },
-    },
-  },
-});
-
-export const STEP_PLAN_JSON_SCHEMA = Object.freeze({
-  name: 'vlive_step_plan',
-  strict: true,
-  schema: {
-    type: 'object',
-    additionalProperties: false,
-    required: ['do'],
-    properties: {
-      do: { type: 'string', enum: ['click', 'type', 'scroll', 'key', 'drag', 'zoom', 'wait', 'tell', 'done', 'open_tab', 'switch_tab', 'navigate', 'back', 'forward'] },
-      on: { type: ['string', 'integer', 'null'] },
-      text: { type: 'string' },
-      key: { type: 'string' },
-      dy: { type: 'number' },
-      at: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
-      from: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
-      to: { type: ['array', 'string', 'integer'] },
-      value: { type: 'number' },
-      direction: { type: 'string', enum: ['in', 'out', 'up', 'down'] },
-      scale: { type: 'number' },
-      url: { type: 'string' },
-      surfaceId: { type: 'string' },
-      why: { type: 'string' },
-    },
-  },
-});

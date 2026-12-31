@@ -3,7 +3,7 @@
 
 // Zero-regex drag (`left_click_drag`, `{"do":"drag"}`, `drag(<point/>, <point/>)`) and multi-tab surface
 // role-codec extensions registered directly under `models/` with task-advertised `supportedOps` gating.
-import { bare } from '../lib/text.mjs';
+import { isCommitControl, isSensitiveControl } from '../lib/observation_store.mjs';
 
 export const UNSUPPORTED_DRAG_RESULT = 'nothing was done: drag is not supported here';
 const PERSONAL_REFUSAL = 'nothing was done: only the person types a password, a code or the number of a card';
@@ -11,14 +11,8 @@ const COMMIT_DRAG_REFUSAL = 'nothing was done: cannot drag a button that submits
 const [VIEW_WIDTH, VIEW_HEIGHT, GRID_NORM100, GRID_NORM1000, HIT_PAD_PX] = [640, 480, 100, 1000, 2];
 const SURFACE_OP_SET = new Set(['open_tab', 'switch_tab', 'navigate', 'back', 'forward']);
 const OP_ALIASES = { open_new_tab: 'open_tab', new_tab: 'open_tab', switch_surface: 'switch_tab', goto: 'navigate', goto_url: 'navigate', open_url: 'navigate', go_back: 'back', go_forward: 'forward' };
-const SENSITIVE_PHRASES = [
-  'password', 'passcode', 'pin', 'cvv', 'cvc', 'card number', 'security code', 'one time code', 'otp',
-  '密码', '口令', '验证码', 'パスワード', '暗証番号', '비밀번호', 'contraseña', 'contrasena', 'clave', 'mot de passe', 'passwort', 'parola',
-];
 const JSON_SURFACE_RULE = ' Surface ops when needed: {"op":"open_tab"|"navigate","url":"https://..."} or {"op":"switch_tab","to":"next"|"tab:2"} or {"op":"back"|"forward"}.';
 const MOLMO_SURFACE_RULE = '\nSurface actions when requested: open_tab(url="https://..."), switch_tab(to="next"), navigate(url="https://..."), back(), forward().';
-const NON_SENSITIVE_KINDS = new Set(['checkbox', 'radio', 'radio button', 'switch', 'button', 'link', 'dropdown', 'list', 'slider', 'page', 'text', 'picture', 'scroll area', 'drawing', 'corners']);
-const NON_SENSITIVE_TYPES = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'range', 'color']);
 const isAsciiAlnum = (c = '') => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 
 function scaleCoord([px, py], space = 'norm1000', view = { width: VIEW_WIDTH, height: VIEW_HEIGHT }) {
@@ -42,18 +36,7 @@ function readAttr(tag, name) {
   return null;
 }
 
-function isSensCtrl(c) {
-  if (!c) return false;
-  const t = String(c.type ?? '').toLowerCase();
-  if (c.kind === 'password field' || t === 'password' || c.redacted === true) return true;
-  if (NON_SENSITIVE_KINDS.has(c.kind) || NON_SENSITIVE_TYPES.has(t)) return false;
-  if (c.isPersonal === true || c.personal === true) return true;
-  const rawLabel = `${c.name ?? ''} ${c.of ?? ''} ${c.now ?? ''}`.toLowerCase();
-  const padded = ` ${bare(rawLabel)} `;
-  return SENSITIVE_PHRASES.some((p) => (p[0] > 'z' ? rawLabel.includes(p) : padded.includes(` ${p} `)));
-}
-
-const isCommitCtrl = (c) => Boolean(c && (c.kind === 'button' || c.kind === 'link' || c.type === 'submit') && (c.asks === true || c.type === 'submit'));
+const isCommitCtrl = (c) => Boolean(c && (isCommitControl(c) || ((c.kind === 'button' || c.kind === 'link' || c.type === 'submit') && (c.asks === true || c.type === 'submit'))));
 
 function checkOpSupported(op, ir = {}, ctx = {}, api = null) {
   const lists = [
@@ -113,8 +96,8 @@ export function decodeDragToolCall(raw, opts = {}, ctx = {}, api = null) {
   const [from, to] = [scaleCoord(fromRaw, space, view), scaleCoord(toRaw, space, view)];
   const hitsAt = ([vx, vy]) => controls.filter((c) => !c.out && c.w > 0 && c.h > 0 && Math.abs(vx - c.x) <= c.w / 2 + HIT_PAD_PX && Math.abs(vy - c.y) <= c.h / 2 + HIT_PAD_PX);
   const endpoints = [...hitsAt(from), ...hitsAt(to)];
-  const blockedReason = !supported ? UNSUPPORTED_DRAG_RESULT : endpoints.some(isSensCtrl) ? PERSONAL_REFUSAL : endpoints.some(isCommitCtrl) ? COMMIT_DRAG_REFUSAL : '';
-  const startCtrl = hitsAt(from).filter((c) => c.n > 0 && c.kind !== 'scroll area' && c.kind !== 'drawing' && c.kind !== 'corners' && !String(c.kind ?? '').startsWith('drawn')).sort((a, b) => a.w * a.h - b.w * b.h)[0] ?? null;
+  const blockedReason = !supported ? UNSUPPORTED_DRAG_RESULT : endpoints.some((c) => isSensitiveControl(c)) ? PERSONAL_REFUSAL : endpoints.some(isCommitCtrl) ? COMMIT_DRAG_REFUSAL : '';
+  const startCtrl = hitsAt(from).filter((c) => c.n > 0 && c.kind !== 'scroll area' && c.kind !== 'drawing' && c.kind !== 'corners' && String(c.kind ?? '').split(' ')[0] !== 'drawn').sort((a, b) => a.w * a.h - b.w * b.h)[0] ?? null;
   return { irKind: 'plan', op: 'drag', targetId: startCtrl?.n ?? null, from, to, place: { from, to }, rationale, needsGrounding: false, confidence: 1, ...(!supported && { unsupported: true }), blockedReason, wireStep: { do: 'drag', ...(startCtrl && { on: startCtrl.n }), from, to, ...(rationale && { why: rationale }), ...(!supported && { unsupported: true }), ...(blockedReason && { blockedReason }) } };
 }
 
@@ -196,7 +179,8 @@ export function installModelDragAndSurfaceCodecs(api = {}) {
           const hit = extractSurfaceToolCall(raw, true);
           if (hit) return typeof api.asPlan === 'function' ? api.asPlan({ ...hit, needsGrounding: false }) : { irKind: 'plan', ...hit, needsGrounding: false };
         }
-        if (role === 'planner' && String(raw ?? '').toLowerCase().includes('drag')) {
+        const token = String(raw ?? '').toLowerCase();
+        if (role === 'planner' && token.includes('drag')) {
           if (checkOpSupported('drag', ir, ctx, api)) {
             const dragged = decodeDragToolCall(raw, ir, ctx, api);
             if (dragged) return typeof api.asPlan === 'function' ? api.asPlan(dragged) : dragged;

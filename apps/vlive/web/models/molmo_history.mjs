@@ -7,11 +7,37 @@ import { cleanSpokenJobLine, normalizePointToView, VIEW_BOX } from './ir.mjs';
 
 export const NEXT_TURN = 'Here is the next screenshot. Think about what to do next.';
 export const SELECT_ALL_CHORDS = new Set(['control+a', 'ctrl+a', 'controlormeta+a', 'meta+a', 'cmd+a', 'command+a']);
-const RECEIPT_CUES = ['thank you for your order', 'your order is placed', '订单已生成', '预订成功'];
-const REFUSAL_PREFIXES = ['nothing was done', 'nothing changed', 'refused', 'missing confirmation', 'rejected', 'not clicked', 'not pressed', 'not typed', 'not chosen', 'error', 'failed', 'it is not known'];
 const CLAUSE_STOP = '，。；：！？、,.;:!?\n';
-const [SELECT_NOTES, HIST_MEM, TURN_MEM, LAST_PT] = [new Map(), new Map(), new Map(), new Map()];
-let [activeSession, lastHist] = [null, null];
+
+const createSessionStore = () => ({
+  selectNotes: new Map(), histMem: new Map(), turnMem: new Map(), lastPt: new Map(),
+  activeSession: null, lastHist: null,
+});
+const GRAPH_STORES = new WeakMap();
+const DEFAULT_STORE = createSessionStore();
+
+function graphOf(ir = null, ctx = null) {
+  if (ir && typeof ir.decisions === 'function') return ir;
+  return ir?.executionGraph ?? ir?.past?.executionGraph ?? ctx?.executionGraph ?? null;
+}
+
+function storeFor(ir = null, ctx = null) {
+  const g = graphOf(ir, ctx);
+  if (!g || typeof g !== 'object') return DEFAULT_STORE;
+  let s = GRAPH_STORES.get(g);
+  if (!s) { s = createSessionStore(); GRAPH_STORES.set(g, s); }
+  return s;
+}
+
+const sanitizePromptVal = (v, max = 140) =>
+  String(v ?? '')
+    .replaceAll('"', "'")
+    .replaceAll('“', "'")
+    .replaceAll('”', "'")
+    .replaceAll('\r', ' ')
+    .replaceAll('\n', ' ')
+    .trim()
+    .slice(0, max);
 
 const isAsciiAlnum = (c) => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 const isWordCh = (c = '') => isAsciiAlnum(c.toLowerCase()) || c === '$' || c === '-' || c === '_';
@@ -24,35 +50,44 @@ function secondQuotedAfterFor(s = '') {
   return end > start ? s.slice(start, end) : '';
 }
 
-export function recordMolmoSelectNote(key, note) {
-  if (SELECT_NOTES.size > 128) SELECT_NOTES.clear();
-  SELECT_NOTES.set(key, note);
+export function recordMolmoSelectNote(key, note, ir = null, ctx = null) {
+  const { selectNotes } = storeFor(ir, ctx);
+  if (selectNotes.size > 128) selectNotes.clear();
+  selectNotes.set(key, note);
 }
-export const getMolmoSelectNote = (key) => SELECT_NOTES.get(key) ?? null;
+export const getMolmoSelectNote = (key, ir = null, ctx = null) => storeFor(ir, ctx).selectNotes.get(key) ?? null;
 
-export function recordMolmoLastPoint(jobText, pt) {
+export function recordMolmoLastPoint(jobText, pt, ir = null, ctx = null) {
   if (!jobText || !pt) return;
-  if (LAST_PT.size >= 16 && !LAST_PT.has(jobText)) LAST_PT.delete(LAST_PT.keys().next().value);
-  LAST_PT.set(jobText, pt);
+  const { lastPt } = storeFor(ir, ctx);
+  if (lastPt.size >= 16 && !lastPt.has(jobText)) lastPt.delete(lastPt.keys().next().value);
+  lastPt.set(jobText, pt);
 }
 
 export function getDropdownInfo(control) {
-  const now = String(control?.now ?? control?.value ?? ''), ci = now.indexOf('chosen: ');
-  let chosen = '';
-  if (ci !== -1) {
-    const semi = now.indexOf(';', ci + 8);
-    const raw = (semi === -1 ? now.slice(ci + 8) : now.slice(ci + 8, semi)).trim();
-    chosen = raw === 'nothing' ? '' : raw;
+  const now = String(control?.now ?? control?.value ?? '');
+  let [chosen, parsedOpts] = ['', []];
+  for (const seg of now.split(';')) {
+    const sep = seg.indexOf(':');
+    if (sep <= 0) continue;
+    const [k, v] = [seg.slice(0, sep).trim().toLowerCase(), seg.slice(sep + 1).trim()];
+    if (k === 'chosen') chosen = v === 'nothing' ? '' : v;
+    else if (k === 'options' && v) {
+      const items = v.split(',').map((o) => o.trim()).filter(Boolean);
+      if (items.length) {
+        const lastToks = items.at(-1).split(' ');
+        if (lastToks.length >= 3 && lastToks.at(-1) === 'more' && lastToks.at(-3) === 'and' && Number.isInteger(Number(lastToks.at(-2)))) {
+          const head = lastToks.slice(0, -3).join(' ').trim();
+          items[items.length - 1] = head;
+        }
+      }
+      parsedOpts = items.filter(Boolean);
+    }
   }
   if (Array.isArray(control?.options) && control.options.length) {
     return { options: control.options.map((o) => String(o).trim()).filter(Boolean), chosen };
   }
-  const oi = now.indexOf('options: ');
-  if (oi === -1) return { options: [], chosen };
-  let tail = now.slice(oi + 9).trim();
-  const moreIdx = tail.lastIndexOf(' and ');
-  if (moreIdx !== -1 && tail.endsWith(' more')) tail = tail.slice(0, moreIdx);
-  return { options: tail.split(',').map((o) => o.trim()).filter(Boolean), chosen };
+  return { options: parsedOpts, chosen };
 }
 
 export function convertPeerPointToAdapterSpace(peer, targetSpace = 'norm1000', obs = {}) {
@@ -70,8 +105,9 @@ export function convertPeerPointToAdapterSpace(peer, targetSpace = 'norm1000', o
 
 export function formatPeerPlan(p, targetSpace = 'norm1000', obs = {}) {
   const mapped = convertPeerPointToAdapterSpace(p, targetSpace, obs);
-  if (mapped) return `${p.op}([${mapped[0]}, ${mapped[1]}], ${targetSpace}${p.text ? `, "${p.text}"` : ''})`;
-  return `${p.op}(${p.targetLabel || p.targetId || ''}${p.text ? `, "${p.text}"` : ''})`;
+  const txt = p.text ? sanitizePromptVal(p.text) : '';
+  if (mapped) return `${p.op}([${mapped[0]}, ${mapped[1]}], ${targetSpace}${txt ? `, "${txt}"` : ''})`;
+  return `${p.op}(${sanitizePromptVal(p.targetLabel || p.targetId || '')}${txt ? `, "${txt}"` : ''})`;
 }
 
 function diffSpan(prev, next) {
@@ -91,12 +127,13 @@ function diffSpan(prev, next) {
 }
 
 function formatOrderChange(prev, next) {
-  const [p0, n0] = [cleanSpokenJobLine(prev), cleanSpokenJobLine(next)], [was, now] = diffSpan(p0, n0);
+  const [p0, n0] = [sanitizePromptVal(cleanSpokenJobLine(prev), 240), sanitizePromptVal(cleanSpokenJobLine(next), 240)];
+  const [was, now] = diffSpan(p0, n0);
   return was && now && was !== now ? `USER CORRECTION — DO NOT FOLLOW "${was}", CHANGE "${was}" -> "${now}" BEFORE FINISHING: ${n0}` : `Updated user request: ${n0}`;
 }
 
-function sharesOrderContext(prev, next, asLow) {
-  if (asLow.includes('asks for now') || asLow.includes('what they changed')) return true;
+function sharesOrderContext(prev, next, isModifiedTurn) {
+  if (isModifiedTurn) return true;
   const [a, b] = [[...String(prev ?? '')], [...String(next ?? '')]];
   let [p, s] = [0, 0];
   while (p < a.length && p < b.length && a[p] === b[p]) p += 1;
@@ -104,9 +141,9 @@ function sharesOrderContext(prev, next, asLow) {
   return p + s >= 4;
 }
 
-function stitchHistory(key, out, isCut) {
+function stitchHistory(store, key, out, isCut) {
   if (!key) return out;
-  const prev = isCut ? (HIST_MEM.get(key) ?? lastHist) : null;
+  const prev = isCut ? (store.histMem.get(key) ?? store.lastHist) : null;
   let merged = out;
   if (prev?.length && out.length) {
     for (let s = Math.max(0, prev.length - out.length - 2); s < prev.length; s += 1) {
@@ -116,18 +153,20 @@ function stitchHistory(key, out, isCut) {
       if (ok) { merged = [...prev.slice(0, s), ...out]; break; }
     }
   }
-  if (HIST_MEM.size >= 16 && !HIST_MEM.has(key)) HIST_MEM.delete(HIST_MEM.keys().next().value);
-  HIST_MEM.set(key, merged); lastHist = merged;
+  if (store.histMem.size >= 16 && !store.histMem.has(key)) store.histMem.delete(store.histMem.keys().next().value);
+  store.histMem.set(key, merged);
+  store.lastHist = merged;
   return merged;
 }
 
 function extractGraphHistory(graph, fallbackPast = [], controls = [], view = VIEW_BOX) {
   if (!graph || typeof graph.decisions !== 'function') return null;
-  const allDecs = graph.decisions().filter((d) => (d.verdict === 'authorized' && graph.deriveOperationEvidence?.(d.operationId)?.dispatches?.length > 0) || d.verdict === 'held' || d.verdict === 'refused');
+  const evidenceFor = (d) => graph.deriveDecisionEvidence?.(d.decisionId) ?? graph.deriveOperationEvidence?.(d.operationId) ?? null;
+  const allDecs = graph.decisions().filter((d) => (d.verdict === 'authorized' && evidenceFor(d)?.dispatches?.length > 0) || d.verdict !== 'authorized');
   if (!allDecs.length) return null;
   const pastRows = Array.isArray(fallbackPast) ? fallbackPast : [];
-  return allDecs.map((d, idx) => {
-    const ev = graph.deriveOperationEvidence(d.operationId), wasHeld = d.verdict !== 'authorized';
+  const mapped = allDecs.map((d, idx) => {
+    const ev = evidenceFor(d), wasHeld = d.verdict !== 'authorized';
     const [opStep, ts, rcpt, srcCtrls, pastRow] = [d.operation?.step ?? {}, d.operation?.targetSpec ?? null, ev?.receipt ?? null, ev?.sourceObs?.controls ?? controls, pastRows[idx] ?? null];
     const localId = ts?.localControlId ?? '';
     const ref = opStep.on ?? opStep.targetId;
@@ -147,30 +186,54 @@ function extractGraphHistory(graph, fallbackPast = [], controls = [], view = VIE
       said: pastRow?.said || d.operation?.said || '', result: pastRow?.result ?? (wasHeld ? d.reason : (rcpt?.error || '')), outcome,
     };
   });
+  return pastRows.length > allDecs.length ? [...mapped, ...pastRows.slice(allDecs.length)] : mapped;
 }
 
 export function extractHistory(ir = {}, ctx = {}) {
-  const graph = ir.executionGraph ?? ir.past?.executionGraph ?? ctx?.executionGraph ?? null;
+  const graph = graphOf(ir, ctx);
+  const store = storeFor(ir, ctx);
   const fromGraph = extractGraphHistory(graph, ir.past, ir.controls ?? [], ir.view ?? VIEW_BOX);
   if (fromGraph) return fromGraph;
   if (Array.isArray(ir.past) && ir.past.length) return [...ir.past];
-  const fm = String(ctx?.formattedMoment ?? ''), i = fm.indexOf('Steps so far'), j = fm.indexOf('\n\nWhat can be seen');
-  if (i === -1 || j <= i) return [];
-  const nl = fm.indexOf('\n', i), head = fm.slice(i, nl), block = fm.slice(nl + 1, j).trim();
-  if (!block || block === 'none') {
-    if (ir.jobText) { HIST_MEM.delete(ir.jobText); TURN_MEM.delete(ir.jobText); }
-    activeSession = null; lastHist = null; return [];
+  const lines = String(ctx?.formattedMoment ?? '').split('\n');
+  let [inSteps, isCut, rawBlock] = [false, false, []];
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    const col = trimmed.indexOf(':');
+    if (col > 0 && !trimmed.startsWith('-') && !trimmed.startsWith('->')) {
+      const hToks = trimmed.slice(0, col).toLowerCase().split(' ').filter(Boolean);
+      if (hToks[0] === 'steps' && hToks[1] === 'so' && hToks[2] === 'far') {
+        inSteps = true;
+        isCut = hToks.some((w) => w === 'last');
+        const rest = trimmed.slice(col + 1).trim();
+        if (rest) rawBlock.push(rest);
+        continue;
+      }
+      if (inSteps && trimmed.endsWith(':')) break;
+    }
+    if (inSteps) {
+      if (!trimmed && rawBlock.length) break;
+      if (trimmed) rawBlock.push(trimmed);
+    }
+  }
+  if (!inSteps) return [];
+  if (!rawBlock.length || (rawBlock.length === 1 && rawBlock[0] === 'none')) {
+    if (ir.jobText) { store.histMem.delete(ir.jobText); store.turnMem.delete(ir.jobText); store.lastPt.delete(ir.jobText); }
+    if (!graph) store.selectNotes.clear();
+    store.activeSession = null; store.lastHist = null;
+    return [];
   }
   const out = [];
-  for (const rawLine of block.split('\n')) {
-    const t = rawLine.trim();
-    if (!t) continue;
+  for (const t of rawBlock) {
     if (t.startsWith('- ')) {
       let body = t.slice(2).trim();
       const soIdx = body.lastIndexOf('. So: ');
       if (soIdx !== -1) body = body.slice(soIdx + 6).trim();
-      const colon = body.indexOf(' times:');
-      if (colon > 0 && [...body.slice(0, colon).trim()].every((c) => c >= '0' && c <= '9')) body = body.slice(colon + 7).trim();
+      const colon = body.indexOf(':');
+      if (colon > 0) {
+        const pToks = body.slice(0, colon).trim().split(' ');
+        if (pToks.length === 2 && pToks[1] === 'times' && [...pToks[0]].every((c) => c >= '0' && c <= '9')) body = body.slice(colon + 1).trim();
+      }
       let [said, result] = [body, ''];
       if (body.endsWith(')')) {
         for (let k = body.length - 1, d = 0; k >= 0; k -= 1) {
@@ -185,24 +248,45 @@ export function extractHistory(ir = {}, ctx = {}) {
       if (dot > 0 && [...t.slice(0, dot)].every((c) => c >= '0' && c <= '9')) out.push({ said: t.slice(dot + 2).trim(), result: '' });
     }
   }
-  return stitchHistory(ir.jobText, out, head.includes('last'));
+  return stitchHistory(store, ir.jobText, out, isCut);
 }
 
 function parseAtCoords(said = '') {
-  const idx = said.lastIndexOf(' at '), parts = idx === -1 ? [] : said.slice(idx + 4).split(',');
-  if (parts.length < 2) return null;
-  const [x, y] = [Number(parts[0].trim()), Number(parts[1].trim().split(' ')[0])];
-  return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+  const toks = String(said ?? '').trim().split(' ');
+  for (let i = toks.length - 2; i >= 0; i -= 1) {
+    if (toks[i] !== 'at') continue;
+    const parts = toks.slice(i + 1).join(' ').split(',');
+    if (parts.length < 2) return null;
+    const [x, y] = [Number(parts[0].trim()), Number(parts[1].trim().split(' ')[0])];
+    return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+  }
+  return null;
 }
 
-function isStepVerifiedSuccess(step = {}) {
-  const st = step.outcome?.status;
-  if (st) return st === 'ok';
-  if (step.held || step.outcome?.changed === false) return false;
-  const code = String(step.outcome?.code ?? '').toUpperCase();
-  if (code && code !== 'OK' && code !== 'MODIFIER_SELECT_ALL') return false;
-  const low = String(step.result ?? '').trim().toLowerCase();
-  return Boolean(low) && !REFUSAL_PREFIXES.some((p) => low.startsWith(p));
+function hasCounterResetToZero(raw = '') {
+  const s = String(raw ?? '');
+  let sawPositive = false;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] !== '(') continue;
+    const close = s.indexOf(')', i + 1);
+    if (close <= i + 1 || close - i > 6) continue;
+    const inner = s.slice(i + 1, close);
+    if (![...inner].every((c) => c >= '0' && c <= '9')) continue;
+    const n = Number(inner);
+    if (n > 0) sawPositive = true;
+    else if (n === 0 && sawPositive) return true;
+    i = close;
+  }
+  return false;
+}
+
+function isStepCheckoutReset(step = {}) {
+  const st = step?.outcome?.status;
+  if (step?.held || st === 'held' || st === 'blocked' || st === 'refused' || st === 'noop' || st === 'unknown') return false;
+  if (step?.outcome?.changed === false) return false;
+  const code = String(step?.outcome?.code ?? '').toUpperCase();
+  if (code && code !== 'OK') return false;
+  return step?.outcome?.commitSucceeded === true || hasCounterResetToZero(step?.result ?? '');
 }
 
 function stepSig(s = {}) {
@@ -223,58 +307,88 @@ function resolveClickTarget(step, said, controls, view, fallbackPt) {
   return { hit, named, vx, vy, gx: Math.round((vx / view.width) * 1000), gy: Math.round((vy / view.height) * 1000) };
 }
 
-function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallbackPt = null) {
-  const { said = '', result = '', outcome = null } = step ?? {}, lowSaid = said.toLowerCase(), saved = noteKey ? SELECT_NOTES.get(noteKey) : null;
-  if (saved?.type === 'select_all') return { did: `I pressed the following keys: ${saved.chord}. All text in the focused field is selected; call action="type" with the full replacement text directly.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'key', keys: [saved.chord] } })}</tool_call>` };
+function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallbackPt = null, store = DEFAULT_STORE) {
+  const { said = '', result = '', outcome = null } = step ?? {};
+  const lowSaid = said.toLowerCase(), sToks = lowSaid.split(' ');
+  const saved = noteKey ? store.selectNotes.get(noteKey) : null;
+  if (saved?.type === 'select_all') {
+    const ch = sanitizePromptVal(saved.chord, 48);
+    return { did: `I pressed the following keys: ${ch}. All text in the focused field is selected; call action="type" with the full replacement text directly.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'key', keys: [saved.chord] } })}</tool_call>` };
+  }
   if (saved?.type === 'no_goto') {
-    const vis = controls.filter((c) => c.n > 0 && !c.out && c.name).slice(0, 8).map((c) => `"${c.name}"`).join(', ');
-    return { did: `URL navigation (${saved.act}) is unavailable here (only left_click, type, key, scroll, wait, and terminate exist); stay on this page and click one of its visible controls${vis ? `: [${vis}]` : ''}.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'wait' } })}</tool_call>` };
+    const vis = controls.filter((c) => c.n > 0 && !c.out && c.name).slice(0, 8).map((c) => `"${sanitizePromptVal(c.name, 60)}"`).join(', ');
+    return { did: `URL navigation (${sanitizePromptVal(saved.act, 40)}) is unavailable here (only left_click, type, key, scroll, wait, and terminate exist); stay on this page and click one of its visible controls${vis ? `: [${vis}]` : ''}.`, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: { action: 'wait' } })}</tool_call>` };
   }
   const actKind = String(step?.do ?? step?.op ?? '').toLowerCase();
   let [did, args] = ['I waited for the page to change.', { action: 'wait' }];
-  if (actKind === 'type' || lowSaid.startsWith('type "')) {
-    const typed = actKind === 'type' ? String(step.text ?? '') : firstQuoted(said);
-    [did, args] = [`I typed '${typed}'.`, { action: 'type', text: typed }];
-  } else if (actKind === 'key' || actKind === 'hotkey' || lowSaid.startsWith('press ')) {
-    const k = (actKind === 'key' || actKind === 'hotkey') ? String(step.key || (Array.isArray(step.keys) ? step.keys.join('+') : '')).trim() : said.slice(6).trim();
-    const extra = SELECT_ALL_CHORDS.has(k.toLowerCase()) || outcome?.code === 'MODIFIER_SELECT_ALL' ? ' All text in the focused field is selected; call action="type" with the full replacement text directly.' : '';
-    [did, args] = [`I pressed the following keys: ${k}.${extra}`, { action: 'key', keys: [k] }];
-  } else if (actKind === 'scroll' || lowSaid.startsWith('scroll ')) {
-    const up = actKind === 'scroll' ? Number(step.dy) < 0 : lowSaid.startsWith('scroll up');
+  if (actKind === 'type' || sToks[0] === 'type') {
+    const rawTyped = actKind === 'type' ? String(step.text ?? '') : firstQuoted(said);
+    const typed = sanitizePromptVal(rawTyped, 160);
+    [did, args] = [`I typed '${typed}'.`, { action: 'type', text: rawTyped }];
+  } else if (actKind === 'key' || actKind === 'hotkey' || sToks[0] === 'press') {
+    const rawK = (actKind === 'key' || actKind === 'hotkey') ? String(step.key || (Array.isArray(step.keys) ? step.keys.join('+') : '')).trim() : said.slice(6).trim();
+    const k = sanitizePromptVal(rawK, 48);
+    const extra = SELECT_ALL_CHORDS.has(rawK.toLowerCase()) || outcome?.code === 'MODIFIER_SELECT_ALL' ? ' All text in the focused field is selected; call action="type" with the full replacement text directly.' : '';
+    [did, args] = [`I pressed the following keys: ${k}.${extra}`, { action: 'key', keys: [rawK] }];
+  } else if (actKind === 'scroll' || sToks[0] === 'scroll') {
+    const up = actKind === 'scroll' ? Number(step.dy) < 0 : sToks[1] === 'up';
     [did, args] = [`I scrolled ${up ? 'up' : 'down'}.`, { action: 'scroll', pixels: up ? 400 : -400 }];
-  } else if (actKind === 'click' || lowSaid.startsWith('click ')) {
+  } else if (actKind === 'click' || sToks[0] === 'click') {
     const { hit, named, vx, vy, gx, gy } = resolveClickTarget(step, said, controls, view, fallbackPt);
-    const labelSuffix = hit?.name ? ` [${gx},${gy}] ${hit.name}${hit.of ? ` (${hit.of})` : ''}` : '';
-    [did, args] = [`I clicked at coordinates (${vx}.0, ${vy}.0)${labelSuffix ? ` ·${labelSuffix}` : ''}.`, { action: 'left_click', coordinate: [gx, gy] }];
-    if (hit?.kind === 'dropdown' || outcome?.code === 'SELECT_NEEDS_VALUE' || lowSaid.startsWith('click dropdown ')) {
-      const info = getDropdownInfo(hit), opts = outcome?.options?.length ? outcome.options : info.options;
-      if (opts.length) did += ` The dropdown "${hit?.name || named}"${info.chosen ? ` already has "${info.chosen}" chosen and` : ''} has options: [${opts.join(', ')}]. Use action="type" with coordinate=[${gx}, ${gy}] and text="<exact option>" to select a different option.`;
+    const safeHitName = sanitizePromptVal(hit?.name, 80);
+    const safeHitOf = sanitizePromptVal(hit?.of, 80);
+    const labelSuffix = safeHitName ? ` [${gx},${gy}] ${safeHitName}${safeHitOf ? ` (${safeHitOf})` : ''}` : '';
+    [did, args] = [`I clicked at coordinates (${vx}.0, ${vy}.0)${labelSuffix ? ` -${labelSuffix}` : ''}.`, { action: 'left_click', coordinate: [gx, gy] }];
+    if (hit?.kind === 'dropdown' || outcome?.code === 'SELECT_NEEDS_VALUE' || (sToks[0] === 'click' && sToks[1] === 'dropdown')) {
+      const info = getDropdownInfo(hit), rawOpts = outcome?.options?.length ? outcome.options : info.options;
+      const opts = rawOpts.map((o) => sanitizePromptVal(o, 80)).filter(Boolean);
+      const safeChosen = sanitizePromptVal(info.chosen, 80);
+      const dropLabel = safeHitName || sanitizePromptVal(named, 80);
+      if (opts.length) did += ` The dropdown "${dropLabel}"${safeChosen ? ` already has "${safeChosen}" chosen and` : ''} has options: [${opts.join(', ')}]. Use action="type" with coordinate=[${gx}, ${gy}] and text="<exact option>" to select a different option.`;
     } else if (hit?.kind === 'slider' && hit.range) {
-      did += ` Slider "${hit.name}" has numeric range ${hit.range.min}..${hit.range.max} (now ${hit.value || hit.now}); use action="type" with the exact number.`;
+      const curNow = sanitizePromptVal(hit.value || hit.now, 60);
+      did += ` Slider "${safeHitName}" has numeric range ${hit.range.min}..${hit.range.max} (now ${curNow}); use action="type" with the exact number.`;
     }
   }
-  if (step?.held || outcome?.status === 'held') {
-    did = `Action was not executed${said || result ? ` (${said}${said && result ? ' -> ' : ''}${result})` : ''}.`;
+  const safeSaid = sanitizePromptVal(said, 140), safeRes = sanitizePromptVal(result, 160);
+  if (step?.held || outcome?.status === 'held' || outcome?.status === 'blocked') {
+    did = `Action was not executed${safeSaid || safeRes ? ` (${safeSaid}${safeSaid && safeRes ? ' -> ' : ''}${safeRes})` : ''}.`;
     return { did, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: args })}</tool_call>` };
   }
-  const okAck = isStepVerifiedSuccess(step) && RECEIPT_CUES.some((c) => result.toLowerCase().includes(c));
-  const summary = said || (outcome?.status === 'refused' ? 'action refused' : '');
-  if (summary || result) {
-    did += ` (${summary}${summary && result ? ' -> ' : ''}${result})${okAck ? ' Order/submission succeeded (the basket/form resets after checkout); call action="terminate" if nothing else was requested.' : ''}`;
+  const okAck = isStepCheckoutReset(step);
+  const summary = safeSaid || (outcome?.status === 'refused' ? 'action refused' : '');
+  if (summary || safeRes) {
+    did += ` (${summary}${summary && safeRes ? ' -> ' : ''}${safeRes})${okAck ? ' Order/submission succeeded (the basket/form resets after checkout); call action="terminate" if nothing else was requested.' : ''}`;
   }
   return { did, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: args })}</tool_call>` };
 }
 
-export function resolveMolmoSession(order, hist = [], asLow = '') {
+export function resolveMolmoSession(order, hist = [], isModifiedTurn = false, ir = null, ctx = null) {
+  const store = storeFor(ir, ctx);
   const sig0 = hist.length ? stepSig(hist[0]) : '';
   const fresh = () => ({ turn0Order: order, activeOrder: order, lastNote: '', lastNoteAt: -2, notes: new Map(), slot: [] });
-  const save = (k, v) => { if (k) { if (TURN_MEM.size >= 16 && !TURN_MEM.has(k)) TURN_MEM.delete(TURN_MEM.keys().next().value); TURN_MEM.set(k, v); } return v; };
-  if (!hist.length) { activeSession = save(order, fresh()); return activeSession; }
-  let s = order ? TURN_MEM.get(order) : null;
+  const save = (k, v) => {
+    if (k) {
+      if (store.turnMem.size >= 16 && !store.turnMem.has(k)) store.turnMem.delete(store.turnMem.keys().next().value);
+      store.turnMem.set(k, v);
+    }
+    return v;
+  };
+  if (!hist.length) {
+    if (!graphOf(ir, ctx)) {
+      store.selectNotes.clear();
+      if (order) { store.histMem.delete(order); store.lastPt.delete(order); }
+      store.lastHist = null;
+    }
+    store.activeSession = save(order, fresh());
+    return store.activeSession;
+  }
+  let s = order ? store.turnMem.get(order) : null;
   if (s && s.slot.length && s.slot[0].sig !== sig0) s = null;
   if (!s) {
-    const t0 = activeSession && !activeSession.slot.length && sharesOrderContext(activeSession.turn0Order, order, asLow) ? activeSession : null;
-    const match = t0 ?? (activeSession?.slot[0]?.sig === sig0 ? activeSession : [...TURN_MEM.values()].find((v) => v?.slot?.[0]?.sig === sig0));
+    const act = store.activeSession;
+    const t0 = act && !act.slot.length && sharesOrderContext(act.turn0Order, order, Boolean(isModifiedTurn)) ? act : null;
+    const match = t0 ?? (act?.slot[0]?.sig === sig0 ? act : [...store.turnMem.values()].find((v) => v?.slot?.[0]?.sig === sig0));
     if (match) s = save(order, match);
   }
   if (!s) s = save(order, fresh());
@@ -284,27 +398,30 @@ export function resolveMolmoSession(order, hist = [], asLow = '') {
     s.lastNoteAt = hist.length;
     s.activeOrder = order;
   }
-  activeSession = s;
+  store.activeSession = s;
   return s;
 }
 
 export function formatMolmoExecutionHistory(order, ir = {}, ctx = {}, histIn = null) {
+  const store = storeFor(ir, ctx);
   const hist = histIn ?? extractHistory(ir, ctx);
-  const asLow = String(ir.asSaid ?? '').toLowerCase();
-  const sess = resolveMolmoSession(order, hist, asLow);
+  const asToks = String(ir?.asSaid ?? '').toLowerCase().replaceAll(':', '').split(' ');
+  const hasAsSaidDelta = asToks.some((w, i) => (w === 'changed' && asToks[i - 1] === 'they') || (w === 'now' && asToks[i - 1] === 'for' && asToks[i - 2] === 'asks'));
+  const isModifiedTurn = Boolean(ir?.turnPhase === 'mid_job' || ir?.turnIntent?.turn_act === 'modify' || ir?.turnIntent?.references_prior_turn || hasAsSaidDelta);
+  const sess = resolveMolmoSession(order, hist, isModifiedTurn, ir, ctx);
   const [controls, view, key] = [ir.controls ?? [], ir.view ?? VIEW_BOX, ir.jobText || ''];
-  const [slot, lastPt] = [sess.slot, (key && LAST_PT.get(key)) || LAST_PT.get(sess.turn0Order) || null];
+  const [slot, lastPt] = [sess.slot, (key && store.lastPt.get(key)) || store.lastPt.get(sess.turn0Order) || null];
   const steps = hist.map((s, idx) => {
     const sig = stepSig(s);
     if (slot[idx]?.sig === sig) return slot[idx].turn;
-    const noteKey = SELECT_NOTES.has(`${key}|${idx}`) ? `${key}|${idx}` : `${sess.turn0Order}|${idx}`;
-    const turn = Object.freeze(stepToTurn(s, controls, view, noteKey, idx === hist.length - 1 ? lastPt : null));
+    const noteKey = store.selectNotes.has(`${key}|${idx}`) ? `${key}|${idx}` : `${sess.turn0Order}|${idx}`;
+    const turn = Object.freeze(stepToTurn(s, controls, view, noteKey, idx === hist.length - 1 ? lastPt : null, store));
     if (slot.length > idx) slot.length = idx;
     return (slot[idx] = { sig, turn }).turn;
   });
   const noteAt = (k) => (sess.notes.has(k) ? `\n${sess.notes.get(k)}` : '');
-  const doneReceipt = hist.slice(Math.max(0, sess.lastNoteAt)).some((s) => isStepVerifiedSuccess(s) && RECEIPT_CUES.some((c) => String(s?.result ?? '').toLowerCase().includes(c)));
-  const tailNote = noteAt(hist.length) || (!doneReceipt && sess.lastNote ? `\n${sess.lastNote}` : (!doneReceipt && !sess.notes.size && (asLow.includes('asks for now') || asLow.includes('what they changed')) ? `\nUpdated user request: ${order}` : ''));
+  const doneReceipt = hist.slice(Math.max(0, sess.lastNoteAt)).some((s) => isStepCheckoutReset(s));
+  const tailNote = noteAt(hist.length) || (!doneReceipt && sess.lastNote ? `\n${sess.lastNote}` : (!doneReceipt && !sess.notes.size && isModifiedTurn ? `\nUpdated user request: ${sanitizePromptVal(order, 240)}` : ''));
   const turns = steps.map((st, idx) => ({ user: idx === 0 ? sess.turn0Order : `${steps[idx - 1].did}${noteAt(idx)}\n${NEXT_TURN}`, answer: st.answer }));
   const trimmed = turns.length > 61 ? [turns[0], ...turns.slice(-60)] : turns;
   return { steps, trimmed, tailNote };

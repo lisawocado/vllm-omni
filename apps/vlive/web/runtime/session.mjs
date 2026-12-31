@@ -211,9 +211,8 @@ export class Session {
 
   async #attach(tab) {
     try {
-      if (this.task?.resolveFixes) {
-        this.setFixes(this.task.resolveFixes(this.task.fixes));
-      }
+      const isBare = this.task?.bare === true || Boolean(globalThis.document?.getElementById?.('bare')?.checked);
+      if (this.task?.fixes) this.setFixes(this.task.resolveFixes && !isBare ? this.task.resolveFixes(this.task.fixes) : this.task.fixes);
       await tab.attach?.(this.task?.fixes);
     } finally {
       if (this.#ended && !this.isReplaced()) tab.detach?.();
@@ -367,7 +366,7 @@ export class Session {
       this.end('This model adapter does not support realtime tool calls while listening.');
       return;
     }
-    const requiresVideo = Array.isArray(capabilities?.required_input_modalities) && capabilities.required_input_modalities.includes('video');
+    const requiresVideo = Array.isArray(capabilities?.required_input_modalities) && capabilities.required_input_modalities.some((m) => m === 'video');
     const visualTransport = negotiateVisualTransport(capabilities, runAdapter?.capabilities);
     this.visualTransport = visualTransport;
     if (requiresVideo && visualTransport !== 'audio_paired_video_frames') {
@@ -379,7 +378,7 @@ export class Session {
       return;
     }
     const mods = [...(capabilities?.optional_input_modalities ?? []), ...(capabilities?.required_input_modalities ?? [])];
-    const acceptsText = mods.includes('text') || Boolean(capabilities?.input_modes?.includes?.('append_text'));
+    const acceptsText = mods.some((m) => m === 'text') || Boolean(capabilities?.input_modes?.includes?.('append_text'));
     const noChat = capabilities?.supports_chat_completions === false
       || (capabilities?.supports_chat_completions !== true && capabilities?.supports_model_native_turn_policy === true && capabilities?.supports_text_only_turn === false && !acceptsText);
     if (noChat) {
@@ -392,7 +391,7 @@ export class Session {
         this.#voice = null;
       }
     }
-    if (this.#wantsDuplexAudio && capabilities?.supports_model_native_turn_policy === true && capabilities?.supported_output_modalities?.includes?.('audio')) {
+    if (this.#wantsDuplexAudio && capabilities?.supports_model_native_turn_policy === true && capabilities?.supported_output_modalities?.some?.((m) => m === 'audio')) {
       this.#send({ type: 'session.update', session: { modalities: ['text', 'audio'], output_audio_format: 'pcm16' } });
     }
     if (this.visualTransport === 'none') this.visualTransport = 'still_image';

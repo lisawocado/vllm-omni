@@ -35,6 +35,7 @@ function describe(sample, controls) {
   const luma = pixels(sample), digest = lumaDigest(luma);
   return { board, hud, luma, digest, stateSig: `${boardOf(sample)}|${digest}|${hud.join('|')}` };
 }
+export const gameStateSigOf = (sample, controls = []) => describe(sample, controls).stateSig;
 
 function parseStep(call) {
   const args = typeof call?.argsJson === 'string' ? JSON.parse(call.argsJson) : (call?.arguments ?? call);
@@ -168,17 +169,15 @@ export function createGameplayTracker({
     },
 
     resolveStepOutcome(step, raw = {}, before = null, after = null) {
-      const message = String(raw?.result ?? '').toLowerCase();
-      const domChanged = boardOf(before) !== boardOf(after) || (raw?.result && !message.startsWith('nothing'));
+      const head = String(raw?.result ?? '').toLowerCase().split(':')[0];
+      const isNoopRaw = raw?.receiptStatus === 'noop' || raw?.code === 'NO_CHANGE' || raw?.changed === false || head === 'nothing changed';
+      const domChanged = boardOf(before) !== boardOf(after) || raw?.changed === true || raw?.stateDelta?.domMutated === true || raw?.receiptStatus === 'ok' || (Boolean(raw?.result) && !isNoopRaw && head !== 'nothing was done');
       const blind = before?.uniformReadback || after?.uniformReadback ||
         (visualSensing !== 'in_page' && (blank(before) || blank(after)));
       const diff = blind ? { mutated: false } : diffCanvasLuma(pixels(before), pixels(after));
       lastVisualChanged = diff.mutated;
-      if (['refused', 'held', 'hold'].includes(raw?.receiptStatus) || message.startsWith('nothing was done')) return raw;
-      if (step?.do === 'click' && (domChanged || diff.mutated)) {
-        const label = String(step.label ?? step.name ?? step.text ?? step.on ?? '').trim().toLowerCase();
-        if (['play', 'start', 'new game'].some((s) => label === s || label.startsWith(s + ' '))) idleMotionHits = 0;
-      }
+      if (['refused', 'held', 'hold', 'unknown'].includes(raw?.receiptStatus) || raw?.dispatched === false || head === 'nothing was done') return raw;
+      if (step?.sessionReset === true || raw?.sessionReset === true || (step?.do === 'click' && (step?.on != null || step?.targetId != null || Boolean(step?.label || step?.name)) && (domChanged || diff.mutated))) idleMotionHits = 0;
       if (domChanged) return raw;
       if (diff.mutated) {
         return { ...raw, result: diff.prose, receiptStatus: 'ok', code: 'OK', changed: true,
@@ -293,6 +292,7 @@ export function createGameplayTracker({
         if (after == null && !stopped()) after = await sampleSurface?.();
         if (stopped()) return refused('aborted');
         const out = this.resolveStepOutcome(step, raw, before, after);
+        await ctx.onResolvedOutcome?.(out);
         const { gameState } = this.recordObservation({ sample: after });
         return { ok: out?.receiptStatus !== 'refused', status: out?.receiptStatus || 'ok',
           result: String(out?.result ?? 'ok'), tempo: this.tempo, board: gameState.board,

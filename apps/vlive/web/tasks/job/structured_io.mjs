@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Zero-regex structured DOM OutcomeIR builders, causal ReceiptRecord & lost-ack reconciliation, drag endpoint checks, live watch, and progress lease.
+import { hasDeliveryProof, isCommitControl, isSensitiveControl } from '../../lib/observation_store.mjs';
 import { createReceiptRecord, LOST_ACK_MESSAGE, normalizeNotice, registerGraphHook, VERIFICATION_STATUS } from '../../lib/records.mjs';
-import { extractNumbers, normalizeTokens, numericValuesEqual } from '../../lib/text.mjs';
+import { normalizeTokens, numericValuesEqual } from '../../lib/text.mjs';
 
 export const OUTCOME_CODES = Object.freeze({
   OK: 'OK', NO_CHANGE: 'NO_CHANGE', NAVIGATED: 'NAVIGATED', PENDING_NAVIGATION: 'PENDING_NAVIGATION', SCROLLED: 'SCROLLED', SCROLL_AT_BOUND: 'SCROLL_AT_BOUND',
@@ -16,15 +17,14 @@ const VALID_CODES = new Set(Object.values(OUTCOME_CODES));
 const REFUSED_CODES = new Set([OUTCOME_CODES.REFUSED, OUTCOME_CODES.HUMAN_CHALLENGE_DEFERRED, OUTCOME_CODES.SELECT_NEEDS_VALUE, OUTCOME_CODES.UNREACHABLE]);
 const NOOP_CODES = new Set([OUTCOME_CODES.NO_CHANGE, OUTCOME_CODES.ALREADY_SET, OUTCOME_CODES.SCROLL_AT_BOUND, OUTCOME_CODES.PENDING_NAVIGATION]);
 const OK_CODES = new Set([OUTCOME_CODES.OK, OUTCOME_CODES.NAVIGATED, OUTCOME_CODES.SCROLLED, OUTCOME_CODES.MODIFIER_SELECT_ALL]);
-const NEG_NOTICE_WORDS = new Set(['not', 'no', 'never', 'failed', 'failure', 'cannot', 'unable', 'error', 'invalid']);
 const HTTP_ERR_NUMS = new Set(['400', '401', '403', '404', '408', '409', '422', '429', '500', '502', '503', '504']);
-const HTTP_ERR_WORDS = new Set(['http', 'error', 'status', 'failed', 'unavailable', 'forbidden', 'not', 'gateway', 'internal']);
-const ERROR_TITLE_SEQS = [['internal', 'server', 'error'], ['bad', 'gateway'], ['service', 'unavailable'], ['gateway', 'timeout'], ['server', 'error'], ['application', 'error']];
 
 export function createStateDelta(raw = {}) {
   const d = raw && typeof raw === 'object' ? raw : {};
   return {
     urlChanged: Boolean(d.urlChanged), scrollChanged: Boolean(d.scrollChanged), valueChanged: Boolean(d.valueChanged), domMutated: Boolean(d.domMutated),
+    ...(d.liveWatchMutated && { liveWatchMutated: true }),
+    ...(d.approvalStale && { approvalStale: true }), ...(d.interceptedCommit && { interceptedCommit: true }),
     ...(d.visualMutated !== undefined && { visualMutated: Boolean(d.visualMutated) }), ...(typeof d.visualDigest === 'string' && d.visualDigest && { visualDigest: d.visualDigest }),
     target: typeof d.target === 'string' ? d.target : '', before: typeof d.before === 'string' ? d.before : '', after: typeof d.after === 'string' ? d.after : '',
     appeared: Array.isArray(d.appeared) ? d.appeared.map(String) : [], disappeared: Array.isArray(d.disappeared) ? d.disappeared.map(String) : [],
@@ -33,7 +33,7 @@ export function createStateDelta(raw = {}) {
 
 export function isErrorPageState(src = {}) {
   if (!src || typeof src !== 'object') return false;
-  if (src.errorPage === true || src.code === OUTCOME_CODES.HTTP_ERROR) return true;
+  if (src.errorPage === true || src.httpError === true || Number(src.httpErrorCount) > 0 || src.code === OUTCOME_CODES.HTTP_ERROR) return true;
   const statusNum = Number(src.httpStatus ?? src.statusCode ?? 0);
   if (Number.isFinite(statusNum) && statusNum >= 400) return true;
   const navAfter = src.urlChanged || src.stateDelta?.urlChanged || src.code === OUTCOME_CODES.NAVIGATED ? (src.stateDelta?.after ?? src.after ?? '') : '';
@@ -41,8 +41,7 @@ export function isErrorPageState(src = {}) {
   if (!titleText) return false;
   const toks = normalizeTokens(titleText);
   if (!toks.length) return false;
-  if (toks.some((t) => HTTP_ERR_NUMS.has(t)) && (toks.length === 1 || toks.some((t) => HTTP_ERR_WORDS.has(t)))) return true;
-  return ERROR_TITLE_SEQS.some((seq) => seq.every((w) => toks.includes(w)));
+  return toks.some((t) => HTTP_ERR_NUMS.has(t)) && (toks.length === 1 || toks.includes('http'));
 }
 
 function normalizeOutcomeNotice(raw, idx = 0, now = Date.now()) {
@@ -54,20 +53,27 @@ function normalizeOutcomeNotice(raw, idx = 0, now = Date.now()) {
 export function buildOutcomeIR(detail = {}, fallbackProse = '') {
   const raw = detail && typeof detail === 'object' ? detail : {};
   const drv = raw.driverReceipt && typeof raw.driverReceipt === 'object' ? raw.driverReceipt : null;
-  const src = drv ? { ...drv, ...raw } : raw;
+  const tele = (raw.telemetry && typeof raw.telemetry === 'object' ? raw.telemetry : null) ?? (drv?.telemetry && typeof drv.telemetry === 'object' ? drv.telemetry : null);
+  const src = { ...(tele ?? {}), ...(drv ?? {}), ...raw };
   const prose = typeof src.prose === 'string' && src.prose ? src.prose : String(fallbackProse ?? '');
   const rawNotices = Array.isArray(raw.notices) ? raw.notices : (Array.isArray(drv?.notices) ? drv.notices : []);
   const notices = rawNotices.map((n, i) => normalizeOutcomeNotice(n, i));
-  const errNotice = notices.find((n) => n.kind === 'error' && n.timing === 'during_act') ?? notices.find((n) => n.kind === 'error') ?? null;
+  const submitAttempted = Boolean(src.formSubmitted || src.submitCancelled || src.browserPath?.submitAttempted);
+  const existingChanged = Boolean(src.targetChanged || src.valueChanged || (Array.isArray(src.changedControlIds) && src.changedControlIds.length > 0));
+  const scopedErr = (n) => n.kind === 'error' && (n.inActedForm !== false || submitAttempted || !existingChanged);
+  const errNotice = notices.find((n) => scopedErr(n) && n.timing === 'during_act') ?? notices.find(scopedErr) ?? null;
   const submitCancelled = Boolean(src.submitCancelled);
   const invalidCount = Math.max(Number(src.invalidCount ?? 0) || 0, Array.isArray(src.invalidControls) ? src.invalidControls.length : 0);
   const isHttpErr = isErrorPageState(src);
   const rawCode = typeof src.code === 'string' ? src.code : '';
-  const isUnknown = src.status === 'unknown' || rawCode === OUTCOME_CODES.UNKNOWN || src.lostAck === true || src.isTransportDrop === true;
+  const inFlight = Number(src.inFlightRequestCount ?? 0) || 0;
   const hasValidationFail = rawCode === OUTCOME_CODES.VALIDATION_ERROR || submitCancelled || invalidCount > 0 || Boolean(errNotice);
+  const isUnknown = src.status === 'unknown' || rawCode === OUTCOME_CODES.UNKNOWN || rawCode.startsWith('UNVERIFIED_') || src.lostAck === true || src.isTransportDrop === true || (inFlight > 0 && !isHttpErr && !hasValidationFail && src.status !== 'ok' && src.status !== 'refused');
+  const approvalStale = Boolean(src.approvalStale);
+  const interceptedCommit = Boolean(src.interceptedCommit || rawCode === 'INTERCEPTED_COMMIT');
 
   let [code, status] = [OUTCOME_CODES.NO_CHANGE, 'noop'];
-  if (isUnknown) [code, status] = [OUTCOME_CODES.UNKNOWN, 'unknown'];
+  if (isUnknown) [code, status] = [rawCode.startsWith('UNVERIFIED_') ? rawCode : (inFlight > 0 && src.status === 'noop' ? 'UNVERIFIED_ASYNC_WRITE' : OUTCOME_CODES.UNKNOWN), 'unknown'];
   else if (isHttpErr) [code, status] = [OUTCOME_CODES.HTTP_ERROR, 'refused'];
   else if (hasValidationFail) [code, status] = [VALID_CODES.has(rawCode) && REFUSED_CODES.has(rawCode) ? rawCode : OUTCOME_CODES.VALIDATION_ERROR, 'refused'];
   else {
@@ -80,11 +86,12 @@ export function buildOutcomeIR(detail = {}, fallbackProse = '') {
   const ok = status !== 'refused' && status !== 'unknown' && !failed;
   const fallbackErr = errNotice?.text ?? (isHttpErr ? `HTTP ${src.httpStatus || 'error'}` : invalidCount > 0 ? 'Form validation failed' : submitCancelled ? 'Form submission was cancelled' : '');
   const error = typeof src.error === 'string' && src.error ? src.error : fallbackErr;
+  const flags = { ...(approvalStale && { approvalStale: true }), ...(interceptedCommit && { interceptedCommit: true }) };
   return {
-    status, code, ok, failed, changed, effectOccurred, submitCancelled, invalidCount,
+    status, code, ok, failed, changed, effectOccurred, submitCancelled, invalidCount, ...flags,
     controlKind: typeof src.controlKind === 'string' ? src.controlKind : '',
     options: Array.isArray(src.options) ? src.options.map(String) : [],
-    stateDelta: createStateDelta(src.stateDelta ?? src),
+    stateDelta: createStateDelta({ ...(src.stateDelta ?? src), ...flags }),
     notices, error,
     attemptId: typeof src.attemptId === 'string' ? src.attemptId : '',
     operationId: typeof src.operationId === 'string' ? src.operationId : '',
@@ -92,23 +99,21 @@ export function buildOutcomeIR(detail = {}, fallbackProse = '') {
   };
 }
 
-const makeSimpleReceipt = (status, code, ok, failed, changed, error = '') => ({
-  status, code, ok, failed, changed, effectOccurred: changed, structured: false, notices: [], error,
-});
+const makeSimpleReceipt = (status, code, ok, failed, changed, error = '') => ({ status, code, ok, failed, changed, effectOccurred: changed, structured: false, notices: [], error });
 
 export function classifyOutcomeReceipt(outcome, notKnownText = '') {
   if (!outcome || typeof outcome !== 'object') return makeSimpleReceipt('unknown', OUTCOME_CODES.UNKNOWN, false, false, false);
-  const [outObj, drv] = [outcome.outcome && typeof outcome.outcome === 'object' ? outcome.outcome : null, outcome.driverReceipt && typeof outcome.driverReceipt === 'object' ? outcome.driverReceipt : null];
+  const [outObj, drv, tele] = [outcome.outcome && typeof outcome.outcome === 'object' ? outcome.outcome : null, outcome.driverReceipt && typeof outcome.driverReceipt === 'object' ? outcome.driverReceipt : null, outcome.telemetry && typeof outcome.telemetry === 'object' ? outcome.telemetry : null];
   const res = String(outcome.result ?? outObj?.prose ?? drv?.prose ?? '');
-  const low = res.toLowerCase();
-  const hasTelemetry = Boolean(outObj || drv || outcome.receiptStatus || outcome.code || outcome.submitCancelled || Number(outcome.invalidCount) > 0 || Array.isArray(outcome.notices));
+  const head = res.toLowerCase().split(':')[0];
+  const hasTelemetry = Boolean(outObj || drv || tele || outcome.receiptStatus || outcome.code || outcome.submitCancelled || Number(outcome.invalidCount) > 0 || Array.isArray(outcome.notices));
   if (hasTelemetry) {
-    const ir = buildOutcomeIR({ ...(drv ?? {}), ...(outObj ?? {}), ...outcome, ...(outcome.receiptStatus && !outcome.status ? { status: outcome.receiptStatus } : {}) }, res);
-    return { status: ir.status, code: ir.code, ok: ir.ok, failed: ir.failed, changed: ir.changed, effectOccurred: ir.effectOccurred, structured: true, notices: ir.notices, error: ir.error };
+    const ir = buildOutcomeIR({ ...(tele ?? {}), ...(drv ?? {}), ...(outObj ?? {}), ...outcome, ...(outcome.receiptStatus && !outcome.status ? { status: outcome.receiptStatus } : {}) }, res);
+    return { status: ir.status, code: ir.code, ok: ir.ok, failed: ir.failed, changed: ir.changed, effectOccurred: ir.effectOccurred, structured: true, notices: ir.notices, error: ir.error, ...(ir.approvalStale && { approvalStale: true }), ...(ir.interceptedCommit && { interceptedCommit: true }) };
   }
-  if (!res || (notKnownText && res === notKnownText) || low.startsWith('it is not known')) return makeSimpleReceipt('unknown', OUTCOME_CODES.UNKNOWN, false, false, false);
-  if (low.startsWith('nothing was done') || low.startsWith('refused')) return makeSimpleReceipt('refused', OUTCOME_CODES.REFUSED, false, true, false, res);
-  if (low.startsWith('nothing changed')) return makeSimpleReceipt('noop', OUTCOME_CODES.NO_CHANGE, true, false, false);
+  if (!res || (notKnownText && res === notKnownText) || head.split(' ').slice(0, 4).join(' ') === 'it is not known') return makeSimpleReceipt('unknown', OUTCOME_CODES.UNKNOWN, false, false, false);
+  if (outcome.ok === false || head === 'nothing was done' || head === 'refused') return makeSimpleReceipt('refused', OUTCOME_CODES.REFUSED, false, true, false, res);
+  if (outcome.changed === false || res === 'nothing changed' || head === 'nothing changed') return makeSimpleReceipt('noop', OUTCOME_CODES.NO_CHANGE, true, false, false);
   return makeSimpleReceipt('ok', OUTCOME_CODES.OK, true, false, true);
 }
 
@@ -128,9 +133,7 @@ export function createOutcomeReceipt(detailOrOutcome = {}, meta = {}) {
 
 export function reconcileBeforeRetry({ graph, operationId, observation = null, freshObservation = null } = {}) {
   const targetObs = freshObservation ?? observation;
-  const unverified = (reason = LOST_ACK_MESSAGE) => Object.freeze({
-    status: 'unverified', verificationStatus: VERIFICATION_STATUS.ATTEMPTED_UNVERIFIED, canRetry: false, reconciledReceipt: null, message: reason,
-  });
+  const unverified = (reason = LOST_ACK_MESSAGE) => Object.freeze({ status: 'unverified', verificationStatus: VERIFICATION_STATUS.ATTEMPTED_UNVERIFIED, canRetry: false, reconciledReceipt: null, message: reason });
   if (!graph || !operationId || !targetObs) return unverified();
   const ev = graph.deriveOperationEvidence(operationId);
   const primary = ev.dispatches.at(-1) ?? null;
@@ -141,10 +144,7 @@ export function reconcileBeforeRetry({ graph, operationId, observation = null, f
   const obsNotices = (targetObs.notices ?? [])
     .map((n, i) => normalizeOutcomeNotice(n, i))
     .filter((n) => n.kind !== 'background' && n.timing !== 'background' && (!preNotices.has(`${n.kind}|${n.text}`) || n.timing === 'during_act'));
-  const appendReconciled = (status, code, changed, notices = [], error = '') => graph.appendReceipt(createReceiptRecord({
-    attemptId: primary.attemptId, operationId, status, code,
-    stateDelta: { changed, effectOccurred: changed, structured: true, reconciled: true }, notices, error,
-  }));
+  const appendReconciled = (status, code, changed, notices = [], error = '') => graph.appendReceipt(createReceiptRecord({ attemptId: primary.attemptId, operationId, status, code, stateDelta: { changed, effectOccurred: changed, structured: true, reconciled: true }, notices, error }));
   const errNotice = obsNotices.find((n) => n.kind === 'error');
   if (errNotice || isErrorPageState(targetObs)) {
     const rcpt = appendReconciled('refused', 'RECONCILED_ERROR', false, obsNotices, errNotice?.text || 'error page');
@@ -152,7 +152,7 @@ export function reconcileBeforeRetry({ graph, operationId, observation = null, f
     return Object.freeze({ status: 'confirmed_not_applied', verificationStatus: VERIFICATION_STATUS.CONFIRMED_FAILURE, canRetry, reconciledReceipt: rcpt, message: errNotice?.text || 'Reconciled failure.' });
   }
   const recipTok = normalizeTokens(ev.decision?.approvalBinding?.recipient ?? '')[0] ?? '';
-  const isPositiveAck = (n) => (n.kind === 'ack' || n.kind === 'delivery') && !normalizeTokens(n.text).some((t) => NEG_NOTICE_WORDS.has(t));
+  const isPositiveAck = (n) => (n.kind === 'ack' || n.kind === 'delivery') && n.inActedForm !== false;
   const hasAck = obsNotices.some((n) => isPositiveAck(n) && (!recipTok || normalizeTokens(n.text).includes(recipTok)));
   const [step, targetKey] = [ev.decision?.operation?.step ?? {}, ev.decision?.operation?.targetKey ?? ''];
   const hasTypedVal = (step.do === 'type' || step.do === 'dictate') && step.text && ev.controlStateIn(targetObs, targetKey) === String(step.text);
@@ -173,16 +173,6 @@ function latestReceiptsByAttempt(receipts = []) {
   return [...byAttempt.values(), ...unkeyed];
 }
 
-function obsHasDelivery(obs, recipHint = '') {
-  if (!obs) return false;
-  const want = recipHint ? (normalizeTokens(recipHint)[0] ?? '') : '';
-  const items = [...(obs.notices ?? []).filter((n) => n.kind !== 'background'), ...(obs.controls ?? []).map((c) => ({ kind: 'info', text: `${c.name ?? ''} ${c.value ?? ''} ${c.now ?? ''}` }))];
-  return items.some(({ kind, text }) => {
-    const toks = normalizeTokens(text);
-    return (!want || toks.includes(want)) && (kind === 'delivery' || toks.includes('delivered') || (toks.includes('read') && (toks.includes('receipt') || extractNumbers(text).length > 0)) || (toks.includes('received') && toks.includes('by')));
-  });
-}
-
 registerGraphHook('verifyGoal', ({ intent, graph, latestObs }) => {
   if (!graph || !intent) return null;
   const verdict = (status, sat, unsat, unv, message) => ({ status, satisfiedConstraints: sat, unsatisfiedConstraints: unsat, unverifiedAttempts: unv, message });
@@ -193,12 +183,8 @@ registerGraphHook('verifyGoal', ({ intent, graph, latestObs }) => {
   const rawRcpts = graph.receipts().filter((r) => attIds.has(r.attemptId) || opIds.has(r.operationId));
   const effRcpts = latestReceiptsByAttempt(rawRcpts);
 
-  if (rawRcpts.some((r) => r.status === 'unknown')) {
-    if (effRcpts.some((r) => r.status === 'unknown')) return null;
-    if (effRcpts.some((r) => r.code === 'RECONCILED_ERROR' || r.status === 'refused')) return verdict(VERIFICATION_STATUS.CONFIRMED_FAILURE, [], cIds, [], effRcpts.find((r) => r.error)?.error || 'Reconciled failure.');
-    if (effRcpts.every((r) => r.status === 'ok')) return verdict(VERIFICATION_STATUS.CONFIRMED_SUCCESS, cIds, [], [], 'Reconciled confirmation.');
-    return verdict(VERIFICATION_STATUS.UNKNOWN, [], cIds, [], 'Reconciled without confirmed effect.');
-  }
+  const recErr = rawRcpts.some((r) => r.status === 'unknown') && !effRcpts.some((r) => r.status === 'unknown') ? effRcpts.find((r) => r.code === 'RECONCILED_ERROR') : null;
+  if (recErr) return verdict(VERIFICATION_STATUS.CONFIRMED_FAILURE, [], cIds, [], recErr.error || 'Reconciled failure.');
   for (const d of allDecs) {
     const ev = graph.deriveOperationEvidence(d.operationId);
     if (ev.causalNotices.some((n) => n.kind === 'error') || ev.receipt?.code === 'VALIDATION_ERROR' || ev.receipt?.code === 'HTTP_ERROR') return null;
@@ -216,7 +202,7 @@ registerGraphHook('verifyGoal', ({ intent, graph, latestObs }) => {
     const scopedObs = graph.latestObservation?.(activeSurface) ?? null;
     if (intent.goalKind === 'delivery_check') {
       const recip = intent.references.find((r) => r.kind === 'recipient')?.hint ?? '';
-      return obsHasDelivery(scopedObs, recip) ? verdict(VERIFICATION_STATUS.CONFIRMED_SUCCESS, ['c_delivery'], [], [], 'Delivery confirmed.') : verdict(VERIFICATION_STATUS.UNKNOWN, [], ['c_delivery'], [], 'Delivery not confirmed on target surface.');
+      return hasDeliveryProof(scopedObs, recip) ? verdict(VERIFICATION_STATUS.CONFIRMED_SUCCESS, ['c_delivery'], [], [], 'Delivery confirmed.') : verdict(VERIFICATION_STATUS.UNKNOWN, [], ['c_delivery'], [], 'Delivery not confirmed on target surface.');
     }
     if (intent.goalKind === 'state_value') {
       const eq = intent.constraints.find((c) => c.operator === 'eq');
@@ -235,25 +221,29 @@ export function isNoOpOutcome(outcome) {
   return !ir.effectOccurred;
 }
 
-const pointHitsControl = (pt, ctrl) => Array.isArray(pt) && pt.length === 2 && Boolean(ctrl?.w && ctrl?.h) && Math.abs(pt[0] - ctrl.x) <= ctrl.w * 0.5 && Math.abs(pt[1] - ctrl.y) <= ctrl.h * 0.5;
+const pointHitsControl = (pt, ctrl) => {
+  if (!Array.isArray(pt) || pt.length !== 2 || !ctrl) return false;
+  if (Array.isArray(ctrl.box) && ctrl.box.length === 4) return pt[0] >= ctrl.box[0] && pt[1] >= ctrl.box[1] && pt[0] <= ctrl.box[0] + ctrl.box[2] && pt[1] <= ctrl.box[1] + ctrl.box[3];
+  return Boolean(ctrl.w && ctrl.h) && Math.abs(pt[0] - ctrl.x) <= ctrl.w * 0.5 && Math.abs(pt[1] - ctrl.y) <= ctrl.h * 0.5;
+};
 
 export function guardDragEndpoints(step, controls = []) {
   if (!step || step.do !== 'drag') return '';
-  const hits = [];
-  if (step.on !== undefined) { const s = controls.find((c) => c.n === step.on); if (s) hits.push(s); }
-  if (step.toOn !== undefined) { const e = controls.find((c) => c.n === step.toOn); if (e) hits.push(e); }
+  const [hits, matchRef] = [[], (ref) => controls.find((c) => c && (c.n === ref || String(c.id ?? '') === String(ref) || c.tag === ref))];
+  if (step.on !== undefined) { const s = matchRef(step.on); if (s) hits.push(s); }
+  if (step.toOn !== undefined) { const e = matchRef(step.toOn); if (e) hits.push(e); }
   for (const pt of [step.from, step.to]) {
-    if (Array.isArray(pt)) for (const c of controls) if (c.kind !== 'scroll area' && c.kind !== 'drawing' && pointHitsControl(pt, c)) hits.push(c);
+    if (Array.isArray(pt)) for (const c of controls) if (c && c.kind !== 'scroll area' && c.kind !== 'drawing' && pointHitsControl(pt, c)) hits.push(c);
   }
   for (const c of hits) {
-    if (c.kind === 'password field' || c.type === 'password' || c.isPersonal === true || c.personal === true) return 'nothing was done: only the person types a password, a code or the number of a card';
-    if ((c.kind === 'button' || c.kind === 'link' || c.type === 'submit') && (c.asks === true || c.type === 'submit')) return 'nothing was done: cannot drag a button that submits, pays, or deletes; use click so it can be checked';
+    if (c.redacted || isSensitiveControl(c)) return 'nothing was done: only the person types a password, a code or the number of a card';
+    if (c.asks === true || isCommitControl(c)) return 'nothing was done: cannot drag a button that submits, pays, or deletes; use click so it can be checked';
   }
   return '';
 }
 
 export function attachStructuredOutcome(response, fixes = [], detail = null, meta = {}) {
-  const enabled = Array.isArray(fixes) ? fixes.includes('structuredIO') : Boolean(fixes?.structuredIO);
+  const enabled = Array.isArray(fixes) ? fixes.some((f) => f === 'structuredIO') : Boolean(fixes?.structuredIO);
   if (!enabled || !response || typeof response !== 'object') return response;
   const drv = response.driverReceipt && typeof response.driverReceipt === 'object' ? response.driverReceipt : null;
   const det = detail && typeof detail === 'object' ? detail : {};
@@ -263,6 +253,7 @@ export function attachStructuredOutcome(response, fixes = [], detail = null, met
   const receipt = (meta.attemptId || meta.operationId || outcome.attemptId || outcome.operationId) ? createOutcomeReceipt(outcome, meta) : undefined;
   return {
     ...response, outcome, receiptStatus: outcome.status, code: outcome.code,
+    ...(outcome.approvalStale && { approvalStale: true }), ...(outcome.interceptedCommit && { interceptedCommit: true }),
     ...(outcome.notices.length && !response.notices ? { notices: outcome.notices } : {}),
     ...(receipt ? { receipt } : {}),
   };
@@ -354,9 +345,9 @@ export async function pollLiveWatch({ screen = null, beforeControls = [], readCo
     await waitFn(waitMs);
     const diff = didPageMutateWhileIdle(beforeControls, await readControls());
     if (diff.mutated) {
-      return attachStructuredOutcome({ result: diff.prose, over: false }, { structuredIO }, {
+      return attachStructuredOutcome({ result: diff.prose, over: false, liveWatchMutated: true }, { structuredIO }, {
         status: 'ok', code: OUTCOME_CODES.OK, controlKind: 'page',
-        stateDelta: { domMutated: true, valueChanged: diff.valueChanged, target: diff.target, before: diff.before, after: diff.after, appeared: diff.appeared, disappeared: diff.disappeared },
+        stateDelta: { domMutated: true, liveWatchMutated: true, valueChanged: diff.valueChanged, target: diff.target, before: diff.before, after: diff.after, appeared: diff.appeared, disappeared: diff.disappeared },
         prose: diff.prose,
       });
     }
@@ -384,7 +375,12 @@ export function stateFingerprint(controls = [], cells = [], visualDigest = '') {
   return `${count}:${h1.toString(36)}_${h2.toString(36)}`;
 }
 
-const isStepNoopText = (res) => { const low = String(res ?? '').trim().toLowerCase(); return !low || low.startsWith('nothing') || low.startsWith('refused') || low.startsWith('not '); };
+const isStepNoopEntry = (s) => {
+  if (!s || s.changed === false || s.receiptStatus === 'noop' || s.receiptStatus === 'refused' || s.receiptStatus === 'unknown') return true;
+  const head = String(s.result ?? '').trim().toLowerCase().split(':')[0].split(' (')[0];
+  return !head || head === 'nothing changed' || head === 'nothing was done' || head === 'refused' || head === 'not known';
+};
+const defaultMoreLeft = (n) => `I stopped here after ${n} steps. Please say what is left to do.`;
 
 export function checkProgressLease(job, controls = [], cells = [], stuckText = 'I am stuck.', moreLeftFn = null) {
   if (!job || typeof job !== 'object') return '';
@@ -403,29 +399,29 @@ export function checkProgressLease(job, controls = [], cells = [], stuckText = '
   const recent = past.slice(job.leaseTracked);
   [job.leaseTracked, job.leaseSteps] = [past.length, job.leaseSteps + delta];
 
-  const liveTick = recent.find((s) => !s?.held && String(s?.result ?? '').startsWith('the page changed while waiting:'));
+  const liveTick = recent.find((s) => !s?.held && (s?.liveWatchMutated === true || s?.outcome?.stateDelta?.liveWatchMutated === true || String(s?.result ?? '').split(':')[0] === 'the page changed while waiting'));
   const effectiveFp = liveTick ? `${fp}|${hashStep(2166136261, String(liveTick.result)).toString(36)}` : fp;
-  if (recent.some((s) => !s?.held && !isStepNoopText(s?.result)) && !job.visitedStates.has(effectiveFp)) {
+  if (recent.some((s) => !s?.held && !isStepNoopEntry(s)) && !job.visitedStates.has(effectiveFp)) {
     job.visitedStates.add(effectiveFp);
     job.stallSteps = 0;
   } else job.stallSteps += delta;
 
   if (job.stallSteps >= MAX_STALL_STEPS) return (job.leaseEnd = stuckText);
   if (job.leaseSteps >= MAX_LEASE_STEPS) {
-    return (job.leaseEnd = typeof moreLeftFn === 'function' ? moreLeftFn(job.leaseSteps) : `I stopped here after ${job.leaseSteps} steps. Please say what is left to do.`);
+    return (job.leaseEnd = typeof moreLeftFn === 'function' ? moreLeftFn(job.leaseSteps) : defaultMoreLeft(job.leaseSteps));
   }
   return '';
 }
 
 export function canRenewProgressLease(job, ending, fixes, signal, moreLeftFn = null) {
   if (!fixes?.progressBudget || !job || signal?.aborted) return false;
-  const endStr = String(ending ?? '');
-  const isWall = typeof moreLeftFn === 'function' ? endStr === moreLeftFn(15) || endStr === moreLeftFn(30) : endStr.startsWith('I stopped here after ');
+  const [endStr, fn] = [String(ending ?? ''), typeof moreLeftFn === 'function' ? moreLeftFn : defaultMoreLeft];
+  const isWall = endStr === fn(15) || endStr === fn(30) || endStr === fn(job.leaseSteps || 30);
   if (!isWall || (job.stallSteps ?? 0) >= MAX_STALL_STEPS) return false;
   const projected = (job.leaseSteps ?? 0) + Math.max(0, (job.past?.length ?? 0) - (job.leaseTracked ?? 0));
   if (projected >= MAX_LEASE_STEPS) {
     [job.leaseSteps, job.leaseTracked] = [projected, job.past?.length ?? 0];
-    job.leaseEnd = job.ending = typeof moreLeftFn === 'function' ? moreLeftFn(projected) : `I stopped here after ${projected} steps. Please say what is left to do.`;
+    job.leaseEnd = job.ending = fn(projected);
     return false;
   }
   Object.assign(job, { stepsTaken: 0, batchSteps: 0, state: 'running', ending: '' });

@@ -3,7 +3,7 @@
 
 // Audio playback, pre-gate RMS energy barge-in (preserving live server-VAD audio),
 // short initial bleed attenuation, Audio data-URL cleanup, and sentence chunking.
-import { segmentSentences } from '../lib/text.mjs';
+import { detectWritingScripts, segmentSentences } from '../lib/text.mjs';
 
 const SHORT = 160;
 const SHORT_IN_CHINESE = 50;
@@ -16,16 +16,11 @@ export const BLEED_GUARD_CHUNKS = 8; // ~256ms initial speaker-bleed attenuation
 export const SPEECH_RMS_FLOOR = 900; // Int16 RMS floor (~-31 dBFS) distinguishing real user speech from residual bleed
 export const BARGE_IN_CONSECUTIVE = 3; // ~96ms sustained speech energy triggers immediate local barge-in
 
-function isCjkCodepoint(ch) {
-  const cp = ch.codePointAt(0) ?? 0;
-  return (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x3400 && cp <= 0x9fff);
-}
-
 export function isShort(text) {
   const src = String(text ?? '');
-  let cjkCount = 0;
-  for (const ch of src) if (isCjkCodepoint(ch)) cjkCount += 1;
-  return src.length <= (cjkCount * 2 > src.length ? SHORT_IN_CHINESE : SHORT);
+  const scripts = detectWritingScripts(src);
+  const unspaced = scripts.has('Han') || scripts.has('Hiragana') || scripts.has('Katakana') || scripts.has('Thai');
+  return src.length <= (unspaced && !scripts.has('Latin') ? SHORT_IN_CHINESE : SHORT);
 }
 
 export function inPieces(text) {

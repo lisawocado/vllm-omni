@@ -7,7 +7,20 @@ import * as qwen from './qwen_omni/index.mjs';
 
 const KIND_OF_REQUEST = 'Classify the spoken user request.';
 export const DEFAULT_MINICPM_MODEL = 'openbmb/MiniCPM-o-5_5';
-export const isMiniCpmModelId = (modelId) => String(modelId ?? '').toLowerCase().includes('minicpm');
+function splitModelIdSegments(modelId) {
+  const out = [];
+  let cur = '';
+  for (const ch of String(modelId ?? '').toLowerCase()) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) cur += ch;
+    else if (cur) { out.push(cur); cur = ''; }
+  }
+  return cur ? [...out, cur] : out;
+}
+export const isMiniCpmModelId = (modelId) => splitModelIdSegments(modelId).some((seg) => {
+  let base = seg;
+  while (base && base.at(-1) >= '0' && base.at(-1) <= '9') base = base.slice(0, -1);
+  return seg === 'minicpm' || base === 'minicpm' || seg === 'openbmb';
+});
 const isIdent = (c = '') => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_' || c === '-';
 const unescapeXml = (s) => String(s ?? '').replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
 const unquote = (raw) => { const s = String(raw ?? '').trim(); return s.length >= 2 && (s[0] === '"' || s[0] === "'") && s.at(-1) === s[0] ? s.slice(1, -1) : s; };
@@ -27,7 +40,6 @@ function readXmlNameSpec(header, attr = 'name') {
   }
   return '';
 }
-
 function coerceParam(rawVal) {
   const unescaped = unescapeXml(rawVal), trimmed = unescaped.trim();
   if (!trimmed) return unescaped === '' || unescaped.includes('\n') ? '' : unescaped;
@@ -36,7 +48,6 @@ function coerceParam(rawVal) {
   }
   return trimmed;
 }
-
 export function stripThinkingBlocks(raw) {
   let out = String(raw ?? '');
   for (;;) {
@@ -48,7 +59,6 @@ export function stripThinkingBlocks(raw) {
   }
   return out.trim();
 }
-
 export function parseMiniCpmXmlToolCall(raw) {
   const cleaned = stripThinkingBlocks(raw), lowClean = cleaned.toLowerCase(), tcOpen = lowClean.indexOf('<tool_call>');
   const block = tcOpen !== -1
@@ -75,17 +85,14 @@ export function parseMiniCpmXmlToolCall(raw) {
   }
   return { name, arguments: args };
 }
-
 function toolOf({ name = 'request', does = KIND_OF_REQUEST, kinds, times, heard }) {
-  const meanings = Object.entries(kinds).map(([k, m]) => `${k}: ${m}`);
   const properties = {
     ...(heard && { heard: { type: 'string', description: heard } }),
-    kind: { type: 'string', enum: Object.keys(kinds), description: meanings.join(' ') },
+    kind: { type: 'string', enum: Object.keys(kinds), description: Object.entries(kinds).map(([k, m]) => `${k}: ${m}`).join(' ') },
     ...(times && { times: { type: 'integer', description: times } }),
   };
   return { type: 'function', function: { name, description: does, parameters: { type: 'object', required: [...(heard ? ['heard'] : []), 'kind'], properties } } };
 }
-
 function extractFencedBlock(raw) {
   const open = raw.indexOf('```');
   if (open === -1) return raw;
@@ -94,7 +101,6 @@ function extractFencedBlock(raw) {
   const close = raw.indexOf('```', start);
   return close === -1 ? raw : raw.slice(start, close).trim();
 }
-
 function parseJsonBlock(text) {
   const raw = stripThinkingBlocks(text);
   if (!raw) return null;
@@ -108,7 +114,6 @@ function parseJsonBlock(text) {
   if (s < 0 || e <= s) return null;
   try { return JSON.parse(fenced.slice(s, e + 1)); } catch { return null; }
 }
-
 function parseCall(text, name) {
   const parsed = parseJsonBlock(text);
   if (!parsed || typeof parsed !== 'object') return {};
@@ -116,33 +121,25 @@ function parseCall(text, name) {
   if (fnArgs) return typeof fnArgs === 'string' ? (parseJsonBlock(fnArgs) ?? {}) : fnArgs;
   return typeof parsed.kind === 'string' ? parsed : {};
 }
-
 function argumentsOf(text) {
   const parsed = parseJsonBlock(text);
   if (!parsed || typeof parsed !== 'object') throw new Error('expected JSON tool arguments');
   const args = parsed.arguments ?? parsed.function?.arguments ?? parsed;
   return typeof args === 'string' ? JSON.parse(args) : args;
 }
-
 const normalizeText = (t) => { const c = stripThinkingBlocks(t), x = parseMiniCpmXmlToolCall(c); return x ? JSON.stringify({ name: x.name, arguments: x.arguments }) : c; };
 const writeDown = (lang) => (lang ? `Transcribe the spoken ${lang} audio verbatim without answering it.` : 'Transcribe the spoken audio verbatim in its original language without answering it.');
-
 export const minicpmO = {
-  id: 'minicpm_o',
-  label: 'MiniCPM-o 5.5 (OpenAI JSON tools)',
+  id: 'minicpm_o', label: 'MiniCPM-o 5.5 (OpenAI JSON tools)',
   calls: { toolOf, tools: (t) => (typeof t === 'string' ? JSON.parse(t) : t), answers: () => null, normalizeText, parseCall, argumentsOf },
   capabilities: {
     nativeTools: true, structuredJson: false, continueFinalMessage: false, logprobs: false, duplexTools: true,
     chatTemplateKwargs: Object.freeze({ enable_thinking: false }),
-    visionPointing: true,
-    pixelGrounder: true,
-    mediaIn: Object.freeze(['text', 'image', 'audio', 'video']),
-    imageFormats: Object.freeze(['image/jpeg', 'image/png']),
+    visionPointing: true, pixelGrounder: true, visualSync: 'audio_paired', supportsModelNativeTurnPolicy: true,
+    mediaIn: Object.freeze(['text', 'image', 'audio', 'video']), imageFormats: Object.freeze(['image/jpeg', 'image/png']),
     audioPcm: Object.freeze({ format: 'pcm16', sampleRateHz: 16000, chunkPeriodMs: 1000 }),
     visualTransports: Object.freeze(['audio_paired_video_frames', 'still_image']),
-    visualSync: 'audio_paired',
     continuationModes: Object.freeze(['next_observation', 'automatic', 'client_response_create']),
-    supportsModelNativeTurnPolicy: true,
   },
   words: {
     ...qwen, writeDown, dictating: (language) => ({ after: [{ type: 'text', text: writeDown(language) }], read: (raw) => stripThinkingBlocks(raw) }),

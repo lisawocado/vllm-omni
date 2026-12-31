@@ -1,7 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// Pure leaf DOM enhancer for the calm Studio UI (0 imports from models/runtime/tasks, 0 regexes).
+// Pure leaf DOM enhancer for the calm Studio UI (0 imports from models/runtime/tasks, 0 regexes, 0 natural-language word lists).
+
+const QUESTION_MARKS = '?？؟¿;՞';
+const ORB_ENUM_MAP = Object.freeze({
+  idle: 'idle',
+  ready: 'idle',
+  listening: 'listening',
+  hearing: 'listening',
+  speech_started: 'listening',
+  recording: 'listening',
+  working: 'working',
+  connecting: 'working',
+  running: 'working',
+  planning: 'working',
+  confirm: 'confirm',
+  held: 'confirm',
+  hold: 'confirm',
+  awaiting_confirmation: 'confirm',
+  speaking: 'speaking',
+  done: 'done',
+  completed: 'done',
+  ok: 'done',
+  stopped: 'stopped',
+  halted: 'stopped',
+  error: 'stopped',
+  refused: 'stopped',
+  blocked: 'stopped',
+  closed: 'stopped',
+});
+
+const isAsciiAlpha = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+const isEnumChar = (c) => isAsciiAlpha(c) || (c >= '0' && c <= '9') || c === '_' || c === '-';
+
+function firstProtocolToken(raw) {
+  const s = String(raw ?? '').trim();
+  let i = 0;
+  while (i < s.length && isEnumChar(s[i])) i += 1;
+  return i > 0 ? s.slice(0, i).toLowerCase() : '';
+}
 
 export function formatModelBadge(raw) {
   const trimmed = String(raw ?? '').trim();
@@ -15,31 +53,32 @@ export function formatModelBadge(raw) {
   return base;
 }
 
-export function deriveOrbState(statusText, speakingHold = false) {
+export function deriveOrbState(statusOrState, speakingHold = false) {
   if (speakingHold) return 'speaking';
-  const raw = String(statusText ?? '').trim();
-  const low = raw.toLowerCase();
-  if (!raw || low === 'ready') return 'idle';
-  if (
-    low === 'stopped' || low.startsWith('i heard a stop') || low.includes('closed the')
-    || low.includes('refused the session') || low.includes('could not start')
-    || low.includes('too slow') || low.includes('stuck')
-  ) {
-    return 'stopped';
+  if (statusOrState && typeof statusOrState === 'object') {
+    if (statusOrState.speakingHold || statusOrState.isSpeaking) return 'speaking';
+    if (statusOrState.asksConfirmation || statusOrState.held === true) return 'confirm';
+    if (statusOrState.isStopped || statusOrState.error) return 'stopped';
+    if (statusOrState.isDone) return 'done';
+    if (statusOrState.isListening) return 'listening';
+    if (statusOrState.isWorking) return 'working';
+    const rawEnum =
+      statusOrState.state ??
+      statusOrState.sessionState ??
+      statusOrState.mode ??
+      statusOrState.dataset?.state ??
+      statusOrState.dataset?.sessionState ??
+      statusOrState.dataset?.mode ??
+      '';
+    const enumKey = String(rawEnum).trim().toLowerCase();
+    if (enumKey && Object.hasOwn(ORB_ENUM_MAP, enumKey)) return ORB_ENUM_MAP[enumKey];
+    return deriveOrbState(statusOrState.statusText ?? statusOrState.textContent ?? '', false);
   }
-  if (
-    raw.endsWith('?') || low.startsWith('shall i ') || low.startsWith('say yes')
-    || low.startsWith('click delete') || low.startsWith('check the name') || low.startsWith('press send')
-  ) {
-    return 'confirm';
-  }
-  if (low.startsWith('speaking') || raw.includes('播报')) return 'speaking';
-  if (low.startsWith('done') || low.includes('order is sent')) return 'done';
-  if (low.startsWith('hearing') || low === 'listening' || low.startsWith('listening')) return 'listening';
-  if (low.startsWith('working') || low.startsWith('connecting') || low.startsWith('waiting for the microphone')) {
-    return 'working';
-  }
-  return 'idle';
+  const raw = String(statusOrState ?? '').trim();
+  if (!raw) return 'idle';
+  if (QUESTION_MARKS.includes(raw.at(-1))) return 'confirm';
+  const token = firstProtocolToken(raw);
+  return Object.hasOwn(ORB_ENUM_MAP, token) ? ORB_ENUM_MAP[token] : 'idle';
 }
 
 function extractInlineLatency(text) {
@@ -87,9 +126,16 @@ export function initStudioUi(doc = globalThis.document, win = globalThis.window)
   let userToggledDrawer = false;
   let speakingHold = false;
   let lastWords = String(wordsEl?.textContent ?? '').trim();
-  let lastStatus = String(statusEl?.textContent ?? '').trim();
+  let lastOrbState = 'idle';
+  let lastStatusSig = '';
   let turnStartedAt = 0;
   const seenLogNodes = new WeakSet();
+
+  const readStatusPayload = () => ({
+    state: statusEl?.dataset?.state || statusEl?.dataset?.sessionState || doc.body?.dataset?.sessionState || '',
+    mode: statusEl?.dataset?.mode || doc.body?.dataset?.sessionMode || '',
+    statusText: statusEl?.textContent ?? '',
+  });
 
   const setPulse = (el, on) => { if (el) el.setAttribute('data-active', on ? 'true' : 'false'); };
   const syncModelBadge = () => { if (modelNameEl && modelEl) modelNameEl.textContent = formatModelBadge(modelEl.value); };
@@ -105,7 +151,8 @@ export function initStudioUi(doc = globalThis.document, win = globalThis.window)
   };
 
   const syncOrbAndPulses = () => {
-    const state = deriveOrbState(statusEl?.textContent, speakingHold);
+    const state = deriveOrbState(readStatusPayload(), speakingHold);
+    lastOrbState = state;
     if (orbEl) orbEl.setAttribute('data-state', state);
     if (state === 'idle') {
       setPulse(pulseMic, false);
@@ -126,7 +173,7 @@ export function initStudioUi(doc = globalThis.document, win = globalThis.window)
     if (who === 'Voice') setPulse(pulseVoice, true);
     if (who === 'You') {
       setPulse(pulseMic, true);
-      if (!turnStartedAt || lastStatus !== 'Working…') turnStartedAt = nowMs();
+      if (!turnStartedAt || lastOrbState !== 'working') turnStartedAt = nowMs();
     }
     const parsedLatency = extractInlineLatency(li.textContent);
     if (parsedLatency && latencyEl) {
@@ -159,6 +206,7 @@ export function initStudioUi(doc = globalThis.document, win = globalThis.window)
   setCompact(isCompact);
   syncModelBadge();
   syncOrbAndPulses();
+  lastStatusSig = JSON.stringify(readStatusPayload());
   syncLogItems();
 
   setupBtn?.addEventListener('click', () => {
@@ -191,15 +239,17 @@ export function initStudioUi(doc = globalThis.document, win = globalThis.window)
   if (typeof MutationObserver === 'function') {
     if (statusEl) {
       new MutationObserver(() => {
-        const cur = String(statusEl.textContent ?? '').trim();
-        if (cur !== lastStatus) {
-          if (cur === 'Hearing you…') turnStartedAt = 0;
-          else if (cur === 'Working…') turnStartedAt = nowMs();
-          lastStatus = cur;
+        const payload = readStatusPayload();
+        const sig = JSON.stringify(payload);
+        if (sig !== lastStatusSig) {
+          lastStatusSig = sig;
           speakingHold = false;
+          const nextState = deriveOrbState(payload, false);
+          if (nextState === 'listening') turnStartedAt = 0;
+          else if (nextState === 'working') turnStartedAt = nowMs();
         }
         syncOrbAndPulses();
-      }).observe(statusEl, { childList: true, characterData: true, subtree: true });
+      }).observe(statusEl, { childList: true, characterData: true, subtree: true, attributes: true });
     }
     if (wordsEl) {
       new MutationObserver(() => {
