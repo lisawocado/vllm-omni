@@ -20,7 +20,7 @@ import { findPage, isAllSeen, pairWords } from './questions.mjs';
 import { createEpisodicGraph } from './relational.mjs';
 import { isLost, NOT_KNOWN } from './replies.mjs';
 import { aimed, normalizeActionStep, told } from './steps.mjs';
-import { ensureTurnIntent } from './universal_intent.mjs';
+import { ensureTurnIntent } from './words.mjs';
 
 export { sessionUpdate } from '../../runtime/listening.mjs';
 

@@ -18,8 +18,7 @@ import { missing } from './spoken.mjs';
 import { aimed, normalizeActionStep, read, resolveNavProtectedCommit, told, unsaid } from './steps.mjs';
 import { hasQuestionMark, inFull, inOwnWords, wantsAnswer, wantsAnswerToo, wantsStep } from './tell.mjs';
 import { maybeTranslateStep } from './translate.mjs';
-import { HIGH_CONTROL_RISKS, isTerseBlockedByIntent, parseTurnIntent, queryControlRiskInfo, resolveQuestionIntent } from './universal_intent.mjs';
-import { bare } from './words.mjs';
+import { bare, HIGH_CONTROL_RISKS, isTerseBlockedByIntent, parseTurnIntent, queryControlRiskInfo, resolveQuestionIntent } from './words.mjs';
 
 const FINISHED = 'Done, as far as I can see. Please look at the page.';
 export const STUCK = 'I am stuck. The last steps did nothing. Please tell me what to do next.';

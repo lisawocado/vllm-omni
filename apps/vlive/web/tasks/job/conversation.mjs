@@ -11,7 +11,8 @@ import { bindDuplexHeldQuestion } from './guard.mjs';
 import { detectWritingScripts, digits, inferLanguageFromScripts, isChineseScript, isOtherScript, isSameLanguage } from './spoken.mjs';
 import { told } from './steps.mjs';
 import { goesOn, hasTrailingContinuationPunct, isUnfinished, pointsBack } from './talk.mjs';
-import { mapTurnActToTalkKind, normalizeCodeSwitchedWritten, parseTurnIntent, queryTurnIntent, withPriorTurnContext } from './universal_intent.mjs';
+import { normalizeCodeSwitchedWritten } from './universal_intent.mjs';
+import { mapTurnActToTalkKind, parseTurnIntent, queryTurnIntent, withPriorTurnContext } from './words.mjs';
 
 const MOST_TOKENS = 220;
 const STOPPED = 'I stopped. Say “go on”, or what to do instead.';
