@@ -282,8 +282,10 @@ test('S5 MultiTabWebsite executes open_tab, switch_tab, navigate, back, forward,
     assert.ok(back.result.includes('flights.example.com'));
     assert.equal(site.origin(), 'https://flights.example.com');
 
-    // Cross-origin link click auto-rebinds cleanly when multiTab is ON
-    const crossClick = await site.act({ do: 'click', on: 1, simulateCrossOriginClick: 'https://checkout.example.com/cart' });
+    // Unapproved cross-origin link click fails closed; kernel-approved click auto-rebinds cleanly when multiTab is ON
+    await assert.rejects(() => site.act({ do: 'click', on: 1, simulateCrossOriginClick: 'https://evil.example.com/' }), { message: 'This is another website now. Press the toolbar button there if the model may use it too.' });
+    await globalThis.chrome.tabs.update(site.id, { url: 'https://flights.example.com/search?from=LAX&to=JFK' });
+    const crossClick = await site.act({ do: 'click', on: 1, __authorizedCrossOrigin: true, simulateCrossOriginClick: 'https://checkout.example.com/cart' });
     assert.ok(crossClick.result.includes('checkout.example.com'));
     assert.equal(site.origin(), 'https://checkout.example.com');
     assert.deepEqual(endedReasons, []);

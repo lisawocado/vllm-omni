@@ -279,10 +279,11 @@ async function guardDone(ctx, job, step, about, signal) {
     const v = normalizeTokens(said)[0];
     return !held && v !== 'scroll' && v !== 'wait' && !normalizeTokens(result).join('_').startsWith('nothing_was_done');
   });
+  const alreadySat = !job.acted && Boolean(job?.executionGraph && (job?.currentIntent?.goalKind === 'state_value' || (job?.currentIntent?.constraints?.length ?? 0) > 0) && job.executionGraph.verifyGoal?.({ intent: job.currentIntent, latestObs: job.latestObs })?.status === 'ALREADY_SATISFIED');
   if (fixes.doneCheck && !fixes.careful && didWork && !isUntold && !careful.shouldKeepSure(job)) return { ends: job.doneAnswer ? (inFull(job.doneAnswer, controls, fixes) || inOwnWords(job.doneAnswer)) : FINISHED, isDone: true };
-  if (fixes.doneCheck && !job.acted && !isUntold && !job.saidDone) return ((job.saidDone = true), { result: reply.NOTHING_DONE });
+  if (fixes.doneCheck && !job.acted && !alreadySat && !isUntold && !job.saidDone) return ((job.saidDone = true), { result: reply.NOTHING_DONE });
   if ((fixes.sure || isUntold) && !job.saidDone) return ((job.saidDone = true), { result: [isUntold && reply.NOT_TOLD, fixes.sure && reply.isAllDone(about, fixes, fixes.careful && job.judged)].filter(Boolean).join('; ') });
-  if (fixes.empty && !fixes.sure && !job.acted && !job.saidDone) return ((job.saidDone = true), { result: reply.NOTHING_DONE });
+  if (fixes.empty && !fixes.sure && !job.acted && !alreadySat && !job.saidDone) return ((job.saidDone = true), { result: reply.NOTHING_DONE });
   return { ends: job.doneAnswer ? (inFull(job.doneAnswer, controls, fixes) || inOwnWords(job.doneAnswer)) : FINISHED, isDone: true };
 }
 
