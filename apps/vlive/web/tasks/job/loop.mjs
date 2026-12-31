@@ -55,7 +55,6 @@ export class Agent extends Listening {
   get sessionHistory() { return this.#sessionHistory; }
   get lastVerification() { return this.#job?.verification ?? null; }
   resetEpisodicGraph() { this.#episodicGraph.reset(); }
-
   stop() {
     this.#prefetched = null; this.#frameStore.clear();
     if (this.#job?.gameplay) void this.#job.gameplay.stop(() => this.screen?.releaseHeldInputs?.());
@@ -63,29 +62,22 @@ export class Agent extends Listening {
     if (this.#job) this.#job.authoritySource = 'none';
     super.stop();
   }
-
   #makeNextJob(typed, sound) {
     this.#archiveJob(this.#job);
     const next = newJob(typed, sound, this.#episodicGraph, this.#frameStore);
     carryUnresolvedAttempts(this.#job?.executionGraph, next.executionGraph);
     return (this.#job = next);
   }
-
   #ensureGameplay(curJob) {
     return ensureKernelGameplay(curJob, { screen: this.screen, fixes: this.task?.fixes, getPageEpoch: () => this.#pageEpoch, takeTracked: (j, s, d) => this.#takeTracked(j, s, d), notKnownText: NOT_KNOWN });
   }
-
   async #handleDuplexToolCall(call) {
     if (!this.task?.fixes?.gamePlay) return { ok: false, status: 'refused', result: 'gamePlay is disabled' };
-    const curJob = (this.#job ??= newJob('', [], this.#episodicGraph, this.#frameStore)), gp = this.#ensureGameplay(curJob);
-    const prevCtx = curJob.__activeKernelCtx;
+    const curJob = (this.#job ??= newJob('', [], this.#episodicGraph, this.#frameStore)), gp = this.#ensureGameplay(curJob), prevCtx = curJob.__activeKernelCtx;
     curJob.__activeKernelCtx = { source: 'duplex_act', turnEpoch: curJob.turnEpoch ?? 1, responseSignal: call?.signal ?? null };
-    try {
-      const out = await gp.handleDuplexActCall(call, { signal: call?.signal ?? null, releaseHeldInputs: () => this.screen?.releaseHeldInputs?.() });
-      return ((curJob.authoritySource = gp.authoritySource), out);
-    } finally { curJob.__activeKernelCtx = prevCtx; }
+    try { const out = await gp.handleDuplexActCall(call, { signal: call?.signal ?? null, releaseHeldInputs: () => this.screen?.releaseHeldInputs?.() }); return ((curJob.authoritySource = gp.authoritySource), out); }
+    finally { curJob.__activeKernelCtx = prevCtx; }
   }
-
   handle(event) { super.handle(event); if (this.task.fixes.prefetch && event.type === 'input_audio_buffer.speech_started') this.#startPrefetch(); }
 
   #ensureLookHook() {

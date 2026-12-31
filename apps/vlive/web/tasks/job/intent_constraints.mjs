@@ -170,7 +170,7 @@ export function evaluateTypedConstraint(rawConstraint, { control = null, control
   const expStr = String(c.value ?? '');
   const kind = c.operator === 'selected' || typeof c.value === 'boolean' ? 'option' : typeof c.value === 'number' || c.kind === 'number' || ['lt', 'lte', 'gt', 'gte'].includes(c.operator) ? 'number' : 'text';
   const rawOk = c.operator === 'contains' ? (containsTokenSequence(actualStr, expStr) || (Boolean(expStr.trim()) && actualStr.toLowerCase().includes(expStr.trim().toLowerCase())))
-    : compareFieldValues(actualStr, c.operator === 'selected' ? Boolean(c.value ?? true) : c.value, { kind, operator: c.operator, checked });
+    : compareFieldValues(actualStr, c.operator === 'selected' ? Boolean(c.value ?? true) : c.value, { kind, operator: c.operator === 'selected' ? 'eq' : c.operator, checked });
   return Object.freeze({ satisfied: c.negated ? !rawOk : rawOk, unknown: false, actual: c.operator === 'selected' ? checked : actualStr, expected: c.value, control: target, fromPreSubmit });
 }
 

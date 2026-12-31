@@ -16,11 +16,8 @@ export function sessionUpdate(model, sampleRate, task) {
   return {
     type: 'session.update',
     session: {
-      model,
-      modalities: ['text'],
-      ...(gamePlay && { tools: [GAMEPLAY_DUPLEX_ACT_TOOL] }),
-      input_audio_format: 'pcm16',
-      sample_rate_hz: sampleRate,
+      model, modalities: ['text'], ...(gamePlay && { tools: [GAMEPLAY_DUPLEX_ACT_TOOL] }),
+      input_audio_format: 'pcm16', sample_rate_hz: sampleRate,
       turn_detection: { type: 'server_vad', create_response: false },
       extra_body: { auto_response: Boolean(gamePlay && caps?.supportsModelNativeTurnPolicy) },
     },
@@ -30,15 +27,11 @@ export function sessionUpdate(model, sampleRate, task) {
 // The frame of a loop that asks the model itself. It listens, stops at once when the user speaks, does one thing at a time
 // and says how each ended. What a loop does with a sentence is its own: it takes a new turn, and does its work in it.
 export class Listening {
-  #turn = new AbortController(); #running = null;
-  #stopped = false; #capabilities = null;
-  #visualTransport = 'still_image'; #noChat = false;
-  #nativeTurnPolicy = false; #nextObsContinuation = false;
-  #videoEveryAppend = false; #needPeriodFrame = true;
-  #chunkPeriodMs = 1000; #sampleRate = SAMPLE_RATE;
-  #pcmSamples = 0; #lastFrameB64 = '';
-  #permissionEpoch = 0; #awaitingPostRestoreFrame = false; #revokedFrameB64 = ''; #revokedDocGen = null; #revokedLayout = null;
-  #respGuard = createDuplexResponseGuard();
+  #turn = new AbortController(); #running = null; #stopped = false; #capabilities = null;
+  #visualTransport = 'still_image'; #noChat = false; #nativeTurnPolicy = false; #nextObsContinuation = false;
+  #videoEveryAppend = false; #needPeriodFrame = true; #chunkPeriodMs = 1000; #sampleRate = SAMPLE_RATE;
+  #pcmSamples = 0; #lastFrameB64 = ''; #permissionEpoch = 0; #awaitingPostRestoreFrame = false;
+  #revokedFrameB64 = ''; #revokedDocGen = null; #revokedLayout = null; #respGuard = createDuplexResponseGuard();
 
   constructor({ screen, task, send, screenshot, note, ask, askWorker, isSplit = false, recorded, end, onDuplexToolCall, capabilities }) {
     Object.assign(this, { screen, task, send, screenshot, note, ask, askWorker, isSplit, recorded, end, ...(onDuplexToolCall && { onDuplexToolCall }) });
@@ -46,7 +39,7 @@ export class Listening {
   }
 
   get visualTransport() { return this.#visualTransport; }
-
+  get permissionEpoch() { return this.#permissionEpoch; }
   get isDuplexActActive() {
     return Boolean(!this.#stopped && this.task?.fixes?.gamePlay === true && this.#capabilities?.tool_mode === 'declared' && (this.#noChat || this.#nativeTurnPolicy));
   }
@@ -54,16 +47,13 @@ export class Listening {
   setCapabilities(capabilities = {}, adapterCaps = null) {
     this.#capabilities = capabilities && typeof capabilities === 'object' ? { ...capabilities } : {};
     const cont = capabilities?.function_call_output_continuation;
-    this.#nextObsContinuation = cont === 'next_observation' || cont === 'automatic';
-    this.#nativeTurnPolicy = capabilities?.supports_model_native_turn_policy === true;
+    [this.#nextObsContinuation, this.#nativeTurnPolicy] = [cont === 'next_observation' || cont === 'automatic', capabilities?.supports_model_native_turn_policy === true];
     const mods = [...(capabilities?.optional_input_modalities ?? []), ...(capabilities?.required_input_modalities ?? [])];
     const acceptsText = mods.includes('text') || Boolean(capabilities?.input_modes?.includes?.('append_text'));
     this.#noChat = capabilities?.supports_chat_completions === false
       || (capabilities?.supports_chat_completions !== true && this.#nativeTurnPolicy && capabilities?.supports_text_only_turn === false && !acceptsText);
     let transport = negotiateVisualTransport(capabilities, adapterCaps);
-    if (transport === 'none' && !adapterCaps && supportsDuplexVideoFrames(capabilities) && capabilities?.supports_image_input !== true) {
-      transport = 'audio_paired_video_frames';
-    }
+    if (transport === 'none' && !adapterCaps && supportsDuplexVideoFrames(capabilities) && capabilities?.supports_image_input !== true) transport = 'audio_paired_video_frames';
     if (transport !== 'none') this.#visualTransport = transport;
     this.#videoEveryAppend = Boolean(capabilities?.required_input_modalities?.includes?.('video'));
     const [period, sr] = [Number(capabilities?.chunk_period_ms), Number(capabilities?.sample_rate_hz)];
@@ -71,67 +61,45 @@ export class Listening {
     if (Number.isFinite(sr) && sr > 0) this.#sampleRate = sr;
   }
 
-  get permissionEpoch() { return this.#permissionEpoch; }
-
   takeVideoFrames(chunkOrMs = CHUNK_MS) {
     if (this.#visualTransport !== 'audio_paired_video_frames') return null;
     if (this.screen?.coverage === 'access_denied') {
       if (!this.#awaitingPostRestoreFrame) {
-        this.#permissionEpoch += 1;
-        this.#awaitingPostRestoreFrame = true;
+        [this.#permissionEpoch, this.#awaitingPostRestoreFrame] = [this.#permissionEpoch + 1, true];
         this.#revokedFrameB64 = this.#lastFrameB64 || stripDataUrlPrefix(this.screenshot?.() || this.screen?.shown?.() || '');
-        this.#revokedDocGen = this.screen?.docGeneration;
-        this.#revokedLayout = this.screen?.layout;
+        [this.#revokedDocGen, this.#revokedLayout] = [this.screen?.docGeneration, this.screen?.layout];
       }
       this.#lastFrameB64 = '';
       return null;
     }
     if (this.#awaitingPostRestoreFrame) {
       const candB64 = stripDataUrlPrefix(this.screenshot?.() || this.screen?.shown?.() || '');
-      const hasFreshCapture = Boolean(
-        (candB64 && candB64 !== this.#revokedFrameB64) ||
-        (this.screen?.docGeneration !== undefined && this.screen.docGeneration !== this.#revokedDocGen) ||
-        (this.screen?.layout !== undefined && this.screen.layout !== this.#revokedLayout),
-      );
-      if (!hasFreshCapture) return null;
-      this.#awaitingPostRestoreFrame = false;
-      this.#revokedFrameB64 = '';
-      this.#needPeriodFrame = true;
+      const hasFresh = Boolean((candB64 && candB64 !== this.#revokedFrameB64) || (this.screen?.docGeneration !== undefined && this.screen.docGeneration !== this.#revokedDocGen) || (this.screen?.layout !== undefined && this.screen.layout !== this.#revokedLayout));
+      if (!hasFresh) return null;
+      [this.#awaitingPostRestoreFrame, this.#revokedFrameB64, this.#needPeriodFrame] = [false, '', true];
     }
     const periodSamples = Math.max(1, Math.round((this.#chunkPeriodMs * this.#sampleRate) / 1000));
     const pcmSamples = chunkOrMs && typeof chunkOrMs === 'object' && typeof chunkOrMs.byteLength === 'number'
-      ? Math.floor(chunkOrMs.byteLength / 2)
-      : Math.max(0, Math.round(((Number(chunkOrMs) || 0) * this.#sampleRate) / 1000));
+      ? Math.floor(chunkOrMs.byteLength / 2) : Math.max(0, Math.round(((Number(chunkOrMs) || 0) * this.#sampleRate) / 1000));
     let out = null;
-    if (this.screen?.moving) {
-      if (this.#videoEveryAppend && this.#lastFrameB64) out = [this.#lastFrameB64];
-    } else if (this.#videoEveryAppend || this.#needPeriodFrame) {
+    if (this.screen?.moving) { if (this.#videoEveryAppend && this.#lastFrameB64) out = [this.#lastFrameB64]; }
+    else if (this.#videoEveryAppend || this.#needPeriodFrame) {
       const rawB64 = stripDataUrlPrefix(this.screenshot?.() || this.screen?.shown?.() || '') || this.#lastFrameB64;
       if (rawB64) [this.#lastFrameB64, this.#needPeriodFrame, out] = [rawB64, false, [rawB64]];
     }
     this.#pcmSamples += pcmSamples;
-    while (this.#pcmSamples >= periodSamples) {
-      this.#pcmSamples -= periodSamples;
-      this.#needPeriodFrame = true;
-    }
+    while (this.#pcmSamples >= periodSamples) { this.#pcmSamples -= periodSamples; this.#needPeriodFrame = true; }
     return out;
   }
 
-  stop() {
-    this.#stopped = true;
-    this.#respGuard.tombstone();
-    this.#turn.abort();
-  }
+  stop() { this.#stopped = true; this.#respGuard.tombstone(); this.#turn.abort(); }
 
-  #stopTimer = null; #emptyTapTimer = null;
-  #deferredStopMs = null; #pttSpeaking = false;
-  #lastMs = 0;
+  #stopTimer = null; #emptyTapTimer = null; #deferredStopMs = null; #pttSpeaking = false; #lastMs = 0;
   #pttBound = (speakerGate.registerListener(this), true);
 
   onPttChange(held) {
     if (this.#stopped || speakerGate.mode !== 'ptt') return;
-    clearTimeout(this.#stopTimer);
-    clearTimeout(this.#emptyTapTimer);
+    clearTimeout(this.#stopTimer); clearTimeout(this.#emptyTapTimer);
     [this.#stopTimer, this.#emptyTapTimer] = [null, null];
     if (held) {
       [this.#pttSpeaking, this.#deferredStopMs] = [false, null];
@@ -161,9 +129,7 @@ export class Listening {
     const responseId = String(event.response_id ?? event.item?.response_id ?? '');
     if (this.#stopped || this.#respGuard.isStale(responseId)) return;
     if (responseId) this.#respGuard.adoptIfUninitialized(responseId);
-    const callId = String(event.call_id ?? event.item?.call_id ?? '');
-    const name = String(event.name ?? event.item?.name ?? '');
-    const rawArgs = event.arguments ?? event.item?.arguments;
+    const [callId, name, rawArgs] = [String(event.call_id ?? event.item?.call_id ?? ''), String(event.name ?? event.item?.name ?? ''), event.arguments ?? event.item?.arguments];
     const argsJson = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {});
     if (callId && !this.#respGuard.markCall(callId)) return;
     if (name !== GAMEPLAY_DUPLEX_ACT_TOOL.name) {
@@ -173,14 +139,11 @@ export class Listening {
       return;
     }
     if (typeof this.onDuplexToolCall !== 'function') return;
-    const epoch = this.#respGuard.cancelEpoch;
-    const responseSignal = this.#respGuard.signalForResponse(responseId);
+    const [epoch, responseSignal] = [this.#respGuard.cancelEpoch, this.#respGuard.signalForResponse(responseId)];
+    const callPayload = Object.defineProperty({ callId, name, argsJson, responseId }, 'signal', { value: responseSignal });
     let resultPayload;
-    try {
-      resultPayload = await this.onDuplexToolCall({ callId, name, argsJson, responseId, signal: responseSignal });
-    } catch (err) {
-      resultPayload = { ok: false, status: 'error', result: err?.message ?? String(err) };
-    }
+    try { resultPayload = await this.onDuplexToolCall(callPayload); }
+    catch (err) { resultPayload = { ok: false, status: 'error', result: err?.message ?? String(err) }; }
     if (this.#stopped || responseSignal.aborted || this.#respGuard.isTombstoned(responseId) || (!responseId && this.#respGuard.cancelEpoch !== epoch)) return;
     const output = typeof resultPayload === 'string' ? resultPayload : JSON.stringify(resultPayload ?? { ok: true });
     this.send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output } });
