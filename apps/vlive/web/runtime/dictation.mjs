@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// Dictation, an experiment. After “start dictation” every sentence is typed as it was said, until “stop dictation”.
-//
-// It stands before the agent of a loop that brings its own questions (list_loop.mjs, tasks/job/loop.mjs). What is dictated never gets
-// to that agent. The model only writes the words down, and fixed phrases decide what isn't typed. Each of them is a sentence
-// of its own, so “please stop by at five” is text.
-//
-// The screen types where the cursor is and never presses Enter:
-//   dictate(words)   returns `{ into }`, what the text there is called, or `{ refused }`, why not. No words only ask that
-//   unsay()          the same for taking back what was dictated last
+// Dictation: after “start dictation” every sentence is typed as said until “stop dictation” (`dictate(words)`, `unsay()`).
 import { holds, isWordGrapheme, normalizeTokens, plain } from '../lib/text.mjs';
 import { dictating } from '../models/index.mjs';
 
@@ -153,6 +145,7 @@ export function classifyDictationCommand(segment, { alone = false, structured = 
   if (hasQuotedPhrase(segment)) return { command: 'literal', phrase: '', matchedStop: '' };
   if (structured && typeof structured === 'object' && ['stop_dictation', 'undo', 'newline', 'paragraph', 'literal'].includes(structured.command)) {
     const phrase = phraseOf(segment);
+    if (structured.uncertain === true && structured.command !== 'stop_dictation') return { command: 'literal', phrase, matchedStop: '' };
     return { command: structured.command, phrase, matchedStop: structured.command === 'stop_dictation' ? (matchStopPrefix(phrase) || phrase) : '' };
   }
   const phrase = phraseOf(segment);
@@ -325,7 +318,7 @@ class Dictation {
     const isDictated = Boolean(this.#language);
     this.#isDictated = isDictated;
     const heard = this.#next(() => this.#hear(sound, isDictated));
-    return isDictated ? heard : this.#agent.said(continued);
+    return isDictated ? heard : Promise.all([heard, this.#agent.said(continued)]).then(([, res]) => res);
   }
 
   // What is typed into the box of the page is a job. It ends the dictation, but what was said before is still typed.
@@ -418,10 +411,10 @@ class Dictation {
   }
 
   async #type(text, signal = this.#session.signal) {
-    if (signal?.aborted) return undefined;
+    if (signal?.aborted || !this.#language) return undefined;
     const { screen, note } = this.#parts;
-    // A structured command (`commandOf` -> { command: 'undo' | 'newline' | 'literal' | ... }) outranks the phrase lists.
     const structured = typeof this.#parts.commandOf === 'function' ? await this.#parts.commandOf(text, signal) : null;
+    if (signal?.aborted || !this.#language) return undefined;
     const { words, unsays, isOver, rest } = dictatedIn(text, structured);
     const steps = Array(unsays).fill(['take back the last words', () => screen.unsay()]);
     if (words) steps.push([words.trim() ? `write “${words.trim()}”` : 'begin a new line', () => screen.dictate(apart(words))]);

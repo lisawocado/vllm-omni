@@ -280,7 +280,7 @@ globalThis.vlive.act ??= (() => {
     return false;
   }
   const plain = (text) => splitWhitespace(text).join(' ').toLowerCase();
-  const refused = (why) => ({ refused: `nothing was done: ${why}` });
+  const refused = (why, code = '') => (code ? { refused: `nothing was done: ${why}`, code } : { refused: `nothing was done: ${why}` });
 
   function nearestOptions(text, all) {
     const words = (w) => {
@@ -1440,11 +1440,24 @@ globalThis.vlive.act ??= (() => {
     const kind = hasErr ? 'error' : hasAck ? 'ack' : 'info';
     return { scope, role, kind, text, inActedForm, timing: 'during_act', observedAt: now };
   }
+  function collectSubmittedFormValues(actedForm) {
+    if (!actedForm || actedForm.nodeType !== 1) return [];
+    const vals = [];
+    for (const f of actedForm.elements ?? []) {
+      if (!f || f.nodeType !== 1 || isPersonal(f)) continue;
+      const t = String(f.getAttribute?.('type') ?? f.type ?? '').toLowerCase();
+      if (['submit', 'button', 'reset', 'image', 'hidden', 'checkbox', 'radio', 'file', 'password'].includes(t)) continue;
+      const v = splitWhitespace(f.value ?? '').join(' ').trim();
+      if (v.length >= 2 && !vals.includes(v)) vals.push(v.slice(0, 80));
+      if (vals.length >= 8) break;
+    }
+    return vals;
+  }
   function resolveSubmitContext(step, one, freeTarget = null) {
     const el = one?.element ?? freeTarget ?? (step?.do === 'key' ? focused() : null);
-    if (!el || el.nodeType !== 1) return { step, actedEl: null, actedForm: null, isSubmitTrigger: false };
+    if (!el || el.nodeType !== 1) return { step, actedEl: null, actedForm: null, isSubmitTrigger: false, formMethod: '', noValidate: false, submittedValues: [] };
     const actedForm = 'form' in el && el.form?.nodeType === 1 ? el.form : el.closest?.('form') ?? null;
-    if (!actedForm) return { step, actedEl: el, actedForm: null, isSubmitTrigger: false };
+    if (!actedForm) return { step, actedEl: el, actedForm: null, isSubmitTrigger: false, formMethod: '', noValidate: false, submittedValues: [] };
     let isSubmitTrigger = false;
     if (step?.do === 'click') {
       const rawType = String(el.getAttribute?.('type') ?? el.type ?? '').toLowerCase();
@@ -1458,7 +1471,18 @@ globalThis.vlive.act ??= (() => {
     } else if (step?.do === 'type' && fits(el, 'input') && hasTrailingLineBreak(step.text) && one?.enter !== 'shows') {
       isSubmitTrigger = true;
     }
-    return { step, actedEl: el, actedForm, isSubmitTrigger };
+    const rawOverrideMethod = isSubmitTrigger ? String(el.getAttribute?.('formmethod') ?? '').trim().toLowerCase() : '';
+    const rawFormMethod = String(actedForm.getAttribute?.('method') ?? actedForm.method ?? 'get').trim().toLowerCase();
+    const effMethod = ['get', 'post', 'dialog'].includes(rawOverrideMethod)
+      ? rawOverrideMethod
+      : (['get', 'post', 'dialog'].includes(rawFormMethod) ? rawFormMethod : 'get');
+    const noValidate = Boolean(
+      (isSubmitTrigger && (el.formNoValidate === true || el.hasAttribute?.('formnovalidate'))) ||
+      actedForm.noValidate === true ||
+      actedForm.hasAttribute?.('novalidate'),
+    );
+    const submittedValues = isSubmitTrigger ? collectSubmittedFormValues(actedForm) : [];
+    return { step, actedEl: el, actedForm, isSubmitTrigger, formMethod: effMethod, noValidate, submittedValues };
   }
   async function withActNoticeObserver(run, submitCtx = {}) {
     const rootBody = typeof document !== 'undefined' ? document.body : null;
@@ -1545,9 +1569,10 @@ globalThis.vlive.act ??= (() => {
       if (notices.length >= 6) break;
     }
     const asyncRequestCount = Math.max(0, countAsyncResources() - preResourceCount);
+    const isDialogForm = submitCtx.formMethod === 'dialog';
     const nativeSubmitted = submitEvents.some((ev) => !ev.defaultPrevented);
     const submitAttempted = Boolean(actedForm && (submitEvents.length > 0 || submitCtx.isSubmitTrigger || invalidTargets.size > 0));
-    if (submitAttempted && actedForm) {
+    if (submitAttempted && actedForm && !submitCtx.noValidate && !isDialogForm) {
       try {
         for (const el of actedForm.querySelectorAll?.('[aria-invalid="true"]') ?? []) invalidTargets.add(el);
       } catch {}
@@ -1567,9 +1592,31 @@ globalThis.vlive.act ??= (() => {
     const clickCancelled = Boolean(submitCtx.isSubmitTrigger && submitEvents.length === 0 && clickEvents.some((ev) => ev.defaultPrevented));
     const submitEventCancelled = Boolean(submitEvents.length > 0 && !nativeSubmitted);
     const submitCancelled = Boolean(submitAttempted && !nativeSubmitted && (submitEventCancelled || clickCancelled || keyEnterCancelled));
-    const formSubmitted = Boolean(nativeSubmitted && invalidCount === 0);
+    const validationBlockedDefault = Boolean(submitAttempted && !nativeSubmitted && invalidCount > 0);
+    const formSubmitted = Boolean(nativeSubmitted && !isDialogForm && invalidCount === 0);
+    const trustedOperationReceipt = Boolean([...touched].some((el) => el?.hasAttribute?.('data-vlive-operation-receipt') || el?.querySelector?.('[data-vlive-operation-receipt]')));
+    const subVals = Array.isArray(submitCtx.submittedValues) ? submitCtx.submittedValues : [];
+    const targetValueBound = Boolean(subVals.length > 0 && notices.some((n) => n.inActedForm && n.kind !== 'error' && subVals.some((v) => n.text.toLowerCase().includes(v.toLowerCase()))));
     globalThis.vlive.lastActNotices = notices;
-    return { res, notices, telemetry: { actedFormId, asyncRequestCount, submitAttempted, formSubmitted, submitCancelled, invalidCount } };
+    return {
+      res,
+      notices,
+      telemetry: {
+        actedFormId,
+        asyncRequestCount,
+        submitAttempted,
+        submitEventUncancelled: nativeSubmitted,
+        formMethod: submitCtx.formMethod || '',
+        isDialogForm,
+        validationBlockedDefault,
+        formSubmitted,
+        submitCancelled,
+        invalidCount,
+        submittedValues: subVals,
+        trustedOperationReceipt,
+        targetValueBound,
+      },
+    };
   }
   globalThis.vlive.takeActNotices = () => [...(globalThis.vlive.lastActNotices ?? [])];
 
@@ -1613,12 +1660,20 @@ globalThis.vlive.act ??= (() => {
         on: target && idOf(target),
         dy: 0,
         isSearch: false,
+        dispatchedToPage: true,
         ...(notices.length ? { notices } : {}),
         ...(telemetry.actedFormId ? { actedFormId: telemetry.actedFormId } : {}),
         ...(telemetry.asyncRequestCount > 0 ? { asyncRequestCount: telemetry.asyncRequestCount } : {}),
+        ...(telemetry.trustedOperationReceipt ? { trustedOperationReceipt: true } : {}),
+        ...(telemetry.targetValueBound ? { targetValueBound: true } : {}),
+        ...(telemetry.submittedValues?.length ? { submittedValues: telemetry.submittedValues } : {}),
         ...(telemetry.submitAttempted
           ? {
               submitAttempted: true,
+              submitEventUncancelled: telemetry.submitEventUncancelled,
+              formMethod: telemetry.formMethod,
+              isDialogForm: telemetry.isDialogForm,
+              validationBlockedDefault: telemetry.validationBlockedDefault,
               formSubmitted: telemetry.formSubmitted,
               submitCancelled: telemetry.submitCancelled,
               invalidCount: telemetry.invalidCount,
@@ -1632,7 +1687,7 @@ globalThis.vlive.act ??= (() => {
     if (one?.kind === 'scroll area' && isPress) return refused('a scroll area can only be scrolled');
     if (isPress && isOff(one.element)) return refused('it is switched off');
     if (isPress && one.kind !== 'link' && (isChallengeLabel(one.name) || (!isPersonal(one.element) && isChallengeElement(one.element)))) {
-      return refused('this checks whether a person is there, so only the person can answer it');
+      return refused('this checks whether a person is there, so only the person can answer it', 'HUMAN_CHALLENGE_DEFERRED');
     }
     let first = '';
     if (one?.out && isPress) {
@@ -1657,10 +1712,20 @@ globalThis.vlive.act ??= (() => {
       on: one && idOf(one.element),
       dy: step.do === 'scroll' ? step.dy : 0,
       isSearch: step.do === 'type' && one.enter === 'shows',
+      dispatchedToPage: true,
       ...(notices.length ? { notices } : {}),
+      ...(telemetry.actedFormId ? { actedFormId: telemetry.actedFormId } : {}),
+      ...(telemetry.asyncRequestCount > 0 ? { asyncRequestCount: telemetry.asyncRequestCount } : {}),
+      ...(telemetry.trustedOperationReceipt ? { trustedOperationReceipt: true } : {}),
+      ...(telemetry.targetValueBound ? { targetValueBound: true } : {}),
+      ...(telemetry.submittedValues?.length ? { submittedValues: telemetry.submittedValues } : {}),
       ...(telemetry.submitAttempted
         ? {
             submitAttempted: true,
+            submitEventUncancelled: telemetry.submitEventUncancelled,
+            formMethod: telemetry.formMethod,
+            isDialogForm: telemetry.isDialogForm,
+            validationBlockedDefault: telemetry.validationBlockedDefault,
             formSubmitted: telemetry.formSubmitted,
             submitCancelled: telemetry.submitCancelled,
             invalidCount: telemetry.invalidCount,

@@ -76,10 +76,11 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
   const { seen, met, pairs, typed, asSaid, written } = job;
   const [inWriting, said] = [job.changed ? moments.HEARD_AND_CHANGED : moments.HEARD_AND_WRITTEN, moments.inEnglish(asSaid, written)];
   const line = typed || (written && (fixes.shown || job.changed) ? inWriting(said) : moments.HEARD);
-  const [drawing] = fixes.map ? drawingsOn(controls).filter(({ out, isTold }) => !out && !isTold).sort((a, b) => b.w * b.h - a.w * a.h) : [];
+  const isAccessDenied = screen?.coverage === 'access_denied' || job?.latestObs?.coverage === 'access_denied';
+  const [drawing] = !isAccessDenied && fixes.map ? drawingsOn(controls).filter(({ out, isTold }) => !out && !isTold).sort((a, b) => b.w * b.h - a.w * a.h) : [];
   const [larger, drawn] = [drawing ? (drawing.tag ?? String(drawing.n)) : '', await drawFacts(ctxForControls(controls), job, drawing, signal)];
   if (signal.aborted) return null;
-  const [screenshotUrl, drawExtra] = [screen.shown(), drawing ? [screen.drawing(drawing).url] : []];
+  const [screenshotUrl, drawExtra] = isAccessDenied ? ['', []] : [typeof screen.shown === 'function' ? (screen.shown() || '') : '', drawing ? [screen.drawing(drawing).url] : []];
   let [extraImages, gameExtras] = [drawExtra, null];
   if (gameActive) {
     const [frameObsId, viewKey] = [String(job.latestObs?.frame?.obsId || job.latestObs?.obsId || ''), typeof screen.viewSignature === 'function' ? screen.viewSignature() : '640x480'];
@@ -108,7 +109,7 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
   const parts = {
     sound: job.sound, ir, graphRole: 'planner', directPlan: true,
     instructions: rules(fixes, fixes.tell && isQuestion(written, fixes), fixes.map ? mapRules(shown) : '') + examples(fixes, fixes.map ? mapExamples(shown) : [], shown),
-    after: [picturePart(screenshotUrl), ...extraImages.map(picturePart), textPart(now)], maxTokens,
+    after: [...(screenshotUrl ? [picturePart(screenshotUrl)] : []), ...extraImages.filter(Boolean).map(picturePart), textPart(now)], maxTokens,
   };
   const begins = fixes.begin ? begun(checked({ written, controls, seen, past, pairs, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope }, fixes), past) : '';
   const request = { ...parts, silent: Boolean(typed), ...(begins && { begins }), ...(pairWords.isConcise?.(fixes, job, past, written, isQuestion) && { conciseAction: true }) };

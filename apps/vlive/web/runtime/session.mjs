@@ -255,13 +255,17 @@ export class Session {
   }
 
   async #askList(parts, signal, worker = null) {
+    const denied = this.screen?.coverage === 'access_denied' || parts?.ir?.coverage === 'access_denied' || (parts?.capturePermissionEpoch !== undefined && this.screen?.permissionEpoch !== undefined && parts.capturePermissionEpoch !== this.screen.permissionEpoch);
+    const safeParts = denied && parts && typeof parts === 'object'
+      ? { ...parts, ...(Array.isArray(parts.before) && { before: parts.before.filter((p) => p?.type !== 'image_url') }), ...(Array.isArray(parts.after) && { after: parts.after.filter((p) => p?.type !== 'image_url') }), ...(parts.ir && { ir: { ...parts.ir, screenshotUrl: null, extraImages: [], videoFrames: [] } }) }
+      : parts;
     const runAdapter = !worker ? modelRegistry.resolveAdapterForModel?.(this.run?.model) : null;
     const adapterId = worker?.adapter || (runAdapter && runAdapter.id !== activeModel()?.id ? runAdapter.id : '');
     const build = (adapterId && modelRegistry.modelFor?.(adapterId)?.question) || question;
     const target = worker ? worker.questions : this.#questions;
     const model = worker ? worker.model : this.run.model;
-    const body = build(model, parts, parts.silent ? [] : (parts.sound ?? this.#recording.said), SAMPLE_RATE);
-    const text = await target.ask(body, signal, parts.patience ?? LIST_TIMEOUT_MS).catch((error) => {
+    const body = build(model, safeParts, safeParts.silent ? [] : (safeParts.sound ?? this.#recording.said), SAMPLE_RATE);
+    const text = await target.ask(body, signal, safeParts.patience ?? LIST_TIMEOUT_MS).catch((error) => {
       if (error.name === 'TypeError')
         this.end(`The server takes no questions from this page. Start it with ${location.origin} in --allowed-origins.`);
       throw error;

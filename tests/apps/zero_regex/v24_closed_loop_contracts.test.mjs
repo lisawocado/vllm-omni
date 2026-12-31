@@ -440,7 +440,6 @@ test('8. dictation_independent_stop: uncertain undo preserves literal text while
   const inserted = [];
   let unsayCalls = 0;
   const DictLoop = withDictation(jobLoop);
-  let askCount = 0;
   const makeScreen = (sink) => ({
     controls: [{ id: 'ed', n: 1, kind: 'text field', name: 'Editor', isFocused: true }],
     heard: () => {},
@@ -449,18 +448,14 @@ test('8. dictation_independent_stop: uncertain undo preserves literal text while
     dictate: async (w) => { if (w) sink.push(w); return { into: 'Editor' }; },
     unsay: async () => { unsayCalls += 1; return { into: 'Editor' }; },
   });
-
-  // Uncertain destructive undo must default to literal text (0 unsay calls), while uncertain/explicit stop_dictation halts with 0 insertions.
+  let currentTranscript = 'Start dictation. Annulla quello.';
   let cmdMode = 'uncertain_undo';
   const agent = new DictLoop.Agent({
     screen: makeScreen(inserted),
     task: jobTask,
     send: () => {},
     note: () => {},
-    ask: async () => {
-      askCount += 1;
-      return askCount === 1 ? 'Start dictation. Annulla quello.' : 'Stop right there.';
-    },
+    ask: async () => currentTranscript,
     commandOf: async (txt) => (cmdMode === 'uncertain_undo'
       ? { command: 'undo', uncertain: true, text: txt }
       : { command: 'stop_dictation', uncertain: true }),
@@ -472,6 +467,7 @@ test('8. dictation_independent_stop: uncertain undo preserves literal text while
   assert.equal(unsayCalls, 0, 'Uncertain undo must never delete existing text');
   assert.equal(inserted.length, 1, 'Uncertain command must preserve literal dictated text');
 
+  currentTranscript = 'Stop right there.';
   cmdMode = 'stop_now';
   await agent.said(false);
   assert.equal(inserted.length, 1, 'Stop command must win before any new text insertion');
@@ -515,7 +511,7 @@ test('9. cross_job_unresolved_handoff: unresolved non-idempotent attempt blocks 
   const planned = [{ do: 'click', on: 1 }, { do: 'click', on: 1 }, { do: 'done' }, { do: 'click', on: 2 }, { do: 'done' }];
   const agent = new jobLoop.Agent({
     screen,
-    task: { ...jobTask, fixes: { ...jobTask.fixes, asks: false } },
+    task: { ...jobTask, fixes: { ...jobTask.fixes, asks: false, pairs: false, letters: false, sure: false, doneCheck: false, talk: false } },
     send: () => {},
     note: () => {},
     ask: async () => JSON.stringify(planned.shift() ?? { do: 'done' }),

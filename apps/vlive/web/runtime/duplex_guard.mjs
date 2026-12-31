@@ -55,14 +55,26 @@ export function stripDataUrlPrefix(raw = '') {
 }
 export function createDuplexResponseGuard({ maxCancelled = 256 } = {}) {
   const cap = Math.max(1, Number(maxCancelled) || 256);
-  const [cancelled, plans, seenCalls] = [new Set(), new Map(), new Set()];
-  let [activeId, sawTagged, untaggedOpen, epoch] = ['', false, false, 0];
+  const [cancelled, plans, seenCalls, controllers] = [new Set(), new Map(), new Set(), new Map()];
+  let [activeId, sawTagged, untaggedOpen, epoch, untaggedCtrl] = ['', false, false, 0, new AbortController()];
   const evict = (col, has) => { if (col.size >= cap && !has) col.delete(col.keys().next().value); };
-  function tombstone(rawId = activeId) {
-    const id = String(rawId ?? '');
+  function abortId(id) {
+    const ctrl = controllers.get(id);
+    if (ctrl) { ctrl.abort(); controllers.delete(id); }
+  }
+  function tombstone(rawId = undefined) {
+    const abortAll = rawId === undefined;
+    const id = String((abortAll ? activeId : rawId) ?? '');
     epoch += 1;
+    if (abortAll) {
+      for (const c of controllers.values()) c.abort();
+      controllers.clear();
+      untaggedCtrl.abort();
+      untaggedCtrl = new AbortController();
+    } else if (id) abortId(id);
+    else { untaggedCtrl.abort(); untaggedCtrl = new AbortController(); }
     if (id) { evict(cancelled, cancelled.has(id)); cancelled.add(id); }
-    if (!id || id === activeId) [activeId, untaggedOpen] = ['', false];
+    if (!id || id === activeId || abortAll) [activeId, untaggedOpen] = ['', false];
   }
   return {
     get activeResponseId() { return activeId; },
@@ -70,6 +82,14 @@ export function createDuplexResponseGuard({ maxCancelled = 256 } = {}) {
     tombstone,
     isTombstoned: (rawId = '') => Boolean(rawId && cancelled.has(String(rawId))),
     planFor: (rawId = '') => (rawId ? plans.get(String(rawId)) : undefined),
+    signalForResponse(rawId = '') {
+      const id = String(rawId ?? '');
+      if (!id) return untaggedCtrl.signal;
+      if (cancelled.has(id)) { const c = new AbortController(); c.abort(); return c.signal; }
+      let ctrl = controllers.get(id);
+      if (!ctrl) { evict(controllers, false); ctrl = new AbortController(); controllers.set(id, ctrl); }
+      return ctrl.signal;
+    },
     markCall(callId = '') {
       const key = String(callId ?? '');
       if (key && seenCalls.has(key)) return false;
@@ -78,14 +98,20 @@ export function createDuplexResponseGuard({ maxCancelled = 256 } = {}) {
     },
     adoptIfUninitialized(rawId = '') {
       const nextId = typeof rawId === 'string' ? rawId : '';
-      if (nextId && !sawTagged && !plans.size && !cancelled.has(nextId)) [activeId, sawTagged] = [nextId, true];
+      if (nextId && !sawTagged && !plans.size && !cancelled.has(nextId)) {
+        [activeId, sawTagged] = [nextId, true];
+        if (!controllers.has(nextId)) { evict(controllers, false); controllers.set(nextId, new AbortController()); }
+      }
     },
     openResponse(rawId = '', planId = true) {
       const nextId = typeof rawId === 'string' ? rawId : '';
       [sawTagged, untaggedOpen] = [sawTagged || Boolean(nextId), !nextId];
       if (activeId && nextId && nextId !== activeId) tombstone(activeId);
       activeId = nextId;
-      if (nextId) { evict(plans, plans.has(nextId)); plans.set(nextId, planId); }
+      if (nextId) {
+        evict(plans, plans.has(nextId)); plans.set(nextId, planId);
+        abortId(nextId); evict(controllers, false); controllers.set(nextId, new AbortController());
+      } else { untaggedCtrl = new AbortController(); }
       return nextId;
     },
     finishResponse(event = {}) {
@@ -105,8 +131,10 @@ export function createDuplexResponseGuard({ maxCancelled = 256 } = {}) {
       return cancelled.has(id) || (activeId ? id !== activeId : plans.size > 0 && !plans.has(id));
     },
     reset() {
-      [cancelled, plans, seenCalls].forEach((c) => c.clear());
-      [activeId, sawTagged, untaggedOpen, epoch] = ['', false, false, epoch + 1];
+      for (const c of controllers.values()) c.abort();
+      [cancelled, plans, seenCalls, controllers].forEach((c) => c.clear());
+      untaggedCtrl.abort();
+      [activeId, sawTagged, untaggedOpen, epoch, untaggedCtrl] = ['', false, false, epoch + 1, new AbortController()];
     },
   };
 }

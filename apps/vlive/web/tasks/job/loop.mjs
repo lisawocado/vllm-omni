@@ -6,15 +6,16 @@ import { createFramePayloadStore, latestReceiptsByAttempt, sanitizeObservationCo
 import { createReceiptRecord, LOST_ACK_MESSAGE, MAX_SESSION_JOBS, SCREENSHOT_TTL_OBSERVATIONS } from '../../lib/records.mjs';
 import { moments } from '../../models/index.mjs';
 import { Listening } from '../../runtime/listening.mjs';
+import { carryUnresolvedAttempts, ensureKernelGameplay } from './action_kernel.mjs';
 import { agreed, asWritten, listen, NO_ANSWER, writeDown } from './conversation.mjs';
 import { bindAgentPlanSource, bindStepPlanSource, boardOf, placedStep } from './drawing_session.mjs';
 import {
-  authorizeOperation, createExecutionGraph, createSessionHistoryView, finalizeJobVerification,
+  createExecutionGraph, createSessionHistoryView, finalizeJobVerification,
   reconcileBeforeRetry, recordScreenObservation, runAuthorizedStep, syncJobIntent,
 } from './execution_graph.mjs';
 import { remember } from './facts/index.mjs';
 import { entriesOn } from './facts/mail.mjs';
-import { createGameplayTracker, MAX_GAME_LEASE_STEPS } from './gameplay.mjs';
+import { MAX_GAME_LEASE_STEPS } from './gameplay.mjs';
 import { heldStep, isSame, normalizeCarefulStep, parseModelStep, STUCK } from './guard.mjs';
 import { buildAgentStanding, buildInWritingPrompt, buildPlannerRequest, safeStepWhy, textPart } from './loop_prompt.mjs';
 import { asSeen, namesOn } from './moment.mjs';
@@ -33,7 +34,7 @@ let jobSeq = 0;
 
 // Job state grouped into three distinct regions (intake, history/guards, careful/verification) so patches stay disjoint.
 const newJob = (typed, sound, episodicGraph = null, frameStore = null) => ({
-  jobId: `job_${++jobSeq}`, executionGraph: createExecutionGraph({ frameStore }), taskRevision: 1, currentIntent: null, latestObs: null, verification: null,
+  jobId: `job_${++jobSeq}`, executionGraph: createExecutionGraph({ frameStore }), taskRevision: 1, turnEpoch: 1, currentIntent: null, latestObs: null, verification: null,
   typed, sound, episodicGraph, ...asWritten(), changed: false, isLast: true, state: 'running', ending: '',
   stepsTaken: 0, midAside: false, lastTalk: '', gameplay: null, authoritySource: 'none',
   past: [], since: 0, seen: {}, met: new Set(), pairs: undefined, entries: new Set(),
@@ -63,26 +64,26 @@ export class Agent extends Listening {
     super.stop();
   }
 
+  #makeNextJob(typed, sound) {
+    this.#archiveJob(this.#job);
+    const next = newJob(typed, sound, this.#episodicGraph, this.#frameStore);
+    carryUnresolvedAttempts(this.#job?.executionGraph, next.executionGraph);
+    return (this.#job = next);
+  }
+
   #ensureGameplay(curJob) {
-    if (!curJob || !this.task?.fixes?.gamePlay) return null;
-    return (curJob.gameplay ??= createGameplayTracker({
-      fixes: this.task.fixes,
-      sampleSurface: () => (typeof this.screen?.sampleGameSurface === 'function' ? this.screen.sampleGameSurface() : Promise.resolve(null)),
-      authorizeStep: async (rawStep) => {
-        syncJobIntent(curJob);
-        const [norm, obs] = [normalizeActionStep(rawStep), curJob.latestObs ?? recordScreenObservation(curJob, this.screen, this.#pageEpoch, [], { gameSurfaceActive: true, gameplayStateSig: curJob.__gameplayStateSig || '', gameTempo: curJob.gameplay?.tempo || 'turn_based' })];
-        const prop = curJob.executionGraph.appendProposal({ turnId: `${curJob.jobId}:r${curJob.taskRevision}`, intentId: curJob.currentIntent?.intentId, sourceObsId: obs?.obsId, proposedStep: norm, said: told(norm, obs?.controls ?? [], this.task.fixes) });
-        return curJob.executionGraph.appendDecision(authorizeOperation({ proposal: prop, intent: curJob.currentIntent, observation: obs, graph: curJob.executionGraph, taskRevision: curJob.taskRevision, screen: this.screen }));
-      },
-      executeStep: (rawStep) => { const n = normalizeActionStep(rawStep); return this.#takeTracked(curJob, n, told(n, curJob.latestObs?.controls ?? [], this.task.fixes)); },
-    }));
+    return ensureKernelGameplay(curJob, { screen: this.screen, fixes: this.task?.fixes, getPageEpoch: () => this.#pageEpoch, takeTracked: (j, s, d) => this.#takeTracked(j, s, d), notKnownText: NOT_KNOWN });
   }
 
   async #handleDuplexToolCall(call) {
     if (!this.task?.fixes?.gamePlay) return { ok: false, status: 'refused', result: 'gamePlay is disabled' };
     const curJob = (this.#job ??= newJob('', [], this.#episodicGraph, this.#frameStore)), gp = this.#ensureGameplay(curJob);
-    const out = await gp.handleDuplexActCall(call);
-    return ((curJob.authoritySource = gp.authoritySource), out);
+    const prevCtx = curJob.__activeKernelCtx;
+    curJob.__activeKernelCtx = { source: 'duplex_act', turnEpoch: curJob.turnEpoch ?? 1, responseSignal: call?.signal ?? null };
+    try {
+      const out = await gp.handleDuplexActCall(call, { signal: call?.signal ?? null, releaseHeldInputs: () => this.screen?.releaseHeldInputs?.() });
+      return ((curJob.authoritySource = gp.authoritySource), out);
+    } finally { curJob.__activeKernelCtx = prevCtx; }
   }
 
   handle(event) { super.handle(event); if (this.task.fixes.prefetch && event.type === 'input_audio_buffer.speech_started') this.#startPrefetch(); }
@@ -150,7 +151,7 @@ export class Agent extends Listening {
       sessionHistory: this.#sessionHistory, note: (kind, fields) => this.note(kind, fields), put: (parts, signal) => this.#put(parts, signal),
       inWriting: (job) => this.#inWriting(job), asSeen, namesOn, clearSaid: () => (this.#said = null),
       work: (job, signal, opts) => this.#lease(job, signal, opts), start: (job, signal, words) => this.#start(job, signal, words),
-      replaceJob: (typed, sound) => (this.#archiveJob(this.#job), (this.#job = newJob(typed, sound, this.#episodicGraph, this.#frameStore))),
+      replaceJob: (typed, sound) => this.#makeNextJob(typed, sound),
     };
   }
   async #lease(job, signal, opts, end = '') {
@@ -161,19 +162,30 @@ export class Agent extends Listening {
 
   #begin(typed, sound, continued) {
     if (this.task?.fixes?.gamePlay && (this.isDuplexActActive || this.#job?.gameplay?.authoritySource === 'duplex_act')) {
+      this.newTurn();
+      const hadJob = Boolean(this.#job);
       const cur = (this.#job ??= newJob(typed, sound, this.#episodicGraph, this.#frameStore));
+      if (hadJob) {
+        cur.turnEpoch = (cur.turnEpoch ?? 1) + 1;
+        if (typed) Object.assign(cur, { typed, written: typed, asSaid: typed, turnIntent: null });
+        if (sound?.length) cur.sound = continued ? [...(cur.sound ?? []), ...sound] : [...sound];
+      }
+      syncJobIntent(cur);
       this.#ensureGameplay(cur)?.claimAuthority('duplex_act');
       return ((cur.authoritySource = 'duplex_act'), Promise.resolve(''));
     }
     const [signal, asked, isTalk] = [this.newTurn(), this.#job?.asks, this.task.fixes.talk && Boolean(this.#job)];
-    if (asked) asked.heard.push(...sound);
+    if (asked && sound?.length) {
+      if (Array.isArray(asked.heard) && Object.isExtensible(asked.heard)) asked.heard.push(...sound);
+      else this.#job.asks = Object.freeze({ ...asked, heard: Object.freeze([...(asked.heard ?? []), ...sound]) });
+    }
     if (isTalk) this.#hear(typed, sound, continued);
     else if (!asked) {
       if (continued && this.#job) this.#job.sound = [...this.#job.sound, ...sound];
-      else { this.#archiveJob(this.#job); this.#job = newJob(typed, sound, this.#episodicGraph, this.#frameStore); }
+      else this.#makeNextJob(typed, sound);
     }
     const job = this.#job;
-    if (job) { job.midAside = Boolean(this.task.fixes.midAside); job.episodicGraph ??= this.#episodicGraph; }
+    if (job) { job.turnEpoch = (job.turnEpoch ?? 0) + 1; job.midAside = Boolean(this.task.fixes.midAside); job.episodicGraph ??= this.#episodicGraph; }
     const ctx = isTalk ? { ...this.#ctx(), note: (k, f) => (k === 'talk' && job && (job.lastTalk = f?.text ?? ''), this.note(k, f)) } : null;
     return this.inTurn(signal, () => (isTalk ? listen(ctx, job, this.#said, signal) : this.#follow(job, typed, signal)));
   }
@@ -185,7 +197,7 @@ export class Agent extends Listening {
       if (signal.aborted) return '';
       before.asks = null;
       if (yes) return this.#lease(before, signal, { asked });
-      this.#archiveJob(before); job = this.#job = newJob(typed, typed ? [] : asked.heard, this.#episodicGraph, this.#frameStore);
+      job = this.#makeNextJob(typed, typed ? [] : asked.heard);
     }
     return this.#start(job, signal);
   }
@@ -245,8 +257,8 @@ export class Agent extends Listening {
     const obs = recordScreenObservation(job, this.screen, this.#pageEpoch, [], gpMeta);
     const controls = obs?.controls ?? sanitizeObservationControls(this.screen.controls ?? []);
     if (obs && job.executionGraph) {
-      for (const r of job.executionGraph.receipts()) {
-        if (r.status === 'unknown') reconcileBeforeRetry({ graph: job.executionGraph, operationId: r.operationId, freshObservation: obs });
+      for (const r of latestReceiptsByAttempt(job.executionGraph.receipts())) {
+        if (r.status === 'unknown') reconcileBeforeRetry({ graph: job.executionGraph, operationId: r.operationId, attemptId: r.attemptId, freshObservation: obs });
       }
       if (obs.gameSurfaceActive && obs.gameplayStateSig) {
         for (const r of latestReceiptsByAttempt(job.executionGraph.receipts())) {

@@ -1665,6 +1665,10 @@ globalThis.vlive ??= (() => {
       ...(lastStepMeta.changedControlIds.length ? { changedControlIds: [...lastStepMeta.changedControlIds] } : {}),
       ...(lastStepMeta.actedFormCleared ? { actedFormCleared: true } : {}),
       ...(lastStepMeta.asyncRequestCount > 0 ? { asyncRequestCount: lastStepMeta.asyncRequestCount } : {}),
+      ...(lastStepMeta.navigationOccurred ? { navigationOccurred: true } : {}),
+      ...(lastStepMeta.nonFragmentUrlChanged ? { nonFragmentUrlChanged: true } : {}),
+      ...(lastStepMeta.trustedOperationReceipt ? { trustedOperationReceipt: true } : {}),
+      ...(lastStepMeta.targetValueBound ? { targetValueBound: true } : {}),
       prose,
     };
   }
@@ -1715,10 +1719,13 @@ globalThis.vlive ??= (() => {
     };
     installVliveOutcomeHooks();
   }
+  const stripUrlFragment = (u) => { const s = String(u ?? ''); const h = s.indexOf('#'); return h >= 0 ? s.slice(0, h) : s; };
   function finalizeDomOutcome(prose, wasSnap, arg) {
-    const urlChanged = Boolean(wasSnap && wasSnap.address !== location.href);
+    const rawUrlChanged = Boolean(wasSnap && wasSnap.address !== location.href);
+    const nonFragmentUrlChanged = Boolean(wasSnap && stripUrlFragment(wasSnap.address) !== stripUrlFragment(location.href));
+    const urlChanged = arg?.submitCancelled ? nonFragmentUrlChanged : rawUrlChanged;
     const diff = lastDiff;
-    const domMutated = Boolean(diff?.domMutated || (prose !== 'nothing changed' && !urlChanged));
+    const domMutated = Boolean(diff?.domMutated || (prose !== 'nothing changed' && !rawUrlChanged));
     const mine = diff?.mineItem ?? null;
     const liveItem =
       (mine && listed.find((item) => idOf(item.element) === mine.id)) ||
@@ -1728,6 +1735,7 @@ globalThis.vlive ??= (() => {
     const options = (controlKind === 'dropdown' || controlKind === 'list') && liveItem?.element ? readOptionsOf(liveItem.element) : [];
     const stateDelta = {
       urlChanged,
+      nonFragmentUrlChanged,
       scrollChanged: Boolean(arg?.first),
       valueChanged: Boolean(diff?.valueChanged),
       domMutated,
@@ -1742,7 +1750,7 @@ globalThis.vlive ??= (() => {
     }
     if (urlChanged && !diff?.domMutated) return recordTypedOutcome({ status: 'ok', code: 'NAVIGATED', controlKind: 'page', options: [], stateDelta, prose });
     if (urlChanged || domMutated) return recordTypedOutcome({ status: 'ok', code: 'OK', controlKind, options, stateDelta, prose });
-    return recordTypedOutcome({ status: 'noop', code: 'NO_CHANGE', controlKind, options, stateDelta, prose });
+    return recordTypedOutcome({ status: 'noop', code: arg?.submitCancelled ? 'SUBMIT_CANCELLED' : 'NO_CHANGE', controlKind, options, stateDelta, prose });
   }
   function syncSnapshotResult(snap) {
     lastDiff = null;
@@ -1844,6 +1852,20 @@ globalThis.vlive ??= (() => {
         Number(arg?.asyncRequestCount) || 0,
         !isNew ? Math.max(0, countAsyncResources() - preResourceCount) : 0,
       );
+      const trustedOperationReceipt = Boolean(arg?.trustedOperationReceipt || document.querySelector?.('[data-vlive-operation-receipt]'));
+      const subVals = Array.isArray(arg?.submittedValues) ? arg.submittedValues : [];
+      let targetValueBound = Boolean(arg?.targetValueBound);
+      if (!targetValueBound && subVals.length > 0) {
+        if (isNew) {
+          for (const el of document.querySelectorAll?.('[data-vlive-operation-receipt], [role=status], [aria-live], output') ?? []) {
+            const txt = clean(el?.innerText ?? el?.textContent ?? '').toLowerCase();
+            if (txt && subVals.some((v) => txt.includes(String(v).toLowerCase()))) { targetValueBound = true; break; }
+          }
+        } else {
+          targetValueBound = mergedNotices.some((n) => n.inActedForm && n.kind !== 'error' && subVals.some((v) => n.text.toLowerCase().includes(String(v).toLowerCase())));
+        }
+      }
+      const nonFragmentUrlChanged = isNew || Boolean(wasSnap && stripUrlFragment(wasSnap.address) !== stripUrlFragment(location.href));
       if (isNew) {
         visualObserver?.disconnect?.();
         recordTypedOutcome({
@@ -1851,7 +1873,7 @@ globalThis.vlive ??= (() => {
           code: 'NAVIGATED',
           controlKind: 'page',
           options: [],
-          stateDelta: { ...emptyStateDelta(document.title || ''), urlChanged: true, scrollChanged: Boolean(arg?.first), domMutated: true, after: location.href || '' },
+          stateDelta: { ...emptyStateDelta(document.title || ''), urlChanged: true, nonFragmentUrlChanged: true, scrollChanged: Boolean(arg?.first), domMutated: true, after: location.href || '' },
           prose,
         });
       } else if (arg?.dy) {
@@ -1894,6 +1916,10 @@ globalThis.vlive ??= (() => {
         changedControlIds: lastDiff?.changedControlIds ?? [],
         actedFormCleared,
         asyncRequestCount,
+        navigationOccurred: isNew,
+        nonFragmentUrlChanged,
+        trustedOperationReceipt,
+        targetValueBound,
       };
       lastAttempt = null;
       return prose;

@@ -8,6 +8,7 @@ export const [MAX_GAME_LEASE_STEPS, MAX_GAME_STALL_STEPS, REALTIME_FRAME_TTL_MS]
 
 export function hasActiveGameSurface(controls = [], sample = null) {
   if (sample?.active === true) return true;
+  if (sample?.active === false) return false;
   return Array.isArray(controls) && controls.some((c) => {
     if (!c) return false;
     if (c.n === 0 && c.kind === 'page' && (c.primaryGameRect || (Array.isArray(c.gameHud) && c.gameHud.length))) return true;

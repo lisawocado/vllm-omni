@@ -2,35 +2,16 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import { attachStructuredOutcome, guardDragEndpoints } from './structured_io.mjs';
 
-// The website in the tab of the extension, for whole jobs (job.mjs). page_reader.js reads the page and page_user.js carries out
-// the steps, both inside the tab. Here is what has to be done from outside: the picture, and waiting for the next page.
-//
-// Chrome lets an extension into a tab only after a press on its toolbar button, and only as long as the tab stays on the same
-// website. Nothing here asks for more.
-// Some pages never end loading, because of a picture or a counter that doesn't answer. Chrome runs nothing in a page before its
-// text is there, so this is only for what comes after that, and only once for every page.
+// MV3 tab driver for browser jobs: page_reader.js reads the DOM, page_user.js dispatches input, and Website handles capture & navigation.
 import { extractLuma16x16, isUniformLuma } from '../../lib/luma.mjs';
 import { Mv3Tab, NOT_IN_FRONT } from '../../lib/mv3_tab.mjs';
 import { buildGameCdpPlan, clampHoldMs, createCaptureThrottle, createCdpInputTracker } from './game_input_cdp.mjs';
 
-const MOST_LOAD_MS = 5000;
-// A page that shows a message of its own, or is busy with itself, runs nothing for anybody. What is asked of it takes at most 5
-// seconds.
-const MOST_ANSWER_MS = 10000;
-// Then a step is out of date. A page that was busy doesn't carry it out any more, so nothing comes long after a stop.
-const STEP_LIMIT_MS = 500;
-const CAPTURE_MIN_GAP_MS = 556;
+const [MOST_LOAD_MS, MOST_ANSWER_MS, STEP_LIMIT_MS, CAPTURE_MIN_GAP_MS] = [5000, 10000, 500, 556];
 const NO_ANSWER = 'This page doesn’t answer. If it shows a message, close it. Then press Start to go on.';
 const ONLY_A_PERSON_REFUSAL = 'nothing was done: only the person types a password, a code or the number of a card';
-
-const isPersonalControl = (ctrl) =>
-  Boolean(ctrl && (ctrl.isPersonal === true || ctrl.personal === true || ctrl.kind === 'password field'));
-
-const originOf = (url) => {
-  const s = String(url ?? '');
-  if (!s.startsWith('http:') && !s.startsWith('https:')) return '';
-  try { return new URL(s).origin; } catch { return ''; }
-};
+const isPersonalControl = (ctrl) => Boolean(ctrl && (ctrl.isPersonal === true || ctrl.personal === true || ctrl.kind === 'password field'));
+const originOf = (url) => { const s = String(url ?? ''); if (!s.startsWith('http:') && !s.startsWith('https:')) return ''; try { return new URL(s).origin; } catch { return ''; } };
 
 function mergeDriverNotices(a = [], b = []) {
   const [out, seen] = [[], new Set()];
@@ -46,50 +27,65 @@ function buildDriverReceipt(prose = '', did = null, detail = null) {
   const low = String(prose ?? '').trim().toLowerCase();
   const notices = mergeDriverNotices(did?.notices, detail?.notices);
   const errNotice = notices.find((n) => n.kind === 'error') ?? null;
-  const inActedFormAckNotice = !errNotice && notices.some((n) => n.kind === 'ack' && n.inActedForm === true);
   const invalidCount = Math.max(Number(did?.invalidCount) || 0, Number(detail?.invalidCount) || 0);
-  const urlChanged = Boolean(detail?.stateDelta?.urlChanged || detail?.code === 'NAVIGATED');
+  const navigationOccurred = Boolean(detail?.navigationOccurred || detail?.code === 'NAVIGATED' && !did?.submitCancelled);
+  const nonFragmentUrlChanged = Boolean(detail?.nonFragmentUrlChanged ?? (detail?.stateDelta?.nonFragmentUrlChanged ?? detail?.stateDelta?.urlChanged));
+  const urlChanged = Boolean(nonFragmentUrlChanged || (!did?.submitCancelled && detail?.stateDelta?.urlChanged));
   const actedFormCleared = Boolean(detail?.actedFormCleared ?? detail?.formCleared ?? did?.actedFormCleared);
-  const asyncRequestCount = Math.max(Number(did?.asyncRequestCount) || 0, Number(detail?.asyncRequestCount) || 0);
-  const rawSubmitted = Boolean(did?.formSubmitted || detail?.formSubmitted);
+  const candidateRequests = Math.max(Number(did?.asyncRequestCount) || 0, Number(detail?.asyncRequestCount) || 0);
+  const formMethod = String(did?.formMethod ?? '').toLowerCase();
+  const isDialogForm = Boolean(did?.isDialogForm || formMethod === 'dialog');
+  const submitEventUncancelled = Boolean(did?.submitEventUncancelled ?? did?.formSubmitted);
+  const rawSubmitted = Boolean(!isDialogForm && (did?.formSubmitted || detail?.formSubmitted));
   const rawCancelled = Boolean(did?.submitCancelled || detail?.submitCancelled);
-  const submitAttempted = Boolean(did?.submitAttempted || detail?.submitAttempted || rawSubmitted || rawCancelled);
-  const asyncConfirmed = urlChanged || actedFormCleared || (asyncRequestCount > 0 && inActedFormAckNotice);
-  const formSubmitted = Boolean(invalidCount === 0 && !errNotice && (rawSubmitted || (submitAttempted && asyncConfirmed)));
+  const submitAttempted = Boolean(did?.submitAttempted || detail?.submitAttempted || rawSubmitted || rawCancelled || isDialogForm);
+  const validationBlockedDefault = Boolean(did?.validationBlockedDefault || (submitAttempted && !submitEventUncancelled && invalidCount > 0));
+  const preInputRefused = Boolean(did?.refused || detail?.status === 'refused' || low.startsWith('nothing was done') || low.startsWith('refused'));
+  const dispatchedToPage = Boolean(!preInputRefused && did?.dispatchedToPage !== false);
+  const possibleBackgroundWrite = Boolean(dispatchedToPage && (candidateRequests > 0 || (navigationOccurred && formMethod === 'post')));
+  const trustedOperationReceipt = Boolean(did?.trustedOperationReceipt || detail?.trustedOperationReceipt);
+  const targetValueBound = Boolean(did?.targetValueBound || detail?.targetValueBound);
+  const hasSubmittedVals = Array.isArray(did?.submittedValues) && did.submittedValues.length > 0;
+  const unverifiedPostNav = Boolean(submitAttempted && formMethod === 'post' && navigationOccurred && hasSubmittedVals && !trustedOperationReceipt && !targetValueBound);
+  const asyncConfirmed = !isDialogForm && !unverifiedPostNav && (trustedOperationReceipt || actedFormCleared || (nonFragmentUrlChanged && (!rawCancelled || formMethod !== 'post' || targetValueBound)) || (candidateRequests > 0 && targetValueBound));
+  const formSubmitted = Boolean(invalidCount === 0 && !errNotice && !isDialogForm && !unverifiedPostNav && (rawSubmitted || (submitAttempted && asyncConfirmed)));
   const submitCancelled = Boolean(submitAttempted && !formSubmitted && rawCancelled);
   const changedControlIds = Array.isArray(detail?.changedControlIds) ? [...detail.changedControlIds] : [];
-  const formMeta = { formSubmitted: false, submitCancelled, actedFormCleared, asyncRequestCount, invalidCount, notices, changedControlIds };
-  if (did?.refused || detail?.status === 'refused' || low.startsWith('nothing was done') || low.startsWith('refused')) {
-    const code = detail?.code && detail.code !== 'OK' && detail.code !== 'NO_CHANGE' ? detail.code : (did?.code || 'REFUSED');
-    return { status: 'refused', code, changed: false, targetChanged: false, ...formMeta };
+  const issuedInput = { dispatchedToPage, preInputRefused };
+  const browserPath = { submitAttempted, submitEventUncancelled, formMethod, isDialogForm, validationBlockedDefault, navigationOccurred, nonFragmentUrlChanged, possibleBackgroundWrite, candidateRequests };
+  const makeMeta = (targetStateChanged, isSub = false, isCan = submitCancelled) => ({
+    formSubmitted: isSub, submitCancelled: isCan, actedFormCleared, asyncRequestCount: candidateRequests, invalidCount, notices, changedControlIds,
+    issuedInput, browserPath, targetEffect: { trustedOperationReceipt, targetValueBound, actedFormCleared, targetStateChanged },
+  });
+  if (preInputRefused) {
+    const code = did?.code || (detail?.code && detail.code !== 'OK' && detail.code !== 'NO_CHANGE' ? detail.code : 'REFUSED');
+    return { status: 'refused', code, changed: false, targetChanged: false, ...makeMeta(false) };
   }
   if (invalidCount > 0 || errNotice || detail?.code === 'VALIDATION_ERROR') {
-    return { status: 'noop', code: 'VALIDATION_ERROR', changed: false, targetChanged: false, ...formMeta };
+    return { status: possibleBackgroundWrite ? 'unknown' : 'noop', code: 'VALIDATION_ERROR', changed: false, targetChanged: false, ...makeMeta(false) };
+  }
+  if (isDialogForm && possibleBackgroundWrite && !trustedOperationReceipt) {
+    return { status: 'unknown', code: 'UNVERIFIED_DIALOG_WRITE', changed: false, targetChanged: false, ...makeMeta(false) };
+  }
+  if (unverifiedPostNav) {
+    return { status: 'unknown', code: 'UNVERIFIED_POST_NAVIGATION', changed: false, targetChanged: false, ...makeMeta(false) };
   }
   if (submitAttempted && !formSubmitted) {
-    return { status: 'noop', code: 'NO_CHANGE', changed: false, targetChanged: false, ...formMeta };
+    if (possibleBackgroundWrite) return { status: 'unknown', code: 'UNVERIFIED_ASYNC_SUBMIT', changed: false, targetChanged: false, ...makeMeta(false) };
+    return { status: 'noop', code: submitCancelled ? 'SUBMIT_CANCELLED' : 'NO_CHANGE', changed: false, targetChanged: false, ...makeMeta(false) };
   }
   if (formSubmitted) {
-    return { status: 'ok', code: urlChanged ? 'NAVIGATED' : 'OK', changed: true, targetChanged: true, ...formMeta, formSubmitted: true, submitCancelled: false, invalidCount: 0 };
+    return { status: 'ok', code: urlChanged ? 'NAVIGATED' : 'OK', changed: true, targetChanged: true, ...makeMeta(true, true, false), invalidCount: 0 };
   }
   const status = detail?.status ?? (!low || low === 'nothing changed' || low.startsWith('nothing changed:') ? 'noop' : 'ok');
   const code = detail?.code ?? (status === 'ok' ? 'OK' : 'NO_CHANGE');
-  const changed = status === 'ok';
-  const d = detail?.stateDelta;
-  const targetChanged = Boolean(
-    changed && (d ? (d.valueChanged || d.urlChanged || d.scrollChanged || code === 'MODIFIER_SELECT_ALL' || d.appeared?.length || d.disappeared?.length || !did?.on || changedControlIds.includes(did.on)) : true),
-  );
-  return { status, code, changed, targetChanged, ...formMeta, submitCancelled: false };
+  const changed = status === 'ok', d = detail?.stateDelta;
+  const targetChanged = Boolean(changed && (d ? (d.valueChanged || urlChanged || d.scrollChanged || code === 'MODIFIER_SELECT_ALL' || d.appeared?.length || d.disappeared?.length || !did?.on || changedControlIds.includes(did.on)) : true));
+  return { status, code, changed, targetChanged, ...makeMeta(targetChanged, false, false) };
 }
 
 export class Website extends Mv3Tab {
-  #fixes = [];
-  #site = '';
-  #slow = '';
-  #captureThrottle;
-  #cdpTracker;
-  #decodeLuma;
-  #holdAbort = null;
+  #fixes = []; #site = ''; #slow = ''; #captureThrottle; #cdpTracker; #decodeLuma; #holdAbort = null;
 
   constructor(id, onEnd, options = {}) {
     super(id);
@@ -281,10 +277,17 @@ export class Website extends Mv3Tab {
       }
     }
     const cleanDid = {
-      page: did.page, first: did.first ?? '', on: did.on, dy: did.dy ?? 0, isSearch: Boolean(did.isSearch),
+      page: did.page, first: did.first ?? '', on: did.on, dy: did.dy ?? 0, isSearch: Boolean(did.isSearch), dispatchedToPage: did.dispatchedToPage !== false,
       ...(Array.isArray(did.notices) && did.notices.length ? { notices: did.notices } : {}),
       ...(Number(did.actedFormId) > 0 ? { actedFormId: Number(did.actedFormId) } : {}),
       ...(Number(did.asyncRequestCount) > 0 ? { asyncRequestCount: Number(did.asyncRequestCount) } : {}),
+      ...(did.formMethod ? { formMethod: did.formMethod } : {}),
+      ...(did.isDialogForm ? { isDialogForm: true } : {}),
+      ...(did.submitEventUncancelled ? { submitEventUncancelled: true } : {}),
+      ...(did.validationBlockedDefault ? { validationBlockedDefault: true } : {}),
+      ...(did.trustedOperationReceipt ? { trustedOperationReceipt: true } : {}),
+      ...(did.targetValueBound ? { targetValueBound: true } : {}),
+      ...(Array.isArray(did.submittedValues) && did.submittedValues.length ? { submittedValues: did.submittedValues } : {}),
       ...(did.submitAttempted ? { submitAttempted: true } : {}),
       ...(did.formSubmitted ? { formSubmitted: true } : {}),
       ...(did.submitCancelled ? { submitCancelled: true } : {}),
@@ -409,13 +412,10 @@ function inkAt(frame, stride, [px, py, pw, ph]) {
   const rows = Math.floor(frame.length / stride);
   const [x0, y0, x1, y1] = [Math.max(0, px), Math.max(0, py), Math.min(stride, px + pw), Math.min(rows, py + ph)];
   const counts = new Map();
-  let total = 0;
-  let maxCount = 0;
+  let [total, maxCount] = [0, 0];
   for (let row = y0; row < y1; row += 1) {
-    const base = row * stride;
-    for (let col = x0; col < x1; col += 1) {
-      const pixel = frame[base + col];
-      const next = (counts.get(pixel) ?? 0) + 1;
+    for (let col = x0, base = row * stride; col < x1; col += 1) {
+      const pixel = frame[base + col], next = (counts.get(pixel) ?? 0) + 1;
       counts.set(pixel, next);
       if (next > maxCount) maxCount = next;
       total += 1;

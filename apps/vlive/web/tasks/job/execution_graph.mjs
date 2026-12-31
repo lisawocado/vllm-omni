@@ -122,7 +122,9 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
     isQuestionConsumed: (qid) => Boolean(qid && consumedQuestionIds.has(String(qid))),
     consumeQuestionId: (qid) => { if (qid) consumedQuestionIds.add(String(qid)); },
     hasInheritedUnresolved: (tKey, sKey, isCom) => inheritedUnresolved.has(tKey) || inheritedUnresolved.has(sKey) || (isCom && inheritedUnresolved.has('__commit__')),
+    exportInheritedUnresolved: () => [...inheritedUnresolved],
     inheritUnresolvedFrom(prevGraph) {
+      for (const k of prevGraph?.exportInheritedUnresolved?.() ?? []) inheritedUnresolved.add(k);
       if (!prevGraph?.dispatches) return;
       for (const d of prevGraph.dispatches()) {
         const ev = prevGraph.deriveAttemptEvidence ? prevGraph.deriveAttemptEvidence(d.attemptId) : prevGraph.deriveOperationEvidence(d.operationId);
@@ -279,10 +281,12 @@ export function finalizeJobVerification(job, ending, endedText = '') {
   if (v.status === VERIFICATION_STATUS.CONFIRMED_FAILURE) return { ending: cleanMsg(ending && !ending.startsWith('Done, as far as I can see') && ending !== endedText ? ending : v.message, false), state: 'halted' };
   const cur = job.currentIntent, nonCommitGeneralDone = Boolean(cur?.goalKind === 'general' && !(cur?.constraints?.length) && !(cur?.requestedQuantity > 1) && !graph.decisions().some((d) => d.operation?.isCommit) && !graph.receipts().some((r) => r.notices?.length || r.status === 'unknown'));
   const explicitGoal = ['commit_send', 'state_value', 'staged_draft', 'delivery_check'].includes(cur?.goalKind) || (cur?.constraints?.length ?? 0) > 0;
-  const mustVerify = cur?.goalKind === 'delivery_check' || job.latestObs?.coverage === 'empty_loading' || job.latestObs?.coverage === 'access_denied' || (job.latestObs?.notices?.length ?? 0) > 0 || (graph.dispatches().length > 0 && !nonCommitGeneralDone) || (explicitGoal && String(ending).startsWith('Done, as far as I can see'));
+  const allChallengeDeferred = Boolean(job.saidDone && graph.receipts().length > 0 && latestReceiptsByAttempt(graph.receipts()).every((r) => r.code === 'HUMAN_CHALLENGE_DEFERRED'));
+  const refusedOnlyDone = v.status === VERIFICATION_STATUS.REFUSED && !allChallengeDeferred && String(ending).startsWith('Done, as far as I can see');
+  const mustVerify = refusedOnlyDone || cur?.goalKind === 'delivery_check' || job.latestObs?.coverage === 'empty_loading' || job.latestObs?.coverage === 'access_denied' || (job.latestObs?.notices?.length ?? 0) > 0 || (graph.dispatches().length > 0 && !nonCommitGeneralDone) || (explicitGoal && String(ending).startsWith('Done, as far as I can see'));
   if (job.state === 'done' && ending !== endedText && !job.waited && mustVerify && v.status !== VERIFICATION_STATUS.CONFIRMED_SUCCESS && v.status !== VERIFICATION_STATUS.ALREADY_SATISFIED) {
     const keepAnswer = !String(ending).startsWith('Done, as far as I can see') && cur?.goalKind !== 'delivery_check';
-    return { ending: cleanMsg(keepAnswer ? ending : v.message, false), state: graph.dispatches().length ? 'halted' : 'done' };
+    return { ending: cleanMsg(keepAnswer ? ending : v.message, false), state: (graph.dispatches().length || refusedOnlyDone) ? 'halted' : 'done' };
   }
   return { ending: cleanMsg(ending, job.state === 'done'), state: job.state === 'done' ? 'done' : 'halted' };
 }

@@ -28,22 +28,8 @@ import * as jobLoop from './loop.mjs';
 import { isCell } from './map/index.mjs';
 import { checkProgressLease, isWaitStep, pollLiveWatch, resetLiveWatch, scaleStepToPage } from './structured_io.mjs';
 
-const VIEW = { width: 640, height: 480 };
-// As large as the server makes a picture of 640 x 480 for a live session.
-const SHOWN = { width: 448, height: 336 };
-// A picture of a large page grows up to WIDEST of these steps, about a million points.
-const STEP = { width: 128, height: 96 };
-const WIDEST = 9;
-// A small page isn't blown up more than this.
-const MOST_SCALE = 3;
-// The side of a picture is a multiple of this for the model.
-const PATCH = 32;
-const TILE = 224;
-const CLOSE = 768;
-const EDGE = 0.18;
-// The longer side of a drawing that is looked at by itself. At this size the small model found 48 of 48 things, at a third 33.
-const DRAWING = 1024;
-const GREY = 'rgb(60, 64, 72)';
+const [VIEW, SHOWN, STEP] = [{ width: 640, height: 480 }, { width: 448, height: 336 }, { width: 128, height: 96 }];
+const [WIDEST, MOST_SCALE, PATCH, TILE, CLOSE, EDGE, DRAWING, GREY] = [9, 3, 32, 224, 768, 0.18, 1024, 'rgb(60, 64, 72)'];
 const call = (method, ...args) => globalThis.tabCall(method, ...args);
 
 function canvasOf({ width, height }, draw, type = 'image/png', quality) {
@@ -65,9 +51,9 @@ function lookOf(draw) {
 }
 
 export class JobScreen {
-  prompt = ''; layout = 0; docGeneration = 1; moving = false; message = '';
-  controls = []; cells = []; // The cells of the tables, which have no letter (job_map.mjs).
-  #image = null; #view = null; #isOpen = false; #fixes = null; #task = null; #docKey = '';
+  prompt = ''; layout = 0; docGeneration = 1; moving = false; message = ''; coverage = 'full';
+  controls = []; cells = []; notices = []; // The cells of the tables, which have no letter (job_map.mjs).
+  #image = null; #view = null; #isOpen = false; #fixes = null; #task = null; #docKey = ''; #takeChain = Promise.resolve();
 
   constructor({ onMoved = () => {}, fixes = null, task = null, envCaps = null } = {}) {
     Object.assign(this, { onMoved, task: task ?? job, ...(envCaps && { envCaps }) });
@@ -118,20 +104,28 @@ export class JobScreen {
   heard() { this.prompt = ''; }
 
   async look() {
-    const raw = await call('look');
-    const { picture, scale, part, controls } = raw;
-    if (raw?.docGeneration !== undefined && raw?.docGeneration !== null) this.docGeneration = Number(raw.docGeneration) || this.docGeneration;
+    const raw = (await call('look')) ?? {};
+    const { picture = '', scale, part, controls = [] } = raw;
+    if (raw.envInstanceId) this.envInstanceId = raw.envInstanceId;
+    if (raw.surfaceKey) this.surfaceKey = raw.surfaceKey;
+    if (raw.url) this.url = raw.url;
+    this.coverage = raw.coverage || (picture ? 'full' : 'empty_loading');
+    this.notices = Array.isArray(raw.notices) ? raw.notices : [];
+    if (raw.docGeneration !== undefined && raw.docGeneration !== null) this.docGeneration = Number(raw.docGeneration) || this.docGeneration;
     else {
-      const nextKey = String(raw?.url ?? raw?.page ?? controls?.find((c) => c?.n === 0 && c?.kind === 'page')?.url ?? '');
+      const nextKey = String(raw.url ?? raw.page ?? controls?.find((c) => c?.n === 0 && c?.kind === 'page')?.url ?? '');
       if (this.#docKey && nextKey && nextKey !== this.#docKey) this.docGeneration += 1;
       if (nextKey) this.#docKey = nextKey;
     }
     const oldImage = this.#image;
-    this.#image = await createImageBitmap(await (await fetch(picture)).blob());
+    this.#image = picture && typeof fetch === 'function' && typeof createImageBitmap === 'function'
+      ? await createImageBitmap(await (await fetch(picture)).blob()) : null;
     oldImage?.close?.();
-    const size = Math.min(VIEW.width / part.width, VIEW.height / part.height, MOST_SCALE);
-    this.#view = { part, scale, size, left: (VIEW.width - part.width * size) / 2, top: (VIEW.height - part.height * size) / 2 };
-    const things = controls.map((one) => ({ ...one, ...this.#shownAt(one) }));
+    const effPart = part?.width > 0 && part?.height > 0 ? part : { x: 0, y: 0, width: VIEW.width, height: VIEW.height };
+    const effScale = Number(scale) > 0 ? Number(scale) : 1;
+    const size = Math.min(VIEW.width / effPart.width, VIEW.height / effPart.height, MOST_SCALE);
+    this.#view = { part: effPart, scale: effScale, size, left: (VIEW.width - effPart.width * size) / 2, top: (VIEW.height - effPart.height * size) / 2 };
+    const things = (Array.isArray(controls) ? controls : []).map((one) => ({ ...one, ...this.#shownAt(one) }));
     this.controls = sanitizeObservationControls(things.filter((one) => !isCell(one)));
     this.cells = sanitizeObservationControls(things.filter(isCell));
     this.layout += 1;
@@ -145,24 +139,30 @@ export class JobScreen {
     return Object.fromEntries(Object.entries(place).map(([name, value]) => [name, Math.round(value)]));
   }
 
-  // Carries out one step. A step to a free place has its place in the view.
-  async take({ why, goal, spot, signal, ...step }) {
-    if (signal?.aborted) return { result: 'nothing was done: aborted', over: false };
-    const fx = this.#activeFixes, ops = this.supportedOps(fx);
-    const waitOk = isWaitStep(step) && (ops.includes('wait') || ops.includes('scroll'));
-    if (step.unsupported || (step.do !== 'dictate' && step.do !== 'unsay' && !waitOk && !ops.includes(step.do))) {
-      return { result: step.blockedReason || `nothing was done: ${step.do} is not supported here`, over: false };
-    }
-    if (isWaitStep(step)) {
-      if (step.liveWatch || fx?.liveWatch) {
-        return pollLiveWatch({ screen: this, beforeControls: [...this.controls, ...this.cells], readControls: async () => (await call('look'))?.controls ?? [], structuredIO: Boolean(fx?.structuredIO), delayMs: step.watchDelayMs });
+  // Carries out one step serially so concurrent calls never interleave focus or cursor state.
+  take(rawArg) {
+    const run = async () => {
+      const { why, goal, spot, signal, ...step } = rawArg ?? {};
+      if (signal?.aborted) return { result: 'nothing was done: aborted', over: false };
+      const fx = this.#activeFixes, ops = this.supportedOps(fx);
+      const waitOk = isWaitStep(step) && (ops.includes('wait') || ops.includes('scroll'));
+      if (step.unsupported || (step.do !== 'dictate' && step.do !== 'unsay' && !waitOk && !ops.includes(step.do))) {
+        return { result: step.blockedReason || `nothing was done: ${step.do} is not supported here`, over: false };
       }
-      return call('act', scaleStepToPage({ ...step, do: 'scroll', dy: step.dy ?? 0.1 }, this.#view));
-    }
-    resetLiveWatch(this);
-    const res = await call('act', scaleStepToPage(step, this.#view));
-    if (res?.outcome?.code === 'NAVIGATED' || res?.driverReceipt?.code === 'NAVIGATED' || (['navigate', 'back', 'forward'].includes(step.do) && !String(res?.result ?? '').startsWith('nothing'))) this.docGeneration += 1;
-    return res;
+      if (isWaitStep(step)) {
+        if (step.liveWatch || fx?.liveWatch) {
+          return pollLiveWatch({ screen: this, beforeControls: [...this.controls, ...this.cells], readControls: async () => (await call('look'))?.controls ?? [], structuredIO: Boolean(fx?.structuredIO), delayMs: step.watchDelayMs });
+        }
+        return call('act', scaleStepToPage({ ...step, do: 'scroll', dy: step.dy ?? 0.1 }, this.#view));
+      }
+      resetLiveWatch(this);
+      const res = await call('act', scaleStepToPage(step, this.#view));
+      if (res?.outcome?.code === 'NAVIGATED' || res?.driverReceipt?.code === 'NAVIGATED' || (['navigate', 'back', 'forward'].includes(step.do) && !String(res?.result ?? '').startsWith('nothing'))) this.docGeneration += 1;
+      return res;
+    };
+    const next = this.#takeChain.then(run, run);
+    this.#takeChain = next.catch(() => {});
+    return next;
   }
 
   checkProgressLease(curJob, controls = this.controls, stuckText, moreLeftFn) {
@@ -189,6 +189,7 @@ export class JobScreen {
 
   // The picture that the model gets with the list.
   shown() {
+    if (!this.#image || typeof document === 'undefined' || this.coverage === 'access_denied') return '';
     const dims = this.shownDimensions();
     if (this.#activeFixes.large && this.#view.size < 1) {
       return canvasOf(dims, (context) => { context.scale(dims.width / VIEW.width, dims.height / VIEW.height); this.draw(context); }, 'image/jpeg', 0.9);

@@ -78,7 +78,7 @@ export function invalidateJobApproval(job, reason = 'state_changed') {
   job.__psApproval = invalidated;
   if (job.asks && typeof job.asks === 'object') {
     if (job.asks.controls && typeof job.asks.controls === 'object') PENDING_CONFIRM_BY_CONTROLS.delete(job.asks.controls);
-    job.asks = { ...job.asks, approvalBinding: invalidated };
+    job.asks = Object.isFrozen(job.asks) ? Object.freeze({ ...job.asks, approvalBinding: invalidated }) : { ...job.asks, approvalBinding: invalidated };
   }
   return invalidated;
 }
@@ -302,11 +302,12 @@ function ensureJobAsksLatch(job, screen, state, agent = null) {
     get: () => currentAsks,
     set(val) {
       const prevAsks = currentAsks;
+      let nextVal = val;
       if (val && typeof val === 'object') {
         const latched = val.source !== undefined ? val.source : (job.__psPlanned?.source ?? readScreenPlanSource(screen));
         const askedScope = job.__psPlanned?.scope ?? readScreenScope(screen, job);
         if (latched !== null && latched !== undefined) {
-          val.source = latched;
+          if (val.source === undefined) nextVal = Object.isExtensible(val) ? ((val.source = latched), val) : Object.freeze({ ...val, source: latched });
           if (val.step && typeof val.step === 'object') STEP_SOURCE.set(val.step, latched);
         }
         if (val.step && typeof val.step === 'object' && askedScope) STEP_SCOPE.set(val.step, askedScope);
@@ -317,7 +318,7 @@ function ensureJobAsksLatch(job, screen, state, agent = null) {
         state.awaitingAsk = null;
         state.pendingInterrupt = Promise.resolve(interruptPlanSource(screen));
       }
-      currentAsks = val;
+      currentAsks = nextVal;
     },
   });
 }

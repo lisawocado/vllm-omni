@@ -310,7 +310,10 @@ test('3. native_200_saved_vs_unsaved: HTTP 200 navigation without save receipt r
   );
   await saved.panel.fill('#typing input', 'Submit order');
   await saved.panel.press('#typing input', 'Enter');
-  await saved.panel.waitForFunction(() => (document.querySelector('#status')?.textContent ?? '').includes('?'), null, { timeout: 15000 });
+  await saved.panel.waitForFunction(() => {
+    const s = document.querySelector('#status')?.textContent ?? '';
+    return s.includes('Say yes') || s.includes('?');
+  }, null, { timeout: 15000 });
   await saved.panel.fill('#typing input', 'Yes');
   await saved.panel.press('#typing input', 'Enter');
   await saved.panel.waitForFunction(() => (document.querySelector('#status')?.textContent ?? '').startsWith('Done'), null, { timeout: 15000 });

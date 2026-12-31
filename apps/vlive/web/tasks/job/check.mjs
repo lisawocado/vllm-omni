@@ -364,7 +364,7 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
       job.warnedCommitFor = jobKey;
       return { result: rep.notAskedCommit ? rep.notAskedCommit(u.control) : `not pressed: “${u.control.name || u.control.of || u.control.kind}” sends, pays, books or submits, and the job did not ask for that. If nothing else is left to do, say that the job is done` };
     }
-    return { ends: FINISHED, isDone: true };
+    return job.acted ? { ends: FINISHED, isDone: true } : (fixes.asks ? { asks: makeQuestion(u.control, false) } : { ends: rep.notAskedCommit ? rep.notAskedCommit(u.control) : 'not pressed', isDone: false });
   }
   const changedSince = job.past.slice(job.since ?? 0).some((p) => !p.held && !String(p.said ?? '').startsWith('scroll ') && !String(p.said ?? '').startsWith('wait') && !String(p.result ?? '').startsWith('nothing') && !String(p.result ?? '').startsWith('refused'));
   if (job.changed && job.changeFromAsk && !changedSince && u?.risk === 'irreversible_commit' && job.warnedPostChangeFor !== job.since) {
