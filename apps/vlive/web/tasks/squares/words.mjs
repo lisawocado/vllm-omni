@@ -26,6 +26,7 @@ export function correctedWish(heard, wish, last) {
 }
 
 export function otherWishes(heard, wish, { last, kind } = {}) {
+  if (kind === 'stop') return {};
   if (heard && typeof heard === 'object') {
     if (heard.denied === true || heard.refused === true) return {};
     if (heard.candidates && typeof heard.candidates === 'object') return { ...heard.candidates };

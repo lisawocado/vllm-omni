@@ -8,11 +8,12 @@ import { correctedWish, otherWishes } from './words.mjs';
 const POINTING = ['same_on_new_square', 'clicks_on_pointed_square'];
 
 // What the user wishes from structured pointing output. Pointing wishes apply only when the pointer is over a square.
-export function sortedWish({ heard, wish, colourNamed = false } = {}, { last, mouse, wordRule } = {}) {
+export function sortedWish({ heard, wish, colourNamed = false, ...more } = {}, { last, mouse, wordRule } = {}) {
   const heardText = typeof heard === 'object' ? String(heard?.text ?? '') : String(heard ?? '');
   if (!wish || !plain(heardText) || colourNamed === true) return null;
   if (!wordRule) return wish;
-  const corrected = correctedWish(heard, wish, last);
+  const envelope = heard && typeof heard === 'object' ? { ...more, ...heard } : (Object.keys(more).length ? { text: heardText, ...more } : heard);
+  const corrected = correctedWish(envelope, wish, last);
   return !mouse && POINTING.includes(corrected) && !POINTING.includes(wish) ? wish : corrected;
 }
 
@@ -34,7 +35,8 @@ const others = (heard, wish, clues) =>
 
 // Null unless an answer can change something.
 export function secondQuestion(model, heard, wish, clues) {
-  return Object.keys(others(heard, wish, clues)).length ? question(model, nicknamed(heard, clues)) : null;
+  const text = typeof heard === 'object' ? String(heard?.text ?? '') : String(heard ?? '');
+  return Object.keys(others(heard, wish, clues)).length ? question(model, nicknamed(text, clues)) : null;
 }
 
 export function secondWish(answer, heard, wish, clues) {

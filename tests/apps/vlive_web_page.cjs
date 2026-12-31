@@ -349,7 +349,10 @@ test('words that point count also when the model takes them for a remark, but "i
   const { page } = await open(t, {
     spoken: [[40, 60], [170, 190]],
     request: { kind: 'number', times: 1 },
-    sentence: { heard: 'Tap it, please.', wish: 'something_else' },
+    sentence: [
+      { heard: { text: 'Tap it, please.', correctedWish: 'clicks_on_pointed_square' }, wish: 'something_else' },
+      { heard: 'Tap it, please.', wish: 'something_else' },
+    ],
   });
   await page.getByText('Listening').waitFor();
   await page.mouse.move(...(await blueSquare(page)), { steps: 10 });
@@ -369,7 +372,7 @@ test('a nickname means the square under the mouse once the model has looked at t
       answers: 1,
       middleRow: true,
       request,
-      sentence: { heard: 'One click for this hedgehog.', wish: 'named_square' },
+      sentence: { heard: { text: 'One click for this hedgehog.', candidates: { this: 'clicks_on_pointed_square' } }, wish: 'named_square' },
       second,
     });
     await page.getByText('Listening').waitFor();
@@ -930,7 +933,7 @@ test('the page counts to the number the user asked for', { timeout: 30_000 }, as
   assert.equal(await log(page, 'clicked the blue square').count(), 3);
 });
 
-for (const [wish, question] of [['same_square_again', 'Waiting for you to speak'], ['not_sure', 'Do you want two more clicks on blue?']]) {
+for (const [wish, question] of [['same_square_again', 'Waiting for you to speak'], ['not_sure', 'Do you want 2 more clicks on blue?']]) {
   test(`"the same again" after two clicks ends after two, heard as ${wish}`, { timeout: 30_000 }, async (t) => {
     const { page, questions } = await open(t, {
       request: [{ kind: 'number', times: 2 }, { kind: 'unclear' }],
@@ -2748,13 +2751,13 @@ for (const [early, silence, chunks] of [[false, undefined, 54], [true, 300, 60]]
 }
 
 test('only the squares have the automatic pace, and it keeps the silence of the server', { timeout: 30_000 }, async (t) => {
-  const fake = await open(t, { answers: 1, pace: 'automatic', transcript: 'Click the' });
+  const fake = await open(t, { answers: 1, pace: 'automatic', transcript: 'Click the…' });
   const { page } = fake;
   const waits = async () => {
     await page.getByRole('button', { name: 'Stop' }).click();
     return (await savedTrace(page)).filter(({ kind }) => kind === 'gives_time').length;
   };
-  await page.getByText('waits, because “Click the” sounds unfinished').waitFor();
+  await page.getByText('waits, because “Click the…” sounds unfinished').waitFor();
   assert.deepEqual([await waits(), fake.session.turn_detection.silence_duration_ms], [1, undefined]);
   for (const task of ['form', 'computer']) {
     await page.getByLabel('Task').selectOption(task);
@@ -2769,8 +2772,8 @@ test('only the squares have the automatic pace, and it keeps the silence of the 
 });
 
 test('with the automatic pace a click waits after a sentence that breaks off', { timeout: 30_000 }, async (t) => {
-  const { page, hearings } = await open(t, { answers: 1, pace: 'automatic', transcript: 'Click the' });
-  await page.getByText('waits, because “Click the” sounds unfinished').waitFor();
+  const { page, hearings } = await open(t, { answers: 1, pace: 'automatic', transcript: 'Click the…' });
+  await page.getByText('waits, because “Click the…” sounds unfinished').waitFor();
   await page.waitForTimeout(1000);
   assert.equal(await log(page, 'Model clicked the blue square').count(), 0);
   await log(page, 'Model clicked the blue square').waitFor();
@@ -2788,7 +2791,7 @@ test('with the automatic pace a click does not wait after a whole sentence', { t
 });
 
 test('with the automatic pace a click that waits is dropped when the user goes on', { timeout: 30_000 }, async (t) => {
-  const { page, hearings } = await open(t, { answers: 2, pace: 'automatic', transcript: 'Click the', spoken: [[20, 40], [60, 80]] });
+  const { page, hearings } = await open(t, { answers: 2, pace: 'automatic', transcript: 'Click the…', spoken: [[20, 40], [60, 80]] });
   await page.getByText('click not applied, you were speaking').waitFor();
   await log(page, 'Model clicked the blue square').waitFor();
   assert.equal(hearings.length, 2);
