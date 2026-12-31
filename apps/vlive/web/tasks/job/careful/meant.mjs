@@ -304,10 +304,10 @@ export function cameInstead(step, controls, past, job = '') {
   if (!isRenamed(last.result, target.name) && controls.some(isLeft)) return undefined;
   const [old, now] = [wordsOf(before), wordsOf(target.name)];
   const isTurned = TAKES_BACK.test(target);
-  const isForm = old.length && old.length === now.length && old.every((w, i) => w === now[i] || (w.length > 3 && now[i].startsWith(w.slice(0, -1))));
+  const isInPlaceRename = isRenamed(last.result, target.name) && !hasUnicodeDigit(target.name) && !isLeadOnLabel(target.name);
   const other = old.findIndex((word, index) => word !== now[index]);
   const isPair = old.length >= 3 && old.length === now.length && other > 0 && !hasUnicodeDigit(old[other] + now[other]) && old.every((w, i) => i === other || w === now[i]);
-  if (!isTurned && !isForm && !isPair) return undefined;
+  if (!isTurned && !isInPlaceRename && !isPair) return undefined;
   const noHijack = isStateUndoActive(past);
   return { isTurned: noHijack ? false : isTurned, stateUndoHold: noHijack && isTurned, why: reply.cameInstead(target.name, before, isTurned) };
 }

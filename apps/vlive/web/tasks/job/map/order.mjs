@@ -293,11 +293,13 @@ export const inOrder = (things, what = '') =>
 
 function meantIn(kinds, job) {
   if (kinds.length < 2) return kinds;
+  const refUnits = jobRefsOf(job).map((r) => String(r.anchorLabel || r.hint || '').trim().toLowerCase()).filter(Boolean);
   const unit = typeof job === 'object' && job?.unitKind ? String(job.unitKind).toLowerCase() : '';
-  const byUnit = unit ? kinds.filter(({ label, all: [one] }) => label.toLowerCase() === unit || one.word === unit) : [];
+  const unitTargets = [...new Set([unit, ...refUnits].filter(Boolean))];
+  const byUnit = unitTargets.length ? kinds.filter(({ label, all: [one] }) => unitTargets.includes(label.toLowerCase()) || unitTargets.includes(one.word)) : [];
   if (byUnit.length) return byUnit;
   const [text, bareWords] = [jobTextOf(job), bare(jobTextOf(job)).split(' ')];
-  const said = kinds.filter(({ all: [one] }) => (hasUnspacedScript(one.word) && text.includes(one.word)) || (one.word && one.word.length > 1 && bareWords.some((w) => w === one.word || w === `${one.word}s` || `${w}s` === one.word)));
+  const said = kinds.filter(({ all: [one] }) => (hasUnspacedScript(one.word) && text.includes(one.word)) || (one.word && one.word.length > 1 && bareWords.some((w) => w === one.word)));
   return said.length ? said : kinds;
 }
 

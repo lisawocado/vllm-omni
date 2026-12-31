@@ -143,7 +143,10 @@ function amounts(about) {
   const some = all.filter(({ amount }) => amount);
   const total = all.reduce((sum, { amount }) => sum + amount, 0);
   const wrong = further ? withoutPicture(about, some) : null;
-  const facts = [{ text: tell.numbersNow(some, some.length < all.length, total, wrong?.text ?? '', ''), differs: Boolean(wrong?.isSure) }];
+  const reqQty = Number((typeof job === 'object' ? (job?.turnIntent?.requested_quantity ?? job?.requestedQuantity) : 0) || 0);
+  const validCount = wrong ? wrong.counts : total;
+  const askSuffix = Number.isInteger(reqQty) && reqQty > 0 ? tell.asksFor(reqQty, validCount) : '';
+  const facts = [{ text: tell.numbersNow(some, some.length < all.length, total, wrong?.text ?? '', askSuffix), differs: Boolean(wrong?.isSure || (reqQty > 0 && validCount !== reqQty)) }];
   const named = namedWordForWord(job, all.map(({ name }) => name));
   if (!named.length) return facts;
   const plusOf = (dish) => ref(things.find(({ name, of }) => name === '+' && of === dish));
@@ -329,7 +332,8 @@ function constraintFacts({ controls, constraints, ref }) {
 export function factsOf({ job, controls, constraints = null, seen = {}, past = [], pairs = null, more = false, further = false, relational = false, ref = letterOf, sessionHistory = null, scope = null, surfaceId = undefined, turnIntent = null }) {
   const things = wholePage(controls);
   const at = (one) => [one.name, ref(one)];
-  const about = { job, controls, things, seen, past, pairs, more, further, ref, at, sessionHistory, scope, surfaceId };
+  const effJob = turnIntent && typeof job !== 'object' ? { written: job, turnIntent } : job;
+  const about = { job: effJob, controls, things, seen, past, pairs, more, further, ref, at, sessionHistory, scope, surfaceId };
   if (relational) recordRelationalStep(past, controls, job);
   const checks = [boxes, marks, amounts, dates, results, spellings, ...(further ? [moreOf] : []), oddOrEven, ...(more ? [offers, extremes, nthWord] : []), drawings];
   const facts = [...checks.flatMap((check) => check(about)), ...constraintFacts({ controls: things, constraints, ref })];

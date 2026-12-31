@@ -61,7 +61,15 @@ test('1. zero_wordlist_observation_store_game_keys_and_pan_secret_classification
   assert.equal(obsStore.isPanOrMaskedSecret('13900456789'), false);
   assert.equal(obsStore.isPanOrMaskedSecret('••••••'), true);
   assert.equal(obsStore.isPanOrMaskedSecret('**** 4242'), true);
+  assert.equal(obsStore.isPanOrMaskedSecret('Card: 4111-1111-1111-1111'), true);
+  assert.equal(obsStore.isPanOrMaskedSecret('Visa 4532 0151 1283 0366'), true);
+  assert.equal(obsStore.isPanOrMaskedSecret('4532 0151 1283 0366 (Visa)'), true);
+  assert.equal(obsStore.isPanOrMaskedSecret('chosen: 4111-1111-1111-1111; options: 4111-1111-1111-1111, Add card'), true);
+  assert.equal(obsStore.isPanOrMaskedSecret('chosen: **** 1234; options: **** 1234, Add card'), true);
+  assert.equal(obsStore.isPanOrMaskedSecret('12345678-1234-1234-a123-123456789012'), false);
   assert.equal(obsStore.isPanOrMaskedSecret('normal note'), false);
+  assert.deepEqual(obsStore.sanitizeGameHud(['SCORE 100', 'Card: 4111-1111-1111-1111', 'Visa 4532 0151 1283 0366']), ['SCORE 100']);
+  assert.equal(obsStore.sanitizeObservationControls([{ n: 1, kind: 'dropdown', name: 'Saved card', now: 'chosen: 4111-1111-1111-1111; options: 4111-1111-1111-1111, Add card' }])[0].redacted, true);
 
   assert.equal(obsStore.isSensitiveControl({ kind: 'text field', isPersonal: true, name: 'Field' }), true);
   assert.equal(obsStore.isSensitiveControl({ kind: 'password', name: 'Any' }), true);
@@ -327,6 +335,29 @@ test('5. execution_graph_explicit_id_twin_ambiguity_and_verdict_contracts', asyn
     twinGraph.appendReceipt({ attemptId: r.dispatch.attemptId, operationId: r.decision.operationId, status: 'ok' });
   }
   assert.equal(graphMod.verifyGoal({ intent: twinInt, graph: twinGraph, latestObs: twinObs }).status, VERIFICATION_STATUS.UNKNOWN);
+
+  // #1028 + #1029: no suffix-stemming minimal-pair false match ("red" vs "Sacred"), negated twin exclusion ("not the blue mug"), and unspaced CJK twin parity ("添加2个红杯子").
+  const runTwinCase = (controls, intentSpec, clicks) => {
+    const g = graphMod.createExecutionGraph(), obs = g.appendObservation({ controls }), it = g.appendIntent({ turnId: 't_tw', quantitySource: 'explicit_structured', ...intentSpec });
+    for (const on of clicks) {
+      const p = g.appendProposal({ turnId: 't_tw', intentId: it.intentId, sourceObsId: obs.obsId, proposedStep: { do: 'click', on } });
+      const r = g.authorizeAndReserveDispatch({ proposal: p, intent: it, observation: obs });
+      if (r.dispatch) g.appendReceipt({ attemptId: r.dispatch.attemptId, operationId: r.decision.operationId, status: 'ok' });
+    }
+    return graphMod.verifyGoal({ intent: it, graph: g, latestObs: obs }).status;
+  };
+  const sacredCtrls = [{ n: 1, id: 'r', kind: 'button', name: 'Add', of: 'Red mug' }, { n: 2, id: 's', kind: 'button', name: 'Add', of: 'Sacred mug' }];
+  assert.equal(runTwinCase(sacredCtrls, { rawUtterance: 'Add 2 red mugs', requestedQuantity: 2 }, [2, 2]), VERIFICATION_STATUS.UNKNOWN);
+  assert.equal(runTwinCase(sacredCtrls, { rawUtterance: 'Add 2 red mugs', requestedQuantity: 2 }, [1, 1]), VERIFICATION_STATUS.CONFIRMED_SUCCESS);
+
+  const negCtrls = [{ n: 1, id: 'r', kind: 'button', name: 'Add', of: 'Red mug' }, { n: 2, id: 'b', kind: 'button', name: 'Add', of: 'Blue mug' }];
+  const negSpec = { rawUtterance: 'Add 2 red mugs, not the blue mug', requestedQuantity: 2, constraints: [{ id: 'c_no_b', operator: 'eq', field: 'Blue mug', value: 'excluded', negated: true }] };
+  assert.equal(runTwinCase(negCtrls, negSpec, [1, 1]), VERIFICATION_STATUS.CONFIRMED_SUCCESS);
+  assert.equal(runTwinCase(negCtrls, negSpec, [1, 2]), VERIFICATION_STATUS.UNKNOWN);
+
+  const cjkCtrls = [{ n: 1, id: 'r', kind: 'button', name: '添加', of: '红杯子' }, { n: 2, id: 'b', kind: 'button', name: '添加', of: '蓝杯子' }];
+  assert.equal(runTwinCase(cjkCtrls, { rawUtterance: '添加2个红杯子', language: 'zh', requestedQuantity: 2 }, [1, 1]), VERIFICATION_STATUS.CONFIRMED_SUCCESS);
+  assert.equal(runTwinCase(cjkCtrls, { rawUtterance: '添加2个红杯子', language: 'zh', requestedQuantity: 2 }, [2, 2]), VERIFICATION_STATUS.UNKNOWN);
 
   // Scoped unresolved commit, priorApproval c_no_commit exemption, staged_draft, distinct commits, sensitive_control disclosure, delivery_check, N3, and formatUserOutcomeMessage.
   const ac = new AbortController();

@@ -78,10 +78,15 @@ export function counted({ job, things, ref }) {
 }
 
 export function wordsOf(job) {
-  if (job && typeof job === 'object' && Array.isArray(job.similarWords)) {
-    return job.similarWords.map((w) => String(w).trim()).filter(Boolean);
-  }
-  return null;
+  if (!job || typeof job !== 'object') return null;
+  const raw = Array.isArray(job.similarWords)
+    ? job.similarWords
+    : Array.isArray(job.turnIntent?.similarWords)
+      ? job.turnIntent.similarWords
+      : job.turnIntent?.goal_kind === 'similar_words' && Array.isArray(job.turnIntent?.requirements)
+        ? job.turnIntent.requirements
+        : null;
+  return raw ? raw.map((w) => String(w).trim()).filter(Boolean) : null;
 }
 
 export function listedWords(job, on) {

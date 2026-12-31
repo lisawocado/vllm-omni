@@ -83,23 +83,31 @@ export function isPanOrMaskedSecret(raw) {
       let [j, d] = [i, 0];
       while (j < s.length && (s[j] === ' ' || s[j] === '-')) j += 1;
       while (j < s.length && isAsciiDigit(s[j])) { d += 1; j += 1; }
-      if (d >= 2 && d <= 4 && !isAsciiDigit(s[j] ?? '')) return true;
+      if (d >= 2 && d <= 4 && !isAsciiAlnum(s[j] ?? '')) return true;
     }
   }
-  let digits = '';
   for (let i = 0; i < s.length; i += 1) {
-    if (s[i] === ' ' || s[i] === '-') continue;
-    if (!isAsciiDigit(s[i])) { digits = ''; break; }
-    digits += s[i];
+    const prev = s[i - 1] ?? '';
+    if (!isAsciiDigit(s[i]) || isAsciiAlnum(prev) || (prev === '-' && isAsciiAlnum(s[i - 2] ?? ''))) continue;
+    let [digits, j] = [s[i], i + 1];
+    while (j < s.length) {
+      if (isAsciiDigit(s[j])) { digits += s[j]; j += 1; }
+      else if ((s[j] === ' ' || s[j] === '-') && isAsciiDigit(s[j + 1] ?? '')) { digits += s[j + 1]; j += 2; }
+      else break;
+    }
+    i = j - 1;
+    const next = s[j] ?? '';
+    if (isAsciiAlnum(next) || (next === '-' && isAsciiAlnum(s[j + 1] ?? ''))) continue;
+    if (digits.length < 13 || digits.length > 19 || [...digits].every((d) => d === digits[0])) continue;
+    let [sum, alt] = [0, false];
+    for (let k = digits.length - 1; k >= 0; k -= 1) {
+      let n = digits.charCodeAt(k) - 48;
+      if (alt && (n *= 2) > 9) n -= 9;
+      [sum, alt] = [sum + n, !alt];
+    }
+    if (sum % 10 === 0) return true;
   }
-  if (digits.length < 13 || digits.length > 19 || [...digits].every((d) => d === digits[0])) return false;
-  let [sum, alt] = [0, false];
-  for (let i = digits.length - 1; i >= 0; i -= 1) {
-    let n = digits.charCodeAt(i) - 48;
-    if (alt && (n *= 2) > 9) n -= 9;
-    [sum, alt] = [sum + n, !alt];
-  }
-  return sum % 10 === 0;
+  return false;
 }
 
 export function isSensitiveControl(ctrl) {

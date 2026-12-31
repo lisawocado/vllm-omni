@@ -29,29 +29,35 @@ function leadingEntity(entryName) {
 function matchedEntryAuthors(job, entryNames) {
   const refs = job && typeof job === 'object' ? (job.turnIntent?.references ?? job.references ?? []) : [];
   const refHints = refs.map((r) => String(r?.anchorLabel ?? r?.hint ?? '').trim()).filter(Boolean);
+  if (refHints.length) return [...new Set(refHints)];
   const jobStr = jobTextOf(job);
   const jobBare = ` ${bare(jobStr)} `;
   const authors = [];
   for (const entryName of entryNames) {
     const lead = leadingEntity(entryName);
     if (!lead) continue;
-    const hitByRef = refHints.some((h) => beginsWith(entryName, h) || bare(h) === bare(lead));
-    const hitInText = jobStr.includes(lead) || (bare(lead).length >= 2 && jobBare.includes(` ${bare(lead)} `));
-    if (hitByRef || hitInText) authors.push(lead);
+    const hit = refHints.length
+      ? refHints.some((h) => beginsWith(entryName, h) || bare(h) === bare(lead))
+      : (jobStr.includes(lead) || (bare(lead).length >= 2 && jobBare.includes(` ${bare(lead)} `)));
+    if (hit) authors.push(lead);
   }
   return [...new Set(authors)];
 }
 
 function structuredMailMode(job) {
   if (job && typeof job === 'object') {
+    if (job.mailMode === 'none') return '';
     if (job.mailMode === 'reply' || job.mailMode === 'forward') return job.mailMode;
     const gk = String(job.turnIntent?.goal_kind ?? '');
     if (gk === 'reply') return 'reply';
+    if (gk && gk !== 'forward') return '';
   }
   return 'forward';
 }
 
 export function closedEntry({ job, controls, ref = letterOf }) {
+  const mode = structuredMailMode(job);
+  if (!mode) return [];
   const things = wholePage(controls);
   if (things.some((c) => c.n && isFieldKind(c.kind) && !c.of)) return [];
   const entries = entriesOn(things);
@@ -60,7 +66,7 @@ export function closedEntry({ job, controls, ref = letterOf }) {
   const matched = entries.filter(({ name }) => authors.some((author) => beginsWith(name, author)));
   if (matched.length !== 1) return [];
   const [entry] = matched;
-  return [tell.isClosedEntry(structuredMailMode(job), [entry.name, ref(entry)])];
+  return [tell.isClosedEntry(mode, [entry.name, ref(entry)])];
 }
 
 function stepDidRefuse(step) {
@@ -105,10 +111,13 @@ export function addressOf({ controls, past = [], press }) {
   const fields = wholePage(controls).filter((c) => isFieldKind(c.kind));
   const field = fields.find(isRecipientField);
   if (!field) return null;
-  const typed = past.flatMap((step) => {
+  const typed = [];
+  for (const step of past) {
     const pair = typedPairIn(step);
-    return pair && pair.into === field.name ? [pair.text] : [];
-  });
+    const clicked = pair ? '' : clickedIn(step);
+    if (pair && pair.into === field.name) typed.push(pair.text);
+    else if (typed.length && clicked && !beginsWith(clicked, typed.at(-1))) typed.length = 0;
+  }
   return { name: field.name, whom: contentOf(field) || [...new Set(typed.slice(typed.lastIndexOf('') + 1))].join(', ') };
 }
 
@@ -131,7 +140,7 @@ export function wrongMail({ job, controls, past = [], entries, press }) {
     mode === 'forward' &&
     authors.length === 1 &&
     (bare(authors[0]) === bare(whom) || beginsWith(whom, authors[0])) &&
-    entryList.some((e) => beginsWith(e, whom));
+    entryList.some((e) => beginsWith(e, authors[0]));
   if (whomIsOnlyMatchedSender) return [tell.goesBack(name, whom)];
   const isMeant = (entry) => authors.some((author) => beginsWith(entry, author));
   const opened = past.map(clickedIn).findLast((one) => entries?.has?.(one));

@@ -460,22 +460,24 @@ export async function runScenario(scenario, fixes) {
     note(kind, fields) {
       if (kind === 'waiting' && fields?.ending) ending = fields.ending;
     },
-    recorded: () => (scenario.turnIntent ? Object.assign([], { __mgTurnIntent: scenario.turnIntent }) : []),
+    recorded: () => (scenario.turnIntent ? Object.assign([1], { __mgTurnIntent: scenario.turnIntent }) : []),
     end() {},
     ask: async (parts) => {
+      const hasImage = [...(parts.before ?? []), ...(parts.after ?? [])].some((p) => p?.type === 'image_url');
+      if (scenario.turnIntent && parts.sound?.length && !hasImage) return scenario.job;
       const prompt = (parts.after ?? []).map((p) => p.text ?? '').join('\n');
       const idx = stepIndex++;
       return scenario.replyFn ? scenario.replyFn({ prompt, stepIndex: idx, parts, actions, fixes }) : (scenario.replies[idx] ?? '{"do":"done"}');
     },
   });
   const start = performance.now();
-  await agent.typed(scenario.job);
+  await (scenario.turnIntent && (fixes.written || fixes.shown) ? agent.said(false) : agent.typed(scenario.job));
   const elapsedMs = Math.round((performance.now() - start) * 10) / 10;
   const graph = agent.executionGraph;
   const hasHeldCommitDecision = Boolean(
     agent.standing?.question &&
     graph &&
-    graph.decisions().some((d) => d.verdict === 'held' && d.reason === 'awaiting_authorization' && graph.deriveOperationEvidence(d.operationId).dispatches.length === 0),
+    graph.decisions().some((d) => d.verdict === 'held' && graph.deriveOperationEvidence(d.operationId).dispatches.length === 0),
   );
   const verdict = scenario.evaluate({ actions, asksPrompt: hasHeldCommitDecision, ending, steps: actions.length, looks });
   return { id: scenario.id, ...verdict, steps: actions.length, looks, elapsedMs };

@@ -79,9 +79,11 @@ export function wayTo(page, { things, ref }) {
 
 const wasOpen = (past, name) =>
   isClicked(past, name) ||
-  past.some(({ outcome }) => outcome?.toggledName === name);
+  past.some(({ outcome }) => outcome?.toggledName === name) ||
+  past.some((step) => didChange(step) && String(step.result ?? '').includes(`"${name}"`) && normalizeTokens(step.result ?? '').join('_').includes('is_no_longer_marked'));
 
 export function inTheseLetters({ job, ref, at }, words, like) {
+  if (job && typeof job === 'object' && job.turnIntent?.goal_kind === 'search') return '';
   const jobStr = jobTextOf(job);
   const hasRef = Boolean(
     jobStr.includes(quoted(words)) ||
@@ -114,6 +116,7 @@ function notOpened({ job, controls, things, past, at }) {
   const tabs = usable.filter(({ kind, name, place }) => kind === 'link' && isAsciiDigits(name) && !place);
   const others = tabs.some(isMarked) ? tabs.filter((tab) => !isMarked(tab)) : [];
   const shut = [...sections, ...others].filter(({ name }) => !wasOpen(past, name));
+  if (shut.some((s) => candidates.includes(s.name))) return [];
   return shut.length ? [{ text: tell.notOpenedYet(wanted, shut.map(at)) }] : [];
 }
 
@@ -125,12 +128,16 @@ function pictureOf({ job, things }) {
     (job.turnIntent?.constraints ?? job.constraints ?? []).some((c) => c?.negated === true),
   );
   if (negated) return null;
+  const allDishes = [...new Set(things.filter(({ name: s, of }) => s === '+' && of).map(({ of }) => of))];
+  if (namedWordForWord(jobStr, allDishes).length) return null;
   const named = namedWordForWord(
     jobStr,
     pictures.filter(({ name, of }) => !holds(of, name)).map(({ name }) => name),
   );
   if (named.length !== 1) return null;
   const [name] = named;
+  const [lowJob, lowName] = [jobStr.toLowerCase(), name.toLowerCase()];
+  if (lowJob.includes(`${lowName}-`) || lowJob.includes(`-${lowName}`)) return null;
   return { name, at: [...new Set(pictures.filter((one) => one.name === name).map(({ of }) => of))] };
 }
 
@@ -158,7 +165,27 @@ export function withoutPicture(about, some) {
   return { text, counts, isSure: again.length > 0 };
 }
 
-export const moreOf = (about) => [notOpened, pictures].flatMap((check) => check(about));
+function howOften({ job, things, ref }) {
+  const target = job && typeof job === 'object' ? String(job.countTarget ?? '').trim() : '';
+  if (!target) return [];
+  const exact = things.filter(({ name }) => bare(name) === bare(target));
+  const partial = things.filter(({ name }) => bare(name) !== bare(target) && holds(name, target));
+  if (exact.length < 2 || partial.length > 0) return [];
+  const numFields = job.compareField === false ? [] : things.filter(({ n, kind }) => n && kind === 'number field');
+  const f = numFields.length === 1 && numFields[0].value ? { kind: numFields[0].kind, letter: ref(numFields[0]), value: numFields[0].value } : null;
+  return [{ text: tell.isThereTimes(target, exact.length, f), differs: Boolean(f && Number(f.value) !== exact.length) }];
+}
+
+function unaskedModal({ job, things, at }) {
+  const isModal = Boolean((job && typeof job === 'object' && job.unaskedDialog === true) || things.some((c) => c?.isUnaskedDialog === true));
+  if (!isModal) return [];
+  const qCtrl = things.find((c) => c.kind === 'text' && [...String(c.name ?? '')].some((ch) => ch === '?' || ch === '？' || ch === '؟'));
+  const btns = things.filter((c) => c.n && c.kind === 'button');
+  if (!qCtrl || btns.length !== 2) return [];
+  return [{ text: tell.asksUnasked(qCtrl.name, at(btns[0]), at(btns[1])) }];
+}
+
+export const moreOf = (about) => [notOpened, pictures, howOften, unaskedModal].flatMap((check) => check(about));
 
 function leadingPersonOfEntry(entryName) {
   const s = String(entryName ?? '').trim();
@@ -167,12 +194,15 @@ function leadingPersonOfEntry(entryName) {
 }
 
 export function twoPeople({ job, things }) {
+  if (job && typeof job === 'object' && job.twoPeopleCheck === false) return [];
+  const refs = job && typeof job === 'object' ? (job.turnIntent?.references ?? job.references ?? []) : [];
   const jobStr = jobTextOf(job);
   if (!jobStr) return [];
   const owners = new Set(things.map(({ of }) => of));
   const entries = things.filter(({ n, name }) => n && name && owners.has(name)).map(({ name }) => name);
   if (entries.length < 2) return [];
-  const people = [...new Set(entries.map(leadingPersonOfEntry).filter((p) => p.length >= 2))];
+  const isAsciiLetters = (s) => [...s].every((c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+  const people = [...new Set(entries.map(leadingPersonOfEntry).filter((p) => p.length >= 3 || (p.length >= 2 && !isAsciiLetters(p))))];
   const hits = [];
   for (const person of people) {
     const idx = jobStr.indexOf(person);
@@ -182,6 +212,7 @@ export function twoPeople({ job, things }) {
   for (let i = 0; i + 1 < hits.length; i += 1) {
     const [first, second] = [hits[i], hits[i + 1]];
     if (first.person === second.person) continue;
+    if (refs.length >= 2 && refs.some((r) => bare(r?.anchorLabel ?? '') === bare(first.person)) && refs.some((r) => bare(r?.anchorLabel ?? '') === bare(second.person))) continue;
     const gap = jobStr.slice(first.end, second.idx);
     if (gap !== ' ') continue;
     if (entries.some((entry) => holds(entry, first.person) && holds(entry, second.person))) continue;
