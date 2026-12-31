@@ -3,27 +3,11 @@
 
 import { classifyKeyAuthority } from '../../lib/game_keys.mjs';
 import { findControlStrictIdFirst } from '../../lib/identity_scope.mjs';
-import {
-  createFramePayloadStore, createOperationIdRegistry, hasDeliveryProof, hasExistingControlDelta,
-  hasPositiveCommitEffect, isCommitControl, isPanOrMaskedSecret, isSensitiveControl, latestReceiptsByAttempt,
-} from '../../lib/observation_store.mjs';
-import {
-  classifyOutcomeReceipt, createDecisionRecord, createDispatchRecord, createIntentRecord,
-  createObservationRecord, createProposalRecord, createReceiptRecord, createSessionHistoryView,
-  getGraphHooks, isTransportDropError, LOST_ACK_MESSAGE, reconcileBeforeRetry,
-  resolveTargetCandidates, SCREENSHOT_TTL_OBSERVATIONS, VERIFICATION_STATUS,
-} from '../../lib/records.mjs';
-import { compareFieldValues, normalizeTokens, numericValuesEqual, tellsApart } from '../../lib/text.mjs';
-import {
-  authorizeOperation, inferIntentSemantics, recordConfirmationIntent,
-  recordScreenObservation, runAuthorizedStep, syncJobIntent,
-} from './action_kernel.mjs';
-
-export {
-  authorizeOperation, classifyOutcomeReceipt, createSessionHistoryView, inferIntentSemantics,
-  isCommitControl, isTransportDropError, reconcileBeforeRetry, recordConfirmationIntent,
-  recordScreenObservation, resolveTargetCandidates, runAuthorizedStep, syncJobIntent,
-};
+import { createFramePayloadStore, createOperationIdRegistry, hasDeliveryProof, hasExistingControlDelta, hasPositiveCommitEffect, isCommitControl, isPanOrMaskedSecret, isSensitiveControl, latestReceiptsByAttempt } from '../../lib/observation_store.mjs';
+import { classifyOutcomeReceipt, createDecisionRecord, createDispatchRecord, createIntentRecord, createObservationRecord, createProposalRecord, createReceiptRecord, createSessionHistoryView, getGraphHooks, isTransportDropError, LOST_ACK_MESSAGE, reconcileBeforeRetry, resolveTargetCandidates, SCREENSHOT_TTL_OBSERVATIONS, VERIFICATION_STATUS } from '../../lib/records.mjs';
+import { compareFieldValues, hasUnspacedScript, normalizeTokens, numericValuesEqual } from '../../lib/text.mjs';
+import { authorizeOperation, inferIntentSemantics, recordConfirmationIntent, recordScreenObservation, runAuthorizedStep, syncJobIntent } from './action_kernel.mjs';
+export { authorizeOperation, classifyOutcomeReceipt, createSessionHistoryView, inferIntentSemantics, isCommitControl, isTransportDropError, reconcileBeforeRetry, recordConfirmationIntent, recordScreenObservation, resolveTargetCandidates, runAuthorizedStep, syncJobIntent };
 
 const OUTCOME_CODE_MESSAGES = Object.freeze({
   UNVERIFIED_POST_NAVIGATION: 'I submitted the form and a new page opened, so please check the page to confirm the result.',
@@ -262,14 +246,18 @@ function checkQuantityAndCoverage(intent, graph, allDecs, latestObs) {
   const nonRecipRefs = (intent.references ?? []).filter((r) => r && r.kind !== 'recipient');
   const reqSpecs = !nonRecipRefs.length && (intent.requirements?.length ?? 0) > 0 ? intent.requirements.map((h) => ({ hint: h, quantity: 1, quantitySource: 'default_cap_one' })) : [];
   const structRefs = nonRecipRefs.length ? nonRecipRefs : reqSpecs;
-  if (!(intent.requestedQuantity > 1) && structRefs.length < 2) return null;
-  if (intent.requestedQuantity > 1 && (latestObs?.controls ?? []).some((c) => Object.hasOwn(QTY_FIELD_KINDS, String(c?.kind ?? '').toLowerCase()) && c.value && numericValuesEqual(c.value, intent.requestedQuantity))) return null;
+  const negTerms = [...(intent.constraints ?? []).filter((c) => c?.negated === true).map((c) => normalizeTokens(c.field || (typeof c.value === 'string' ? c.value : ''))), ...(intent.references ?? []).flatMap((r) => (Array.isArray(r?.excludeLabels) ? r.excludeLabels : [])).map((lbl) => normalizeTokens(lbl))].filter((t) => t.length > 0);
+  const ctxStr = (c) => `${c?.of ?? ''} ${c?.inCard?.title ?? ''} ${c?.cell?.row ?? ''} ${c?.where ?? c?.place ?? ''}`;
+  const isNegCtrl = (c) => Boolean(c && negTerms.some((nt) => { const ct = normalizeTokens(`${c.name ?? ''} ${ctxStr(c)}`); return nt.every((t) => ct.includes(t) || (hasUnspacedScript(t) && ct.some((x) => x.includes(t)))); }));
+  if (!(intent.requestedQuantity > 1) && structRefs.length < 2 && !negTerms.length) return null;
+  if (intent.requestedQuantity > 1 && !negTerms.length && (latestObs?.controls ?? []).some((c) => Object.hasOwn(QTY_FIELD_KINDS, String(c?.kind ?? '').toLowerCase()) && c.value && numericValuesEqual(c.value, intent.requestedQuantity))) return null;
   const evOf = (d) => (graph.deriveDecisionEvidence ? graph.deriveDecisionEvidence(d.decisionId) : graph.deriveOperationEvidence(d.operationId));
   const okEntries = allDecs.filter((d) => d.verdict === 'authorized' && d.operation?.idempotency === 'non_idempotent' && evOf(d).receipt?.status === 'ok').map((d) => ({
     d, ctrl: findControlStrictIdFirst(evOf(d).sourceObs?.controls ?? [], String(d.operation?.targetSpec?.localControlId ?? ''), d.operation?.step?.on, { allowOrdinal: true }),
   }));
+  if (okEntries.some((e) => isNegCtrl(e.ctrl))) return 'Acted on an excluded item.';
   const obsCtrls = (latestObs?.controls ?? []).filter((c) => c && c.n !== 0 && !Object.hasOwn(NON_TARGET_KINDS, String(c.kind ?? '').toLowerCase()));
-  const matchesRef = (c, r) => (r.anchorId != null && c?.id != null && String(r.anchorId) === String(c.id)) || (Boolean(r.hint) && normalizeTokens(r.hint).every((t) => normalizeTokens(`${c?.name ?? ''} ${c?.of ?? ''}`).includes(t)));
+  const matchesRef = (c, r) => !isNegCtrl(c) && ((r.anchorId != null && c?.id != null && String(r.anchorId) === String(c.id)) || (Boolean(r.hint) && normalizeTokens(r.hint).every((t) => normalizeTokens(`${c?.name ?? ''} ${c?.of ?? ''}`).includes(t))));
   const matchedRefs = structRefs.filter((r) => obsCtrls.some((c) => matchesRef(c, r)));
   if (matchedRefs.length > 0) {
     for (const r of matchedRefs) {
@@ -280,8 +268,9 @@ function checkQuantityAndCoverage(intent, graph, allDecs, latestObs) {
     return intent.requestedQuantity > 1 && subjCount < intent.requestedQuantity ? `Unsatisfied quantity: ${subjCount} of ${intent.requestedQuantity} confirmed.` : null;
   }
   if (!(intent.requestedQuantity > 1)) return null;
-  const [roleOf, ctxStr, cidOf, rawU] = [(c) => `${String(c?.kind ?? '').toLowerCase()}|${normalizeTokens(c?.name ?? '').join(' ')}`, (c) => `${c?.of ?? ''} ${c?.inCard?.title ?? ''} ${c?.cell?.row ?? ''} ${c?.where ?? c?.place ?? ''}`, (c) => String(c?.id ?? c?.tag ?? c?.n ?? ''), String(intent.rawUtterance ?? '')];
-  const matchesTwin = (c, tw) => tw.some((o) => cidOf(o) !== cidOf(c) && tellsApart(rawU, ctxStr(c), ctxStr(o)));
+  const [roleOf, cidOf, uttToks] = [(c) => `${String(c?.kind ?? '').toLowerCase()}|${normalizeTokens(c?.name ?? '').join(' ')}`, (c) => String(c?.id ?? c?.tag ?? c?.n ?? ''), normalizeTokens(intent.rawUtterance ?? '')];
+  const [uttSet, inUtt] = [new Set(uttToks), (t) => uttSet.has(t) || (hasUnspacedScript(t) && uttToks.some((u) => u.includes(t)))];
+  const matchesTwin = (c, tw) => !isNegCtrl(c) && tw.some((o) => cidOf(o) !== cidOf(c) && ((oSet) => normalizeTokens(ctxStr(c)).some((t) => !oSet.has(t) && inUtt(t)))(new Set(normalizeTokens(ctxStr(o)))));
   for (const e of okEntries) {
     const tw = e.ctrl ? obsCtrls.filter((x) => roleOf(x) === roleOf(e.ctrl)) : [];
     if (new Set(tw.map(cidOf)).size > 1 && (!matchesTwin(e.ctrl, tw) || tw.some((m) => matchesTwin(m, tw) && !okEntries.some((o) => o.ctrl && cidOf(o.ctrl) === cidOf(m))))) return 'Target item could not be verified among multiple matching controls.';
@@ -343,10 +332,12 @@ export function verifyGoal({ intent: explicitIntent = null, graph, latestObs: ex
       const wantToks = normalizeTokens(eq.field);
       const ctrl = latestObs ? (latestObs.controls ?? []).find((c) => wantToks.every((t) => normalizeTokens(`${c.name ?? ''} ${c.of ?? ''}`).includes(t))) : null;
       const curVal = ctrl ? (ctrl.value || ctrl.now || '') : '';
-      const ok = Boolean(ctrl && (typeof eq.value === 'boolean' ? isCtrlChecked(ctrl, curVal) === eq.value : typeof eq.value === 'number' ? numericValuesEqual(curVal, eq.value) : normalizeTokens(curVal).join(' ') === normalizeTokens(String(eq.value)).join(' ')));
+      const rawOk = Boolean(ctrl && (typeof eq.value === 'boolean' ? isCtrlChecked(ctrl, curVal) === eq.value : typeof eq.value === 'number' ? numericValuesEqual(curVal, eq.value) : normalizeTokens(curVal).join(' ') === normalizeTokens(String(eq.value)).join(' ')));
+      const ok = Boolean(ctrl && (eq.negated ? !rawOk : rawOk));
       (ok ? satEq : unsatEq).push(eq.id);
     }
-    if (fieldEqs.length > 0 && unsatEq.length === 0 && (intent.goalKind === 'state_value' || cIds.length === fieldEqs.length)) {
+    const canShortEq = !(intent.requestedQuantity > 1) && !fieldEqs.every((e) => e.negated) && (intent.goalKind === 'state_value' || (cIds.length === fieldEqs.length && !allDecs.some((d) => d.operation?.isCommit)));
+    if (fieldEqs.length > 0 && unsatEq.length === 0 && canShortEq) {
       const already = turnDisps.length === 0 && intent.goalKind === 'state_value';
       return verdict(already ? VERIFICATION_STATUS.ALREADY_SATISFIED : VERIFICATION_STATUS.CONFIRMED_SUCCESS, satEq, [], [], already ? 'Already at requested value.' : 'Updated to requested value.');
     }
