@@ -79,13 +79,19 @@ export function normalizeGameKeySpec(rawKey, { gameSurfaceActive = false } = {})
 export function classifyKeyAuthority({
   step = {}, focusedCtrl = null, isSensitive = false, gameSurfaceActive = false,
 } = {}) {
+  const rawInput = String(step?.key ?? '');
+  const hasKey = rawInput === ' ' || Boolean(rawInput.trim());
   const spec = normalizeGameKeySpec(step?.key, { gameSurfaceActive });
   const deny = (refuse) => ({ ok: false, refuse, isActivation: false, spec });
-  if (!spec.ok) return deny(spec.reason);
   const kind = String(focusedCtrl?.kind ?? '').toLowerCase();
-  const sensitive = isSensitive || focusedCtrl?.redacted || focusedCtrl?.isPersonal ||
-    focusedCtrl?.personal || kind === 'password field';
-  if (sensitive && spec.code !== 'Escape' && spec.code !== 'Tab') return deny('sensitive_control');
+  const sensitive = Boolean(
+    isSensitive || focusedCtrl?.redacted || focusedCtrl?.isPersonal ||
+    focusedCtrl?.personal || kind === 'password' || kind === 'password field',
+  );
+  if (sensitive && hasKey && !(spec.ok && (spec.code === 'Escape' || spec.code === 'Tab'))) {
+    return deny('sensitive_control');
+  }
+  if (!spec.ok) return deny(spec.reason);
   const editable = focusedCtrl?.isEditable === true || kind.includes('field') || kind === 'cell';
   if (editable && spec.printable && spec.cdpModifiers === 0) return deny('editable_focus_requires_type');
 

@@ -5,7 +5,7 @@ import { classifyKeyAuthority } from '../../lib/game_keys.mjs';
 import { findControlStrictIdFirst } from '../../lib/identity_scope.mjs';
 import {
   createFramePayloadStore, createOperationIdRegistry, hasDeliveryProof, hasExistingControlDelta,
-  hasPositiveCommitEffect, isCommitControl, isSensitiveControl, latestReceiptsByAttempt,
+  hasPositiveCommitEffect, isCommitControl, isPanOrMaskedSecret, isSensitiveControl, latestReceiptsByAttempt,
 } from '../../lib/observation_store.mjs';
 import {
   classifyOutcomeReceipt, createDecisionRecord, createDispatchRecord, createIntentRecord,
@@ -40,8 +40,21 @@ const OUTCOME_CODE_MESSAGES = Object.freeze({
   sensitive_control: 'A password, PIN, or payment field was left for you to fill in yourself (sensitive_control).',
 });
 
-const isSensitiveRefusalText = (s) => { const low = String(s ?? '').toLowerCase(); return low === 'sensitive_control' || low.includes('sensitive_control') || low.includes('only the person types a password'); };
-const isHumanChallengeText = (s) => String(s ?? '').toLowerCase().includes('this checks whether a person is there');
+const NON_TARGET_KINDS = { page: 1, text: 1, picture: 1, 'scroll area': 1 };
+const QTY_FIELD_KINDS = { 'number field': 1, slider: 1, dropdown: 1, list: 1, 'text field': 1 };
+const isFocusedCtrl = (c) => Boolean(c && c.n !== 0 && (c.isFocused === true || c.focused === true || String(c.now ?? '').split('; ').some((p) => p === 'has the cursor')));
+const isSensitiveRefusalText = (s) => { const low = String(s ?? '').toLowerCase(); return low === 'sensitive_control' || low === 'only_a_person' || low.includes('sensitive_control') || (low.split(': ').at(-1) ?? low) === 'only the person types a password, a code or the number of a card'; };
+const isHumanChallengeText = (s) => { const low = String(s ?? '').toLowerCase(); return low === 'human_challenge_deferred' || low.includes('human_challenge') || ((low.split(': ').at(-1) ?? low).split('.')[0].split(';')[0]) === 'this checks whether a person is there'; };
+function hitTestPoint(step, controls = []) {
+  const pt = Array.isArray(step?.point) ? step.point : (Number.isFinite(step?.x) && Number.isFinite(step?.y) ? [step.x, step.y] : null);
+  if (!pt) return null;
+  for (const c of controls) {
+    if (!c || c.n === 0 || c.out) continue;
+    const b = Array.isArray(c.box) && c.box.length === 4 ? c.box : (Number.isFinite(c.x) && Number.isFinite(c.y) ? [c.x - (c.w || 24) / 2, c.y - (c.h || 24) / 2, c.w || 24, c.h || 24] : null);
+    if (b && pt[0] >= b[0] && pt[1] >= b[1] && pt[0] <= b[0] + b[2] && pt[1] <= b[1] + b[3]) return c;
+  }
+  return null;
+}
 
 export function formatUserOutcomeMessage(code = '', rawReason = '', fallback = 'The action could not be completed.') {
   const [c, raw] = [String(code ?? '').trim(), String(rawReason ?? '').trim()];
@@ -63,9 +76,11 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
   const [consumedQuestionIds, reconcileListeners, inheritedUnresolved, inheritedGraphs] = [new Set(), new Set(), new Set(), new Set()];
   const push = (bucket, rec) => (bucket.push(rec), log.push(rec), rec);
   const notifyReconcile = (rec) => { for (const fn of reconcileListeners) fn(rec); };
-  const controlStateIn = (obs, key) => {
+  const controlStateFor = (sourceObs) => (obs, key) => {
     if (!obs) return 'unknown';
-    const hit = findControlStrictIdFirst(obs.controls ?? [], String(key ?? '').split('::').at(-1), null, { allowOrdinal: true });
+    const localId = String(key ?? '').split('::').at(-1);
+    const hasExplicitId = Boolean(sourceObs && (sourceObs.controls ?? []).some((c) => c && c.id !== undefined && c.id !== null && String(c.id) === localId));
+    const hit = findControlStrictIdFirst(obs.controls ?? [], localId, null, { allowOrdinal: !hasExplicitId, hasExplicitId });
     return hit ? (hit.redacted ? 'redacted' : String(hit.value || (hit.now && hit.now !== 'empty' ? hit.now : 'empty'))) : (obs.coverage === 'full' ? 'absent' : 'unknown');
   };
   const effectiveReceiptOf = (attRcpts) => (!attRcpts.length ? null : attRcpts.findLast((r) => r.stateDelta?.evidenceConflict === true) ?? attRcpts.findLast((r) => r.status !== 'unknown') ?? attRcpts.at(-1));
@@ -91,7 +106,7 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
     }
     const causalNotices = [...(effReceipt?.notices ?? []), ...causalObservations.flatMap((o) => o.notices ?? [])]
       .filter((n) => n.kind !== 'background' && n.timing !== 'background' && (!preNotices.has(`${n.kind}|${n.text}`) || n.timing === 'during_act'));
-    return Object.freeze({ operationId: decision?.operationId ?? primary?.operationId ?? '', decision, dispatch: primary, dispatches: Object.freeze(opDispatches), receipt: effReceipt, receipts: Object.freeze(opReceipts), sourceObs, causalObservations: Object.freeze(causalObservations), causalNotices: Object.freeze(causalNotices), controlStateIn });
+    return Object.freeze({ operationId: decision?.operationId ?? primary?.operationId ?? '', decision, dispatch: primary, dispatches: Object.freeze(opDispatches), receipt: effReceipt, receipts: Object.freeze(opReceipts), sourceObs, causalObservations: Object.freeze(causalObservations), causalNotices: Object.freeze(causalNotices), controlStateIn: controlStateFor(sourceObs) });
   }
   const deriveDecisionEvidence = (decisionId) => { const d = decisions.find((x) => x.decisionId === decisionId) ?? null; return buildEvidenceForDispatches(d, d ? dispatches.filter((x) => x.decisionId === decisionId) : []); };
   const deriveAttemptEvidence = (attemptId) => {
@@ -147,6 +162,17 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
     }
     return observation ? (reconcileBeforeRetry({ graph: api, operationId: ev.dispatch.operationId, attemptId, freshObservation: observation }).reconciledReceipt ?? null) : null;
   }
+  const reconcileInherited = (obs, visited = new Set()) => {
+    for (const g of inheritedGraphs) {
+      if (!g || visited.has(g)) continue;
+      visited.add(g);
+      for (const d of g.dispatches?.() ?? []) {
+        const ev = g.deriveAttemptEvidence ? g.deriveAttemptEvidence(d.attemptId) : g.deriveOperationEvidence(d.operationId);
+        if (ev?.receipt?.status === 'unknown') reconcileBeforeRetry({ graph: g, operationId: d.operationId, attemptId: d.attemptId, freshObservation: obs });
+      }
+      g.reconcileInherited?.(obs, visited);
+    }
+  };
   const hasLiveUnresolvedIn = (g, tKey, sKey, cScopeKey, visited = new Set()) => {
     if (!g || visited.has(g)) return false;
     visited.add(g);
@@ -159,8 +185,8 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
   const onAttemptReconciled = (fn) => (typeof fn === 'function' ? (reconcileListeners.add(fn), () => reconcileListeners.delete(fn)) : () => {});
   let api;
   return (api = {
-    frameStore, operationRegistry, activeAttempts, deriveDecisionEvidence, deriveAttemptEvidence, deriveOperationEvidence, reconcileAttempt,
-    hasFailedOnlyTurn, onAttemptReconciled, onReconcile: onAttemptReconciled,
+    frameStore, operationRegistry, activeAttempts, deriveDecisionEvidence, deriveAttemptEvidence, deriveOperationEvidence, reconcileAttempt, reconcileInherited,
+    hasFailedOnlyTurn, onAttemptReconciled, onReconcile: onAttemptReconciled, verifyGoal: (opts = {}) => verifyGoal({ ...opts, graph: api }),
     get currentTurnId() { return intents.at(-1)?.turnId ?? ''; },
     __inheritedGraphs: () => [...inheritedGraphs],
     isQuestionConsumed: (qid) => Boolean(qid && consumedQuestionIds.has(String(qid))),
@@ -190,12 +216,15 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
     appendProposal: (r) => {
       const srcObs = r?.sourceObsId ? observations.find((o) => o.obsId === r.sourceObsId) ?? null : observations.at(-1) ?? null;
       const rawStep = r?.proposedStep ?? null;
-      const hit = srcObs && rawStep ? resolveTargetCandidates(rawStep, srcObs).control : null;
-      const foc = !hit && srcObs ? (srcObs.controls ?? []).find((c) => c && c.n !== 0 && (c.isFocused === true || String(c.now ?? '').includes('has the cursor'))) ?? null : null;
-      const mask = Boolean(hit && (hit.redacted || isSensitiveControl(hit)) && rawStep?.text !== undefined);
-      const [rawKey, keyCtrl] = [rawStep && (rawStep.do === 'key' || rawStep.do === 'hotkey') && rawStep.key !== undefined ? String(rawStep.key) : '', hit ?? foc];
-      const maskKey = Boolean(rawKey && keyCtrl && (keyCtrl.redacted || isSensitiveControl(keyCtrl)) && classifyKeyAuthority({ step: rawStep, focusedCtrl: keyCtrl, isSensitive: true, gameSurfaceActive: Boolean(srcObs?.gameSurfaceActive) }).refuse === 'sensitive_control');
-      const spec = maskKey ? { ...r, proposedStep: { ...rawStep, key: '[REDACTED]' }, said: String(r?.said ?? '').replaceAll(rawKey, '[REDACTED]') } : r;
+      const hit = srcObs && rawStep ? (resolveTargetCandidates(rawStep, srcObs).control ?? hitTestPoint(rawStep, srcObs.controls)) : null;
+      const foc = !hit && srcObs ? (srcObs.controls ?? []).find(isFocusedCtrl) ?? null : null;
+      const effCtrl = hit ?? foc;
+      const mask = Boolean(rawStep?.text !== undefined && (isPanOrMaskedSecret(rawStep.text) || (effCtrl && (effCtrl.redacted || isSensitiveControl(effCtrl)))));
+      const rawKey = rawStep && (rawStep.do === 'key' || rawStep.do === 'hotkey') && rawStep.key !== undefined ? String(rawStep.key) : '';
+      const hasKeys = Boolean(rawKey || (Array.isArray(rawStep?.keys) && rawStep.keys.length));
+      const maskKey = Boolean(hasKeys && effCtrl && (effCtrl.redacted || isSensitiveControl(effCtrl)) && classifyKeyAuthority({ step: { ...rawStep, key: rawKey || String(rawStep.keys?.[0] ?? '') }, focusedCtrl: effCtrl, isSensitive: true, gameSurfaceActive: Boolean(srcObs?.gameSurfaceActive) }).refuse === 'sensitive_control');
+      const keyParts = maskKey ? [rawKey, ...(Array.isArray(rawStep?.keys) ? rawStep.keys.map(String) : [])].filter(Boolean) : [];
+      const spec = maskKey ? { ...r, proposedStep: { ...rawStep, ...(rawStep.key !== undefined && { key: '[REDACTED]' }), ...(Array.isArray(rawStep.keys) && { keys: ['[REDACTED]'] }) }, said: keyParts.reduce((s, k) => s.replaceAll(k, '[REDACTED]'), String(r?.said ?? '')) } : r;
       return push(proposals, spec?.recordType === 'proposal' && !mask && !maskKey ? spec : createProposalRecord({ ...spec, maskText: mask }));
     },
     appendDecision: (r) => push(decisions, r.recordType === 'decision' ? r : createDecisionRecord(r)),
@@ -204,7 +233,9 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
     appendObservation: (r) => {
       const base = r.recordType === 'observation' && r.frame?.expired !== undefined ? r : createObservationRecord(r, frameStore);
       const gp = { ...(r?.gameSurfaceActive !== undefined && { gameSurfaceActive: Boolean(r.gameSurfaceActive) }), ...(r?.gameplayStateSig && { gameplayStateSig: String(r.gameplayStateSig) }), ...(r?.gameTempo && { gameTempo: String(r.gameTempo) }) };
-      return push(observations, Object.keys(gp).length ? Object.freeze({ ...base, ...gp }) : base);
+      const stored = push(observations, Object.keys(gp).length ? Object.freeze({ ...base, ...gp }) : base);
+      if (inheritedGraphs.size) reconcileInherited(stored);
+      return stored;
     },
     records: () => Object.freeze([...log]), intents: () => Object.freeze([...intents]), proposals: () => Object.freeze([...proposals]),
     decisions: () => Object.freeze([...decisions]), decisionsForTurn, dispatches: () => Object.freeze([...dispatches]),
@@ -226,15 +257,17 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
 
 function checkQuantityAndCoverage(intent, graph, allDecs, latestObs) {
   const nonRecipRefs = (intent.references ?? []).filter((r) => r && r.kind !== 'recipient');
-  if (!(intent.requestedQuantity > 1) && nonRecipRefs.length < 2) return null;
-  if (intent.requestedQuantity > 1 && (latestObs?.controls ?? []).some((c) => ['number field', 'slider', 'dropdown', 'list', 'text field'].includes(String(c?.kind ?? '').toLowerCase()) && c.value && numericValuesEqual(c.value, intent.requestedQuantity))) return null;
+  const reqSpecs = !nonRecipRefs.length && (intent.requirements?.length ?? 0) > 0 ? intent.requirements.map((h) => ({ hint: h, quantity: 1, quantitySource: 'default_cap_one' })) : [];
+  const structRefs = nonRecipRefs.length ? nonRecipRefs : reqSpecs;
+  if (!(intent.requestedQuantity > 1) && structRefs.length < 2) return null;
+  if (intent.requestedQuantity > 1 && (latestObs?.controls ?? []).some((c) => Object.hasOwn(QTY_FIELD_KINDS, String(c?.kind ?? '').toLowerCase()) && c.value && numericValuesEqual(c.value, intent.requestedQuantity))) return null;
   const evOf = (d) => (graph.deriveDecisionEvidence ? graph.deriveDecisionEvidence(d.decisionId) : graph.deriveOperationEvidence(d.operationId));
   const okEntries = allDecs.filter((d) => d.verdict === 'authorized' && d.operation?.idempotency === 'non_idempotent' && evOf(d).receipt?.status === 'ok').map((d) => ({
     d, ctrl: findControlStrictIdFirst(evOf(d).sourceObs?.controls ?? [], String(d.operation?.targetSpec?.localControlId ?? ''), d.operation?.step?.on, { allowOrdinal: true }),
   }));
-  const obsCtrls = (latestObs?.controls ?? []).filter((c) => c && c.n !== 0 && !['page', 'text', 'picture', 'scroll area'].includes(String(c.kind ?? '').toLowerCase()));
+  const obsCtrls = (latestObs?.controls ?? []).filter((c) => c && c.n !== 0 && !Object.hasOwn(NON_TARGET_KINDS, String(c.kind ?? '').toLowerCase()));
   const matchesRef = (c, r) => (r.anchorId != null && c?.id != null && String(r.anchorId) === String(c.id)) || (Boolean(r.hint) && normalizeTokens(r.hint).every((t) => normalizeTokens(`${c?.name ?? ''} ${c?.of ?? ''}`).includes(t)));
-  const matchedRefs = nonRecipRefs.filter((r) => obsCtrls.some((c) => matchesRef(c, r)));
+  const matchedRefs = structRefs.filter((r) => obsCtrls.some((c) => matchesRef(c, r)));
   if (matchedRefs.length > 0) {
     for (const r of matchedRefs) {
       const [need, got] = [r.quantitySource === 'explicit_structured' && Number(r.quantity) >= 1 ? Number(r.quantity) : 1, okEntries.filter((e) => e.ctrl && matchesRef(e.ctrl, r)).length];
@@ -244,25 +277,16 @@ function checkQuantityAndCoverage(intent, graph, allDecs, latestObs) {
     return intent.requestedQuantity > 1 && subjCount < intent.requestedQuantity ? `Unsatisfied quantity: ${subjCount} of ${intent.requestedQuantity} confirmed.` : null;
   }
   if (!(intent.requestedQuantity > 1)) return null;
-  const uttToks = new Set(normalizeTokens(intent.rawUtterance || ''));
-  const scored = obsCtrls.map((c) => ({ c, key: String(c.id ?? c.tag ?? c.n ?? ''), hitAll: normalizeTokens(`${c.name ?? ''} ${c.of ?? ''}`).filter((t) => uttToks.has(t)), hitOf: normalizeTokens(c.of ?? '').filter((t) => uttToks.has(t)) }));
-  const hasOfHits = scored.some((s) => s.hitOf.length > 0);
-  const maxOverlap = Math.max(0, ...scored.map((s) => (hasOfHits ? s.hitOf.length : s.hitAll.length)));
-  if (maxOverlap > 0) {
-    const best = scored.filter((s) => (hasOfHits ? s.hitOf.length : s.hitAll.length) === maxOverlap);
-    const [bestKeys, distinctGroups] = [new Set(best.map((s) => s.key)), new Set(best.map((s) => (hasOfHits ? s.hitOf : s.hitAll).join(' ')).filter(Boolean))];
-    if (distinctGroups.size >= 2) {
-      for (const grp of distinctGroups) {
-        const grpKeys = new Set(best.filter((s) => (hasOfHits ? s.hitOf : s.hitAll).join(' ') === grp).map((s) => s.key));
-        if (!okEntries.some((e) => e.ctrl && grpKeys.has(String(e.ctrl.id ?? e.ctrl.tag ?? e.ctrl.n ?? '')))) return 'Not all requested items were acted on.';
-      }
-    }
-    const subjCount = okEntries.filter((e) => e.ctrl && bestKeys.has(String(e.ctrl.id ?? e.ctrl.tag ?? e.ctrl.n ?? ''))).length;
-    return subjCount < intent.requestedQuantity ? `Unsatisfied quantity: ${subjCount} of ${intent.requestedQuantity} confirmed.` : null;
+  const twinKeyOf = (c) => `${String(c?.kind ?? '').toLowerCase()}|${normalizeTokens(c?.name ?? '').join(' ')}`;
+  for (const e of okEntries) {
+    if (!e.ctrl) continue;
+    const tk = twinKeyOf(e.ctrl);
+    const twins = new Set(obsCtrls.filter((c) => twinKeyOf(c) === tk).map((c) => String(c.id ?? c.tag ?? c.n ?? '')));
+    if (twins.size > 1) return 'Target item could not be verified among multiple matching controls.';
   }
-  const byGroup = new Map();
-  for (const e of okEntries) { const gk = `${e.ctrl?.kind ?? e.d.operation?.actionKind ?? ''}|${normalizeTokens(e.ctrl?.name ?? '').join(' ')}`; byGroup.set(gk, (byGroup.get(gk) ?? 0) + 1); }
-  const bestCount = Math.max(0, ...byGroup.values());
+  const byCtrl = new Map();
+  for (const e of okEntries) { const ck = e.ctrl ? String(e.ctrl.id ?? e.ctrl.tag ?? e.ctrl.n ?? '') : String(e.d.operation?.targetKey ?? ''); byCtrl.set(ck, (byCtrl.get(ck) ?? 0) + 1); }
+  const bestCount = Math.max(0, ...byCtrl.values());
   return bestCount < intent.requestedQuantity ? `Unsatisfied quantity: ${bestCount} of ${intent.requestedQuantity} confirmed.` : null;
 }
 
@@ -347,7 +371,8 @@ export function verifyGoal({ intent: explicitIntent = null, graph, latestObs: ex
     const byTarget = new Map();
     for (const ev of execCommits) {
       const op = ev.decision?.operation, recipKey = normalizeTokens(ev.decision?.approvalBinding?.recipient ?? '').join(' ');
-      byTarget.set(recipKey ? `r:${recipKey}|${op?.structKey || op?.targetKey || ''}` : String(op?.structKey || op?.targetKey || op?.operationId || ''), ev);
+      const baseKey = String(op?.commitScopeKey || op?.targetKey || op?.structKey || op?.operationId || '');
+      byTarget.set(recipKey ? `r:${recipKey}|${baseKey}` : baseKey, ev);
     }
     const distinctCommits = [...byTarget.values()];
     for (const ev of distinctCommits) {
@@ -377,7 +402,7 @@ export function verifyGoal({ intent: explicitIntent = null, graph, latestObs: ex
   }
   if (!turnDisps.length && doneCheckEnabled && !declinedCommit) {
     const isSentinel = normalizeTokens(intent.rawUtterance || '').join(' ') === 'the job';
-    const priorTurnConfirmed = Boolean(graph && graph.decisions().some((d) => !decIds.has(d.decisionId) && d.verdict === 'authorized' && evOf(d).receipt?.status === 'ok'));
+    const priorTurnConfirmed = Boolean(graph && graph.decisions().some((d) => !decIds.has(d?.decisionId) && d.verdict === 'authorized' && evOf(d).receipt?.status === 'ok'));
     if (!isSentinel && !priorTurnConfirmed) return verdict(VERIFICATION_STATUS.UNKNOWN, [], [], [], nonOkMsg || 'No action was taken on the page to complete the request.');
   }
   return verdict(VERIFICATION_STATUS.CONFIRMED_SUCCESS, cIds, [], [], 'Completed.');
@@ -398,7 +423,7 @@ export function finalizeJobVerification(job, ending, endedText = '', opts = {}) 
   if (v.status === VERIFICATION_STATUS.ATTEMPTED_UNVERIFIED) return { ending: LOST_ACK_MESSAGE, state: 'halted' };
   const doneAns = String(job.doneAnswer ?? '').trim();
   const isDoneAnswerEnding = Boolean(doneAns && (ending === doneAns || ending === `In my own words, not those of the page: ${doneAns}`));
-  const isDoneClaim = String(ending).startsWith('Done, as far as I can see') || isDoneAnswerEnding;
+  const isDoneClaim = String(ending).split(',')[0] === 'Done' || isDoneAnswerEnding;
   if (v.status === VERIFICATION_STATUS.CONFIRMED_FAILURE) return { ending: cleanMsg(isDoneAnswerEnding ? `${v.message} ${ending}` : (ending && !isDoneClaim && ending !== endedText ? ending : v.message), false), state: 'halted' };
   const cur = job.currentIntent;
   const explicitGoal = ['commit_send', 'state_value', 'staged_draft', 'delivery_check'].includes(cur?.goalKind) || (cur?.constraints?.length ?? 0) > 0;

@@ -6,10 +6,12 @@ import { digitValueOf, normalizeTokens } from './text.mjs';
 const SENSITIVE_AUTOCOMPLETE = new Set(['current-password', 'new-password', 'one-time-code']);
 const MASK_BULLETS = new Set(['•', '●', '⚫', '∗', '✱']);
 const NON_SENSITIVE_TYPES = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'range', 'color']);
-const ALWAYS_NON_SENSITIVE_KINDS = new Set([
-  'checkbox', 'radio', 'radio button', 'switch', 'button', 'link', 'slider',
-  'page', 'picture', 'scroll area', 'drawing', 'corners',
-]);
+const ALWAYS_NON_SENSITIVE_KINDS = {
+  checkbox: 1, radio: 1, 'radio button': 1, switch: 1, button: 1, link: 1, slider: 1,
+  page: 1, picture: 1, 'scroll area': 1, drawing: 1, corners: 1,
+};
+const NON_TEXT_FORM_KINDS = { checkbox: 1, radio: 1, 'radio button': 1, switch: 1, dropdown: 1, list: 1 };
+const NOTICE_KINDS = { ack: 1, error: 1, info: 1, background: 1, delivery: 1 };
 const HIGH_RISK_CONTROLS = new Set(['irreversible_commit', 'destructive_delete', 'security_bypass']);
 const CURRENCY_SYMBOLS = new Set([...'$€£¥₹₽₩₪₫₴₦₱₲₵₸₺₼₾₿＄￥']);
 const QUESTION_MARKS = new Set(['?', '？', '؟', '¿', ';', '՞']);
@@ -105,12 +107,12 @@ export function isSensitiveControl(ctrl) {
   if (ctrl.redacted === true || ctrl.isPersonal === true || ctrl.personal === true) return true;
   const cType = String(ctrl.inputType ?? ctrl.controlType ?? ctrl.type ?? '').trim().toLowerCase();
   if (cType && NON_SENSITIVE_TYPES.has(cType)) return false;
-  const lowKind = String(ctrl.kind ?? '').trim().toLowerCase();
-  if (ALWAYS_NON_SENSITIVE_KINDS.has(lowKind) || lowKind.startsWith('drawn')) return false;
-  if (cType === 'password' || lowKind === 'password' || lowKind === 'password field') return true;
+  const kind = String(ctrl.kind ?? '').trim().toLowerCase();
+  if (Object.hasOwn(ALWAYS_NON_SENSITIVE_KINDS, kind) || kind.split(' ')[0] === 'drawn') return false;
+  if (cType === 'password' || kind === 'password' || kind === 'password field') return true;
   const auto = String(ctrl.autocomplete ?? '').trim().toLowerCase();
   if (auto && auto.split(' ').some((p) => p && (SENSITIVE_AUTOCOMPLETE.has(p) || p.startsWith('cc-') || p.startsWith('transaction-')))) return true;
-  return isPanOrMaskedSecret(ctrl.value || ctrl.placeholder);
+  return [ctrl.value, ctrl.placeholder, ctrl.now, ctrl.full, ctrl.chosen].some(isPanOrMaskedSecret);
 }
 
 export function sanitizeObservationControls(controls = []) {
@@ -119,11 +121,17 @@ export function sanitizeObservationControls(controls = []) {
     if (!ctrl || typeof ctrl !== 'object') return ctrl;
     const clone = deepClonePlain(ctrl);
     if (clone.id === undefined && clone.elementId !== undefined && clone.elementId !== null) clone.id = clone.elementId;
+    if (ctrl.isFocused === true || ctrl.focused === true) {
+      clone.isFocused = true;
+      if ('focused' in clone) clone.focused = true;
+    }
     if (!isSensitiveControl(ctrl)) { clone.redacted = false; return deepFreeze(clone); }
-    const hadSecret = Boolean(ctrl.value || (ctrl.now && ctrl.now !== 'empty') || ctrl.full);
+    const cleanNow = String(ctrl.now ?? '').split('; ').filter((p) => p && p !== 'empty' && p !== 'has the cursor').join('; ');
+    const hadSecret = Boolean(ctrl.value || cleanNow || ctrl.full || ctrl.chosen);
     Object.assign(clone, { value: '', now: hadSecret ? 'redacted' : '', redacted: true });
     if ('full' in clone && clone.full !== undefined) clone.full = '';
     if ('chosen' in clone && clone.chosen) clone.chosen = '';
+    if ('placeholder' in clone && clone.placeholder) clone.placeholder = '';
     return deepFreeze(clone);
   });
   const frozen = Object.freeze(sanitized);
@@ -304,10 +312,9 @@ export function hasPositiveCommitEffect(ev, { strict = false } = {}) {
     if (!submitBlocked && hasExistingControlDelta(ev.sourceObs, postObs)) return true;
   }
   if (sd.structured) return false;
-  const prose = String(sd.prose ?? '').trim(), low = prose.toLowerCase();
+  const prose = String(sd.prose ?? '').trim();
   if (!prose || prose === 'the page changed') return !strict;
-  if (low.startsWith('the page changed:')) return Boolean(prose.slice(17).trim()) && !ev.causalNotices.some((n) => n.kind === 'error' && n.inActedForm !== false);
-  return low.includes('is marked now') || low.includes('is no longer marked') || low.includes('is on now') || low.includes('is off now');
+  return Boolean(sd.changed !== false && !ev.causalNotices.some((n) => n.kind === 'error' && n.inActedForm !== false));
 }
 
 export function createScopedControlKey({ envInstanceId = 'web:default', surfaceKey = 'tab:active', docGeneration = 0, localControlId = '' } = {}) {
@@ -332,8 +339,8 @@ export function buildRedactedFormState(controls = [], scope = {}) {
   const entries = [];
   for (const ctrl of sanitizeObservationControls(controls)) {
     if (!ctrl || ctrl.n === 0) continue;
-    const low = String(ctrl.kind ?? '').toLowerCase();
-    const isForm = low.includes('field') || low === 'slider' || low === 'dropdown' || low === 'list' || low === 'checkbox' || low === 'radio button';
+    const kind = String(ctrl.kind ?? '').toLowerCase();
+    const isForm = kind.includes('field') || kind === 'slider' || Object.hasOwn(NON_TEXT_FORM_KINDS, kind);
     if (!isForm && !ctrl.value && !ctrl.redacted) continue;
     const localControlId = String(ctrl.id ?? ctrl.tag ?? ctrl.n ?? '');
     entries.push(Object.freeze({
@@ -360,23 +367,25 @@ export function extractFormSummary(observation, step, resolvedControl) {
   let [recipient, amount] = ['', ''];
   const [contentParts, formEntries] = [[], observation?.formState ?? []];
   const editId = step?.do === 'type' && resolvedControl ? String(resolvedControl.id ?? resolvedControl.tag ?? resolvedControl.n) : '';
-  const isNumEntry = (e, v) => { const [k, t] = [String(e.kind ?? '').toLowerCase(), String(e.inputType ?? '').toLowerCase()]; return k.includes('number') || k === 'slider' || t === 'number' || hasPurchasePriceCue(v) || (k.includes('field') && isPureNumericAmount(v)); };
-  const isTextEntry = (e, v) => !isNumEntry(e, v) && !['checkbox', 'radio', 'radio button', 'switch', 'dropdown', 'list'].includes(String(e.kind ?? '').toLowerCase());
+  const isNumEntry = (e, v) => { const [kind, t] = [String(e.kind ?? '').toLowerCase(), String(e.inputType ?? '').toLowerCase()]; return kind.includes('number') || kind === 'slider' || t === 'number' || hasPurchasePriceCue(v) || (kind.includes('field') && isPureNumericAmount(v)); };
+  const isTextEntry = (e, v) => !isNumEntry(e, v) && !Object.hasOwn(NON_TEXT_FORM_KINDS, String(e.kind ?? '').toLowerCase());
   const resolvedVals = formEntries.map((e) => ({ e, val: editId && editId === e.localControlId ? String(step.text ?? '') : String(e.value ?? '') }));
   const textEntryCount = formEntries.filter((e, idx) => isTextEntry(e, resolvedVals[idx].val)).length;
   for (const { e, val } of resolvedVals) {
     if (!val) continue;
-    const [k, t, auto] = [String(e.kind ?? '').toLowerCase(), String(e.inputType ?? '').toLowerCase(), String(e.autocomplete ?? '').toLowerCase()];
-    const isExplicitRecip = t === 'email' || t === 'tel' || auto.includes('email') || auto.includes('tel') || hasEmailAddress(val);
+    const [kind, t, auto] = [String(e.kind ?? '').toLowerCase(), String(e.inputType ?? '').toLowerCase(), String(e.autocomplete ?? '').toLowerCase()];
+    const autoParts = auto.split(' ');
+    const isExplicitRecip = t === 'email' || t === 'tel' || autoParts.some((p) => p === 'email' || p === 'tel') || hasEmailAddress(val);
+    const isMultiline = Boolean(e.lines || kind === 'textarea' || kind.split(' ').some((p) => p === 'area' || p === 'textarea'));
     if (!amount && isNumEntry(e, val)) amount = val;
-    else if (!recipient && (isExplicitRecip || (textEntryCount >= 2 && !e.lines && !k.includes('area') && isTextEntry(e, val)))) recipient = val;
+    else if (!recipient && (isExplicitRecip || (textEntryCount >= 2 && !isMultiline && isTextEntry(e, val)))) recipient = val;
     else contentParts.push(val);
   }
   return { recipient, content: contentParts.join(' | '), amount };
 }
 
 export function classifyNoticeKind(raw = {}) {
-  if (['ack', 'error', 'info', 'background', 'delivery'].includes(raw?.kind)) return raw.kind;
+  if (Object.hasOwn(NOTICE_KINDS, raw?.kind)) return raw.kind;
   if (raw?.timing === 'background' || raw?.scope === 'background') return 'background';
   if (String(raw?.role ?? '').toLowerCase() === 'alert' || raw?.ariaInvalid === true || raw?.invalid === true) return 'error';
   return 'info';
