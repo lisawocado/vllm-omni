@@ -66,11 +66,11 @@ function destinations(outDir) {
     decisions: at('decisions.json'), telemetry: at('telemetry.json'), manifest: at('manifest.json') };
 }
 
-function makeRecorders(clock, secrets) {
+function makeRecorders(clock, secrets, lastReply) {
   const cdpEvents = [], stateSnapshots = [], decisions = [];
   const restricted = text => typeof text === 'string' && secrets.some(s => text.includes(s));
   const clean = value => JSON.parse(JSON.stringify(value, (_, v) => restricted(v) ? '[REDACTED]' : v));
-  let accepting = true;
+  let accepting = true, observation;
   function stamp() {
     if (!accepting) throw new Error('Recording has ended');
     return clock();
@@ -80,8 +80,13 @@ function makeRecorders(clock, secrets) {
     log.push(saved);
     return saved;
   }
-  function recordCdpEvent({ method, params = {}, imageDataUrl, imageSha256, isEmergencyRelease }) {
-    const e = { ...stamp(), cdpSeq: cdpEvents.length, method, params, imageDataUrl, imageSha256, isEmergencyRelease };
+  function recordCdpEvent({ method, params = {}, imageDataUrl, imageSha256, isEmergencyRelease,
+    attemptId, decisionId, obsId, mcpInput, kind }) {
+    if (['Page.captureScreenshot', 'mcpCapture', 'MCP.captureScreenshot'].includes(method)) {
+      observation = obsId ??= 'capture-' + cdpEvents.length;
+    }
+    const e = { ...stamp(), clockDomain: 'local_monotonic', cdpSeq: cdpEvents.length, method, params, imageDataUrl,
+      imageSha256, isEmergencyRelease, attemptId, decisionId, obsId, mcpInput, kind };
     if (restricted(imageDataUrl)) {
       e.imageSha256 = sha256Hex(imageDataUrl);
       if (imageSha256 && imageSha256 !== e.imageSha256) e.conflict = true;
@@ -92,10 +97,28 @@ function makeRecorders(clock, secrets) {
   function recordSnapshot({ stateSig, score, moves, blocked }) {
     return append(stateSnapshots, { ...stamp(), snapSeq: stateSnapshots.length, stateSig, score, moves, blocked });
   }
-  function recordDecision({ stepIndex = decisions.length, operationId, action, authorizedVerdict, rationale }) {
-    return append(decisions, { ...stamp(), decisionSeq: decisions.length, stepIndex, operationId, action, authorizedVerdict, rationale });
+  function recordDecision({ stepIndex = decisions.length, operationId, action, authorizedVerdict, rationale, replySeq = lastReply(),
+    obsId = observation, decisionId = 'decision-' + decisions.length, preInputRefused = false,
+    attemptId = authorizedVerdict === 'authorized' ? 'attempt-' + decisions.length : null }) {
+    return append(decisions, { ...stamp(), clockDomain: 'local_monotonic', decisionSeq: decisions.length, stepIndex,
+      decisionId, attemptId, replySeq, obsId, preInputRefused, operationId, action, authorizedVerdict, rationale });
   }
-  return { callbacks: { recordCdpEvent, recordSnapshot, recordDecision }, clean,
+  const recordMcpInput = input => recordCdpEvent({ ...input, method: 'mcpInput', params: input.params ?? input.mcpInput ?? input });
+  // Complete a previously authorized attempt without overwriting its original authorization time.
+  function recordReceipt({ attemptId, driverReceipt }) {
+    const { atMonoNs } = stamp(), i = decisions.findIndex(d => d.attemptId === attemptId);
+    const d = decisions[i], sent = driverReceipt?.issuedInput;
+    if (!attemptId || d?.authorizedVerdict !== 'authorized' || d.receipt || !driverReceipt) throw new TypeError('Unknown or closed attempt');
+    const preInputRefused = sent?.preInputRefused ?? driverReceipt.preInputRefused ?? d.preInputRefused;
+    if (typeof preInputRefused !== 'boolean' || sent?.preInputRefused != null &&
+        driverReceipt.preInputRefused != null && sent.preInputRefused !== driverReceipt.preInputRefused) {
+      throw new TypeError('Inconsistent pre-input refusal');
+    }
+    const receipt = { atMonoNs, clockDomain: 'local_monotonic', status: driverReceipt.status, code: driverReceipt.code,
+      dispatchedToPage: sent?.dispatchedToPage, effectOccurred: driverReceipt.effectOccurred };
+    return decisions[i] = freeze(clean({ ...d, preInputRefused, receipt }));
+  }
+  return { callbacks: { recordCdpEvent, recordMcpInput, recordSnapshot, recordDecision, recordReceipt }, clean,
     finish() {
       accepting = false;
       return freeze({ cdpEvents, stateSnapshots, decisions });
@@ -145,14 +168,16 @@ export async function runTurnkeyLiveGameplaySession({
   upstreamOrigin, htmlPath, urlQuery = '', game, topology, model, vllmVersion = 'unreported',
   forbiddenSecrets = [], baseSha = '', headSha = '', outDir,
   auditOpts = { minChangedMoves: 5, minCaptureGapMs: 550 }, telemetryIntervalMs = 250,
-  pollGpu, executeBrowserRun, onManifestSealed,
+  pollGpu, verifiedGpuHost = false, executeBrowserRun, onManifestSealed,
 }) {
   if (typeof executeBrowserRun !== 'function') throw new TypeError('A browser driver is required');
   if (onManifestSealed !== undefined && typeof onManifestSealed !== 'function') throw new TypeError('Invalid manifest callback');
   if (typeof outDir !== 'string' || !outDir.trim()) throw new TypeError('A session directory is required');
   const dir = resolve(outDir), files = destinations(dir);
   const secrets = forbiddenSecrets.filter(s => typeof s === 'string' && s);
-  const clock = createSharedMonotonicClock(), recorder = makeRecorders(clock, secrets);
+  const clock = createSharedMonotonicClock();
+  const latestReply = () => proxy?.getEvents().findLast(e => e.direction === 'server_to_client' && e.summary.modelRawReply)?.seq;
+  const recorder = makeRecorders(clock, secrets, latestReply);
   const labels = recorder.clean({ game, topology, model, baseSha, headSha, vllmVersion });
   const options = structuredClone(auditOpts);
   let arena, proxy, sampler, telemetry, records;
@@ -177,9 +202,11 @@ export async function runTurnkeyLiveGameplaySession({
   const latencies = summarizeTurnLatencies(wireEvents);
   const gpuSnapshot = telemetry.available ? { gpuModel: telemetry.gpuModel, vramUsedMiB: telemetry.peakVramMiB,
     vramTotalMiB: telemetry.vramTotalMiB, driverVersion: telemetry.driverVersion } : null;
-  const probe = await probeUpstreamEnvelope({ upstreamOrigin, gpuSnapshot, vllmVersion: labels.vllmVersion }).catch(() => null);
-  const envelope = recorder.clean({ ...(probe ?? { originKind: 'unverified_upstream', probeFailed: true }),
-    telemetrySource: pollGpu ? 'custom' : 'nvidia-smi' });
+  const telemetrySource = pollGpu ? 'custom_injected' : 'nvidia_smi';
+  const probe = await probeUpstreamEnvelope({ upstreamOrigin, gpuSnapshot, telemetrySource, verifiedGpuHost,
+    vllmVersion: labels.vllmVersion }).catch(() => null);
+  const envelope = recorder.clean(probe ?? { originKind: 'unverified_upstream', probeFailed: true, gpuSnapshot,
+    telemetrySource: pollGpu ? 'custom_injected' : null });
 
   const raw = { wireEvents, ...records, telemetry, chainHeadSha256, baseSha: labels.baseSha, headSha: labels.headSha };
   const manifest = sealPreAuditManifest(dir, raw);
@@ -202,7 +229,6 @@ export async function runTurnkeyLiveGameplaySession({
     evidence = evidence.replace('## End-to-end evidence', '## End-to-end evidence\n\n' +
       '**Session failed.** The upstream inventory probe failed. The table below covers the recorded provenance only.');
   }
-  if (pollGpu) evidence = evidence.replaceAll('Live GPU upstream', 'Custom GPU data (unverified)');
   evidence += runtimeTable({ telemetry, latencies, interval: telemetryIntervalMs, custom: !!pollGpu,
     manifestSha256, bundleSha256: sha256Hex(bundleBytes), inventory: !!probe, ok });
   files.bundle = join(dir, 'bundle.json');

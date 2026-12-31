@@ -1,215 +1,222 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// Fail-closed whole-envelope verifier decoding, spoken-only transcript wrapper stripping, and ordered burst consensus signatures.
-// Pure ES2024 module with zero imports and zero regular expressions.
+const decisions = ['approve', 'revise', 'reject'];
+const record = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+const conflict = 'contradictory_verifier_fields';
 
-const QUESTION_CHARS = new Set(['?', '？', '؟']);
-const NEGATION_WORDS = new Set([
-  'reject', 'rejected', 'revise', 'revision', 'no', 'not', 'dont', 'never',
-  'refuse', 'refused', 'deny', 'denied', 'abort', 'stop', 'wait', 'hold',
-  'unsafe', 'invalid', 'wrong', 'mismatch', 'terminate', 'false',
-]);
-const CJK_NEG_CHARS = new Set(['不', '未', '否', '拒', '禁', '錯', '错']);
-const ALLOWED_APPROVE_TOKENS = new Set(['approve', 'approved', 'verdict']);
-
-function tokenizeAsciiAndWords(text) {
-  const out = [];
-  let cur = '';
-  for (const ch of String(text ?? '').toLowerCase()) {
-    const cp = ch.codePointAt(0) ?? 0;
-    const isWord = (cp >= 0x61 && cp <= 0x7a) || (cp >= 0x30 && cp <= 0x39) || cp === 0x5f;
-    if (isWord) cur += ch;
-    else if (cur) { out.push(cur); cur = ''; }
-  }
-  if (cur) out.push(cur);
-  return out;
-}
-
-function unwrapSingleJsonFence(trimmed) {
-  if (!trimmed.startsWith('```') || !trimmed.endsWith('```')) return trimmed;
-  const firstNl = trimmed.indexOf('\n');
-  if (firstNl < 0) return trimmed;
-  const header = trimmed.slice(3, firstNl).trim().toLowerCase();
-  if (header !== '' && header !== 'json') return trimmed;
-  const body = trimmed.slice(firstNl + 1, -3).trim();
-  return body.includes('```') ? trimmed : body;
-}
-
-function normDecisionField(val) {
-  if (typeof val === 'boolean') return val ? 'approve' : 'reject';
-  if (typeof val !== 'string') return '';
-  const low = val.trim().toLowerCase();
-  if (low === 'approve' || low === 'approved') return 'approve';
-  if (low === 'revise' || low === 'revision') return 'revise';
-  if (low === 'reject' || low === 'rejected' || low === 'deny' || low === 'refuse') return 'reject';
-  return 'invalid';
-}
-
-function parseNestedObject(val) {
-  if (val && typeof val === 'object' && !Array.isArray(val)) return val;
-  if (typeof val === 'string' && val.trim().startsWith('{') && val.trim().endsWith('}')) {
-    try {
-      const parsed = JSON.parse(val);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-export function decodeVerifierEnvelope(raw, {
-  adapterFormat = 'auto',
-  parseSuggested = null,
-} = {}) {
-  const makeVerify = (verdict, issues = [], suggestedPlan = null) => Object.freeze({
-    irKind: 'verify',
-    verdict,
-    issues: Object.freeze([...issues]),
-    suggestedPlan,
-    confidence: 1,
+function envelope(verdict, issues = [], suggestedPlan = null, confidence = 0) {
+  return Object.freeze({
+    irKind: 'verify', verdict, issues: Object.freeze(issues), suggestedPlan,
+    confidence: Number.isFinite(confidence) ? Math.max(0, Math.min(1, confidence)) : 0,
   });
+}
+const reject = issue => envelope('reject', [issue]);
 
-  const trimmed = String(raw ?? '').trim();
-  if (!trimmed) return makeVerify('reject', ['empty_verifier_reply']);
-
-  const candidate = unwrapSingleJsonFence(trimmed);
-  const looksWholeJson = candidate.startsWith('{') && candidate.endsWith('}');
-
-  if (looksWholeJson) {
-    let obj;
-    try {
-      obj = JSON.parse(candidate);
-    } catch {
-      return makeVerify('reject', ['malformed_verifier_json']);
-    }
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-      return makeVerify('reject', ['invalid_verifier_envelope']);
-    }
-    const collected = [];
-    for (const src of [obj, parseNestedObject(obj.arguments), parseNestedObject(obj.result)]) {
-      if (!src) continue;
-      if (src.verdict !== undefined) collected.push(normDecisionField(src.verdict));
-      if (src.approved !== undefined) collected.push(normDecisionField(src.approved));
-      if (src.decision !== undefined) collected.push(normDecisionField(src.decision));
-    }
-    if (!collected.length || collected.includes('invalid') || typeof obj.verdict !== 'string') {
-      return makeVerify('reject', ['missing_or_invalid_verdict_field']);
-    }
-    if (new Set(collected).size > 1) {
-      return makeVerify('reject', ['contradictory_verifier_fields']);
-    }
-    const verdict = collected[0];
-    const suggested = obj.suggestedPlan
-      ? (typeof parseSuggested === 'function' ? parseSuggested(trimmed, obj) ?? obj.suggestedPlan : obj.suggestedPlan)
-      : (typeof parseSuggested === 'function' && verdict !== 'approve' ? parseSuggested(trimmed, obj) : null);
-    const issues = Array.isArray(obj.issues)
-      ? obj.issues.map(String)
-      : (obj.issues ? [String(obj.issues)] : (verdict === 'approve' ? [] : [trimmed]));
-    return makeVerify(verdict, issues, suggested ?? null);
+// JSON.parse keeps only the last duplicate. Check decoded keys in each object
+// of the already validated document, skipping quoted strings and escaped bytes.
+function parseDocument(text) {
+  const value = JSON.parse(text), stack = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '{') stack.push(new Set());
+    if (text[i] === '}') stack.pop();
+    if (text[i] !== '"') continue;
+    const start = i;
+    while (text[++i] !== '"') if (text[i] === '\\') i++;
+    let end = i + 1;
+    while (text[end] && !text[end].trim()) end++;
+    if (text[end] !== ':') continue;
+    const k = JSON.parse(text.slice(start, i + 1)), seen = stack.at(-1);
+    if (seen.has(k)) throw conflict;
+    seen.add(k);
   }
+  return value;
+}
 
-  if (adapterFormat === 'json_only') {
-    return makeVerify('reject', ['expected_json_verifier_envelope']);
-  }
-
-  if (trimmed.includes('{') || trimmed.includes('}') || [...trimmed].some((c) => QUESTION_CHARS.has(c) || CJK_NEG_CHARS.has(c))) {
-    return makeVerify('reject', [trimmed]);
-  }
-
-  const toks = tokenizeAsciiAndWords(trimmed);
-  if (!toks.length || toks.some((t) => NEGATION_WORDS.has(t))) {
-    const isRevise = toks.includes('revise') || toks.includes('revision');
-    const sug = typeof parseSuggested === 'function' ? parseSuggested(trimmed, null) : null;
-    if (isRevise && sug && !toks.includes('reject') && !toks.includes('rejected')) {
-      return makeVerify('revise', [trimmed], sug);
+function consistent(root) {
+  const pending = [root];
+  let seen;
+  while (pending.length) {
+    let obj = pending.pop();
+    if (typeof obj === 'string') obj = parseDocument(obj);
+    if (Array.isArray(obj)) {
+      for (const child of obj) pending.push(child);
+      continue;
     }
-    return makeVerify('reject', [trimmed], sug ?? null);
+    if (!record(obj)) return false;
+    for (const field of ['verdict', 'approved', 'decision']) {
+      if (!Object.hasOwn(obj, field)) continue;
+      const v = obj[field];
+      if (field === 'approved' && typeof v !== 'boolean') return false;
+      const decision = field === 'approved' ? (v ? 'approve' : 'reject') : v;
+      if (seen !== undefined && decision !== seen) return false;
+      seen = decision;
+    }
+    for (const key of ['arguments', 'result']) if (obj[key] != null) pending.push(obj[key]);
   }
+  return true;
+}
 
-  const nonEmptyLines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
-  if (nonEmptyLines.length === 1 && toks.some((t) => t === 'approve' || t === 'approved') && toks.every((t) => ALLOWED_APPROVE_TOKENS.has(t))) {
-    return makeVerify('approve', []);
+function fromJSON(text, parseSuggested) {
+  try {
+    const obj = parseDocument(text);
+    if (!consistent(obj)) return reject(conflict);
+    if (!Object.hasOwn(obj, 'verdict') || !decisions.includes(obj.verdict)) return reject('invalid_verifier_verdict');
+    const issues = Array.isArray(obj.issues) ? obj.issues.filter(s => typeof s === 'string') : [];
+    let plan = null;
+    const suggestion = obj.suggestedPlan ?? obj.suggested;
+    if (obj.verdict === 'revise' && suggestion != null) {
+      try {
+        const value = parseSuggested ? parseSuggested(suggestion) : suggestion;
+        if (record(value) && typeof value.then !== 'function') plan = value;
+      } catch { issues.push('malformed_suggested_plan'); }
+    }
+    return envelope(obj.verdict, issues, plan, obj.confidence);
+  } catch (error) {
+    return reject(error === conflict ? conflict : 'malformed_verifier_json');
   }
+}
 
-  return makeVerify('reject', [trimmed]);
+export function decodeVerifierEnvelope(raw, { adapterFormat = 'auto', parseSuggested = null } = {}) {
+  if (typeof raw !== 'string' || !['auto', 'json_only', 'line_or_json', 'molmo_point'].includes(adapterFormat)) {
+    return reject('invalid_verifier_envelope');
+  }
+  let text = raw.trim();
+  const fence = '```';
+  if (text.startsWith(fence) && text.endsWith(fence)) {
+    text = text.slice(3, -3).trim();
+    if (text.slice(0, 4).toLowerCase() === 'json' && !text[4]?.trim()) text = text.slice(4).trim();
+  }
+  if (text.startsWith('{') && text.endsWith('}')) return fromJSON(text, parseSuggested);
+  if (adapterFormat === 'json_only') return reject('expected_verifier_json');
+
+  // A whole-token grammar rules out prose, negation, questions and mixed decisions.
+  let token = text.toLowerCase();
+  if (token.startsWith('verdict')) {
+    const rest = token.slice(7).trimStart();
+    if (rest[0] === ':' || rest[0] === '=') token = rest.slice(1).trimStart();
+  }
+  if (token === 'approved') token = 'approve';
+  return decisions.includes(token) ? envelope(token) : reject('invalid_verifier_verdict');
 }
 
 export function unwrapSpokenEnvelope(raw, { spoken = false } = {}) {
-  const s = String(raw ?? '');
-  if (spoken !== true) return s;
-  const trimmed = s.trim();
-  const low = trimmed.toLowerCase();
-  const wm = 'where a name may be spelled differently:';
-  const wi = low.startsWith('what the person says in the recording') ? low.indexOf(wm) : -1;
-  if (wi !== -1) return trimmed.slice(wi + wm.length).trim();
-  if (low.startsWith('what the person asks for in the recording:')) {
-    const em = '(in english: "';
-    const ei = low.indexOf(em);
-    if (ei !== -1) {
-      const start = ei + em.length;
-      const end = trimmed.indexOf('"', start);
-      if (end > start) return trimmed.slice(start, end).trim();
-    }
-    const q1 = trimmed.indexOf('"');
-    const q2 = q1 !== -1 ? trimmed.indexOf('"', q1 + 1) : -1;
-    if (q1 !== -1 && q2 > q1) return trimmed.slice(q1 + 1, q2).trim();
+  const literal = String(raw ?? '');
+  if (spoken !== true) return literal;
+  const text = literal.trim();
+  for (const prefix of ['What the person says in the recording:', 'What the person asks for in the recording:']) {
+    if (!text.startsWith(prefix)) continue;
+    const body = text.slice(prefix.length).trim();
+    const close = body[0] === '“' ? '”' : body[0] === '"' ? '"' : null;
+    if (close && body.length >= 2 && body.indexOf(close, 1) === body.length - 1) return body.slice(1, -1);
+    return body;
   }
-  return trimmed;
+  return literal;
 }
 
-function canonKeyChord(step) {
-  const raw = step?.key !== undefined && String(step.key).trim() !== ''
-    ? String(step.key).trim()
-    : (Array.isArray(step?.keys) ? step.keys.map((k) => String(k ?? '').trim()).filter(Boolean).join('+') : '');
-  if (!raw) return '';
-  const parts = raw.split('+').map((p) => (p === ' ' ? 'space' : p.trim().toLowerCase())).filter(Boolean);
-  if (parts.length <= 1) return parts[0] ?? '';
-  const mods = parts.slice(0, -1).sort();
-  return [...mods, parts.at(-1)].join('+');
+function token(value) {
+  if (typeof value !== 'string') throw new TypeError('invalid_token');
+  return value.trim().toLowerCase();
+}
+const aliases = new Map([
+  ['ctrl', 'control'], ['cmd', 'meta'], ['command', 'meta'], ['option', 'alt'],
+  ['esc', 'escape'], ['return', 'enter'],
+]);
+function keyName(raw) {
+  const name = raw === ' ' ? 'space' : token(raw);
+  return aliases.get(name) ?? name;
 }
 
-function serializePointOrEndpoint(pt, targetId, coordSpace, resolveEndpoint) {
-  if (typeof resolveEndpoint === 'function') return String(resolveEndpoint(pt, targetId, coordSpace) ?? '');
-  if (targetId !== null && targetId !== undefined && targetId !== '') return `id:${targetId}`;
-  if (Array.isArray(pt) && pt.length >= 2) return `pt:${coordSpace || 'view'}:${Math.round(Number(pt[0]) || 0)},${Math.round(Number(pt[1]) || 0)}`;
-  if (pt && typeof pt === 'object' && ('x' in pt || 'y' in pt)) return `pt:${coordSpace || 'view'}:${Math.round(Number(pt.x) || 0)},${Math.round(Number(pt.y) || 0)}`;
-  return pt != null ? `raw:${String(pt)}` : '';
+function chord(step) {
+  const raw = step.key ?? step.k ?? step.keyChord ?? '';
+  const keys = Array.isArray(raw) ? [...raw] : raw === '+' ? ['+'] : raw.split('+');
+  const key = keyName(keys.pop()), mods = step.modifiers ?? step.mods ?? [];
+  const names = ['alt', 'control', 'meta', 'shift'];
+  if (typeof mods === 'number') {
+    if (!Number.isInteger(mods) || mods < 0 || mods > 15) throw new TypeError('invalid_modifiers');
+    names.forEach((name, i) => { if (mods & (1 << i)) keys.push(name); });
+  } else if (record(mods)) {
+    for (const k of Object.keys(mods)) if (mods[k] === true) keys.push(k);
+  } else {
+    for (const k of Array.isArray(mods) ? mods : mods.split('+')) keys.push(k);
+  }
+  for (const k of ['alt', 'ctrl', 'meta', 'shift']) {
+    if (step[k] === true || step[k + 'Key'] === true) keys.push(k);
+  }
+  return [key, [...new Set(keys.map(keyName).filter(Boolean))].sort()];
+}
+
+function coord(p) {
+  if (!record(p)) return p;
+  if (p.x != null && p.y != null) return [p.x, p.y];
+  return p.point ?? p.coord ?? p;
+}
+
+// Compact planner fields and expanded driver fields may coexist. A conflict
+// would make the result depend on which consumer reads the proposal first.
+function checkAliases(step) {
+  for (const [a, b] of [['op', 'do'], ['button', 'btn'], ['key', 'k'], ['holdMs', 'ms'], ['coordinateSpace', 'space']]) {
+    if (step[a] != null && step[b] != null && step[a] !== step[b]) throw new TypeError('conflicting_fields');
+  }
+  if (step.x != null || step.y != null) {
+    if (![step.x, step.y].every(Number.isFinite)) throw new TypeError('invalid_point');
+    if (step.point != null && serialize(coord(step.point)) !== serialize([step.x, step.y])) {
+      throw new TypeError('conflicting_point');
+    }
+  }
+}
+
+function tuple(step, resolveEndpoint, substep) {
+  if (!record(step)) throw new TypeError('invalid_action');
+  checkAliases(step);
+  const op = token(step.op ?? step.do ?? step.action ?? step.kind);
+  if (!op) throw new TypeError('missing_operation');
+  const target = step.targetId ?? step.localControlId ?? step.target?.id ?? step.on ??
+    step.elementId ?? step.target ?? step.id;
+  const point = step.resolvedPoint ?? step.point ?? step.coord ??
+    (step.x != null ? [step.x, step.y] : step.target?.point ?? step.target?.coord);
+  function resolve(value, role) {
+    if (value == null) return null;
+    return coord(resolveEndpoint?.(value, step, role) ?? value);
+  }
+  const location = point == null && target != null && resolveEndpoint
+    ? coord(resolveEndpoint(target, step, 'point') ?? null) : resolve(point, 'point');
+  const text = substep || op === 'type' || op === 'dictate' ? step.text ?? '' : null;
+  if (text !== null && typeof text !== 'string') throw new TypeError('invalid_text');
+  const id = typeof target === 'number' && Number.isFinite(target) ? String(target) : target;
+  return [
+    op, id, location, chord(step),
+    token(step.button ?? step.btn ?? 'left'), step.holdMs ?? step.ms ?? 0, step.afterMs ?? 0, text,
+    resolve(step.from ?? step.fromOn, 'from'), resolve(step.to ?? step.toOn, 'to'),
+    step.value, step.scale, step.direction, Math.sign(step.dy ?? 0), step.surfaceId, step.url,
+    step.coordinateSpace ?? step.space, step.clickCount ?? 1,
+    step.on != null && String(step.on) !== id ? step.on : null,
+  ];
+}
+
+// Delimiter-safe tuples with stable object field order. JSON would otherwise
+// silently collapse non-finite numbers to null.
+function serialize(value) {
+  return JSON.stringify(value, (key, v) => {
+    if (typeof v === 'number' && !Number.isFinite(v)) throw new TypeError('invalid_number');
+    if (typeof v === 'function' || typeof v === 'symbol' || typeof v?.then === 'function') throw new TypeError('invalid_value');
+    if (record(v)) return Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]]));
+    return v;
+  });
 }
 
 export function canonicalBurstSignature(burst = [], { resolveEndpoint = null } = {}) {
-  if (!Array.isArray(burst) || !burst.length) return '';
-  return burst.map((s) => {
-    if (!s || typeof s !== 'object') return 'null';
-    const op = String(s.op ?? s.do ?? 'wait').trim().toLowerCase();
-    const tgt = serializePointOrEndpoint(s.point ?? (s.x !== undefined ? [s.x, s.y] : null), s.targetId ?? s.on, s.coordSpace, resolveEndpoint);
-    const to = serializePointOrEndpoint(s.to, s.toOn, s.coordSpace, resolveEndpoint);
-    const key = canonKeyChord(s);
-    const btn = String(s.button ?? 'left').toLowerCase();
-    const hold = Math.round(Number(s.holdMs) || 0);
-    const after = Math.round(Number(s.afterMs) || 0);
-    const txt = JSON.stringify(String(s.text ?? ''));
-    return `${op}@${tgt}->${to}#${key}!${btn}:${hold}+${after}=${txt}`;
-  }).join(';;');
+  if (!Array.isArray(burst)) throw new TypeError('invalid_burst');
+  return serialize(Array.from(burst, step => tuple(step, resolveEndpoint, true)));
 }
 
 export function actionsAreConsensusEqual(planA, planB, { resolveEndpoint = null } = {}) {
-  if (!planA || !planB) return false;
-  const sigOf = (p) => {
-    const op = String(p.op ?? p.do ?? '').trim().toLowerCase();
-    const tgt = serializePointOrEndpoint(p.point ?? (p.x !== undefined ? [p.x, p.y] : null), p.targetId ?? p.on, p.coordSpace, resolveEndpoint);
-    const from = p.targetId == null && p.from != null ? serializePointOrEndpoint(p.from, null, p.coordSpace, resolveEndpoint) : '';
-    const to = serializePointOrEndpoint(p.to, p.toOn, p.coordSpace, resolveEndpoint);
-    const isExactText = op === 'type' || op === 'dictate' || op === 'fill' || op === 'key' || op === 'hotkey';
-    const txt = isExactText ? JSON.stringify(String(p.text ?? '')) : String(p.text ?? '').trim().toLowerCase();
-    return JSON.stringify([
-      op, tgt, from, to, txt, canonKeyChord(p),
-      String(p.button ?? 'left').toLowerCase(), Math.round(Number(p.holdMs) || 0),
-      p.value ?? null, p.scale ?? null, String(p.direction ?? ''), Math.sign(Number(p.dy) || 0),
-      String(p.surfaceId ?? ''), String(p.url ?? ''),
-      canonicalBurstSignature(p.burst, { resolveEndpoint }),
-    ]);
-  };
-  return sigOf(planA) === sigOf(planB);
+  function signature(plan) {
+    return serialize([tuple(plan, resolveEndpoint, false), canonicalBurstSignature(plan.burst ?? [], { resolveEndpoint })]);
+  }
+  try {
+    return signature(planA) === signature(planB);
+  } catch {
+    return false;
+  }
 }

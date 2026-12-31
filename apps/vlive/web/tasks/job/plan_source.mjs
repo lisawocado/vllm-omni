@@ -16,8 +16,8 @@ const SCREEN_GUARD_CTX = new WeakMap();
 const IN_FLIGHT_STEPS = new WeakSet();
 
 const EPHEMERAL_SOURCE_KEYS = new Set([
-  'observationId', 'observation_id', 'capturedAtNs', 'captured_at_ns',
-  'singleUse', 'desktopAct', 'actionId', 'action_id',
+  'obsId', 'observationId', 'observation_id', 'capturedAtNs', 'captured_at_ns',
+  'hasImage', 'singleUse', 'desktopAct', 'actionId', 'action_id',
 ]);
 
 let actionSeq = 0;
@@ -42,17 +42,11 @@ export function readScreenScope(screen, job = null) {
 
 export function createApprovalBinding(spec = {}) {
   return Object.freeze({
-    operationId: String(spec.operationId ?? ''),
-    targetKey: spec.invalidated ? '__invalidated__' : String(spec.targetKey ?? ''),
-    recipient: String(spec.recipient ?? ''),
-    content: String(spec.content ?? ''),
-    amount: String(spec.amount ?? ''),
-    envInstanceId: String(spec.envInstanceId ?? 'web:default'),
-    surfaceKey: String(spec.surfaceKey ?? 'tab:active'),
-    docGeneration: Number(spec.docGeneration ?? 0) || 0,
-    taskRevision: Number(spec.taskRevision ?? 0) || 0,
-    invalidated: Boolean(spec.invalidated),
-    invalidReason: String(spec.invalidReason ?? ''),
+    operationId: String(spec.operationId ?? ''), targetKey: spec.invalidated ? '__invalidated__' : String(spec.targetKey ?? ''),
+    recipient: String(spec.recipient ?? ''), content: String(spec.content ?? ''), amount: String(spec.amount ?? ''),
+    envInstanceId: String(spec.envInstanceId ?? 'web:default'), surfaceKey: String(spec.surfaceKey ?? 'tab:active'),
+    docGeneration: Number(spec.docGeneration ?? 0) || 0, taskRevision: Number(spec.taskRevision ?? 0) || 0,
+    invalidated: Boolean(spec.invalidated), invalidReason: String(spec.invalidReason ?? ''),
   });
 }
 
@@ -93,14 +87,8 @@ function isSourceConsumed(screen, planSource) {
 function markSourceConsumed(screen, planSource) {
   if (!planSource || typeof planSource !== 'object' || !isSingleUseSource(screen, planSource)) return;
   CONSUMED_SOURCES.add(planSource);
-  const obsId = planSource.observationId ?? planSource.observation_id;
-  if (obsId !== undefined) {
-    const set = getConsumedObsSet(screen);
-    if (set) {
-      if (set.size >= 128) set.delete(set.values().next().value);
-      set.add(obsId);
-    }
-  }
+  const obsId = planSource.observationId ?? planSource.observation_id, set = obsId !== undefined ? getConsumedObsSet(screen) : null;
+  if (set) { if (set.size >= 128) set.delete(set.values().next().value); set.add(obsId); }
 }
 
 export function extractLookPlanSource(raw) {
@@ -223,7 +211,9 @@ export function installJobScreenPlanSource(JobScreen) {
   const origTake = proto.take;
   if (typeof origTake === 'function' && !origTake.__psProtoTake) {
     const takeWithSource = async function takeWithPlanSource(step, planSource) {
-      const effectiveSource = planSource !== undefined ? planSource : this.source;
+      const hasPinnedObs = step && typeof step === 'object' && (step.frameObsId != null || step.obsId != null || step.observationId != null || step.observation_id != null);
+      const canUseLiveSameWindow = !hasPinnedObs && planSource && planSource.singleUse === false && this.source && isSamePlanSource(planSource, this.source);
+      const effectiveSource = canUseLiveSameWindow ? this.source : (planSource !== undefined ? planSource : this.source);
       return origTake.call(this, attachActPlanSource(step, effectiveSource));
     };
     Object.defineProperty(takeWithSource, '__psProtoTake', { value: true });
@@ -242,12 +232,14 @@ export function isSingleUseSource(screen, planSource = null) {
   return Boolean(src?.singleUse || screen?.singleUseObservation);
 }
 
+const sameSourceValue = (a, b) => (Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((v, i) => Object.is(v, b[i])) : Object.is(a, b));
+
 export function isSamePlanSource(planned, current) {
   if (planned === null || planned === undefined) return true;
   if (current === null || current === undefined) return false;
   if (planned.expired === true || current.expired === true || CONSUMED_SOURCES.has(planned)) return false;
   const continuityKeys = Object.keys(planned).filter((k) => !EPHEMERAL_SOURCE_KEYS.has(k) && planned[k] !== undefined);
-  if (continuityKeys.length > 0) return continuityKeys.every((k) => Object.is(planned[k], current[k]));
+  if (continuityKeys.length > 0) return continuityKeys.every((k) => sameSourceValue(planned[k], current[k]));
   const [pObs, cObs] = [planned.observationId ?? planned.observation_id, current.observationId ?? current.observation_id];
   return pObs !== undefined || cObs !== undefined ? Object.is(pObs, cObs) : true;
 }

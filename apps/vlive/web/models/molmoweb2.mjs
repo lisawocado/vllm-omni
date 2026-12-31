@@ -254,8 +254,8 @@ function decode(role, rawText, ir = {}, ctx = {}) {
     if (role === 'grounder') return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: ir.targetQuery || ir.targetLabel || '', point: viewPt ? [Math.round(viewPt[0]), Math.round(viewPt[1])] : null, coordSpace: 'view', rationale: thought, needsGrounding: !viewPt, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
     if (role === 'verifier') {
       const ans = String(callArgs.answer ?? callArgs.text ?? '').trim();
-      const verdictText = act !== 'terminate' ? `${thought} ${text}` : callArgs.status === 'failure' ? `REJECT ${ans}` : ans ? `${thought}\n${ans}` : (thought || 'APPROVE');
-      return decodeVerifier(verdictText.trim(), viewPt, hit);
+      const verdictText = act !== 'terminate' || callArgs.status === 'failure' ? 'REJECT' : (ans || 'APPROVE');
+      return decodeVerifier(verdictText, viewPt, hit);
     }
     if (CLICK_ACTS.has(act) || (MOVE_ACTS.has(act) && (hit?.control || !viewPt))) return { ...resolveClickOrDropdown(viewPt, hit, ir, thought, String(callArgs.text ?? callArgs.target ?? '')), ...riskOpt };
     if (act === 'type') {

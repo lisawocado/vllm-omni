@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { createRemoteSurfaceAdapter, createViewportTransform } from './surface_driver.mjs';
-
 const bmp = 'data:image/bmp;base64,', maxPixels = 16777216;
 const dimensions = (w, h) => Number.isSafeInteger(w) && Number.isSafeInteger(h) && w > 0 && h > 0 && w * h <= maxPixels;
 const fault = (code, status = 0) => Object.assign(new Error(code), { code, status });
@@ -11,7 +10,6 @@ function checkToken(token) {
     throw new TypeError('A bearer token of at least 16 visible ASCII characters is required');
   }
 }
-
 export function validateBridgeOrigin(bridgeOrigin, { allowRemoteHost = false, authToken } = {}) {
   if (authToken !== undefined) checkToken(authToken);
   const raw = String(bridgeOrigin), url = new URL(raw);
@@ -24,7 +22,6 @@ export function validateBridgeOrigin(bridgeOrigin, { allowRemoteHost = false, au
         !(authority === url.hostname || authority.startsWith(url.hostname + ':'))))) throw new TypeError('Invalid bridge origin');
   return url.origin;
 }
-
 export function encodeRgbaToBmpDataUrl({ width, height, data } = {}) {
   if (!dimensions(width, height) || data?.length !== width * height * 4) return null;
   const bytes = new Uint8Array(54 + data.length), header = new DataView(bytes.buffer);
@@ -46,7 +43,6 @@ export function encodeRgbaToBmpDataUrl({ width, height, data } = {}) {
   for (let i = 0; i < bytes.length; i += 24576) url += btoa(String.fromCharCode(...bytes.subarray(i, i + 24576)));
   return url;
 }
-
 export function decodeBmpDataUrlToRgba(dataUrl) {
   if (typeof dataUrl !== 'string' || !dataUrl.startsWith(bmp) || dataUrl.length > 90000000) return null;
   try {
@@ -70,7 +66,6 @@ export function decodeBmpDataUrlToRgba(dataUrl) {
     return { width, height, data };
   } catch { return null; }
 }
-
 // Project native pixels into the same contain-fit view that the adapter inverts for input.
 function project(rgba, { width, height }) {
   const t = createViewportTransform({ surfaceWidth: width, surfaceHeight: height });
@@ -89,7 +84,6 @@ function project(rgba, { width, height }) {
   }
   return { width: 640, height: 480, data };
 }
-
 async function pixels(raw, picture) {
   const r = raw.rgba;
   if (Array.isArray(r) && dimensions(raw.width, raw.height) && r.length === raw.width * raw.height * 4) {
@@ -129,7 +123,8 @@ export async function connectHttpSurfaceBridge({
         body: body && JSON.stringify(body), redirect: 'error', credentials: 'omit', cache: 'no-store', signal: controller.signal });
       let data;
       try { data = await res.json(); } catch { throw fault('invalid_bridge_response', res.status); }
-      if (!res.ok || !data || data.ok === false) throw fault(data?.code || data?.error || 'bridge_error', res.status);
+      if (!res.ok || !data || data.ok === false) throw Object.assign(fault(data?.reason || data?.code || data?.error || 'bridge_error', res.status),
+        { preInputRefused: data?.preInputRefused === true || res.status < 500 && !res.ok });
       return data;
     }
     const timeout = new Promise((_, reject) => {
@@ -141,7 +136,11 @@ export async function connectHttpSurfaceBridge({
   if (!dimensions(meta.width, meta.height)) throw fault('invalid_surface_dimensions');
   async function readFrame() {
     last = null;
-    const r = await request('observe', {}), obsId = String(r.obsId || 'bridge-' + ++serial);
+    const r = await request('observe', {}), s = r.source ?? r, obsId = String(r.obsId ?? s.observationId ?? 'bridge-' + ++serial);
+    const ids = { obsId, observationId: obsId, observation_id: obsId, envInstanceId: s.envInstanceId,
+      surfaceKey: s.surfaceKey, windowId: s.windowId, windowGeneration: s.windowGeneration, docGeneration: s.docGeneration,
+      focusedWindowId: s.focusedWindowId, focusedElementId: s.focusedElementId ?? null, taskRevision: s.taskRevision,
+      origin: Object.freeze([...(s.origin ?? [0, 0])]), units: s.units ?? 'px', scale: s.scale ?? 1 };
     const accessDenied = r.accessDenied === true || r.privacyBlackout === true || r.excludedApp === true;
     const raw = accessDenied ? {} : { width: meta.width, height: meta.height, ...r }, src = raw.pictureDataUrl;
     const picture = typeof src === 'string' && ['bmp', 'png', 'jpeg', 'webp'].some(
@@ -153,11 +152,19 @@ export async function connectHttpSurfaceBridge({
     const controls = (Array.isArray(raw.controls) ? raw.controls : []).map((c, i) => {
       const box = Array.isArray(c.box) && c.box.length === 4 && c.box.every(Number.isFinite) ? Object.freeze(c.box.slice()) : null;
       const isPersonal = !!(c.isPersonal || c.secure || c.redacted);
-      return Object.freeze({ n: c.n ?? i + 1, tag: c.tag, kind: c.kind, elementId: c.elementId, box,
-        isPersonal, isEditable: !!c.isEditable, asks: !!c.asks, focused: !!(c.focused || c.isFocused),
+      const pos = box && { x: Number.isFinite(c.x) ? Math.round(c.x) : Math.round(box[0] + box[2] / 2),
+        y: Number.isFinite(c.y) ? Math.round(c.y) : Math.round(box[1] + box[3] / 2),
+        w: Math.round(box[2]), h: Math.round(box[3]) };
+      const asks = [c.asks, c.requiresConfirmation, c.isPurchase, c.isPrivilegeEscalation, c.isDestructive].includes(true) ||
+        c.priceAmount != null || ['irreversible_commit', 'destructive_delete', 'security_bypass'].includes(c.risk);
+      return Object.freeze({ n: c.n ?? i + 1, tag: c.tag, kind: c.kind, elementId: c.elementId, ...pos,
+        box: box && Object.freeze(box.map(Math.round)), of: c.of ?? c.ownerContext ?? '', risk: c.risk ?? 'safe_ui',
+        isPersonal, isEditable: !!c.isEditable, asks, focused: !!(c.focused || c.isFocused),
+        ...(!isPersonal && ['number', 'string'].includes(typeof c.priceAmount) && { priceAmount: c.priceAmount }),
         name: isPersonal ? 'Private field' : c.name, value: isPersonal ? '' : c.value });
     });
-    last = Object.freeze({ obsId, accessDenied, controls: Object.freeze(controls), windowTitle: raw.windowTitle ?? '',
+    const source = Object.freeze({ ...ids, hasImage: !!url, accessDenied });
+    last = Object.freeze({ ...source, source, controls: Object.freeze(controls), windowTitle: raw.windowTitle ?? '',
       isSensitiveFocus: !!raw.isSensitiveFocus, pictureDataUrl: picture && rgba ? picture : url, viewPicture: url });
     spent = false;
     return { obsId, rgba };
@@ -165,7 +172,10 @@ export async function connectHttpSurfaceBridge({
   async function sendEvent(event) {
     const a = active;
     if (!a) throw fault('no_active_dispatch');
-    const response = await request('event', { ...event, ...a.context, emergency: !!a.cancelled || !!a.signal?.aborted });
+    if (a.failure) throw a.failure;
+    const response = await request('act', { ...event, ...a.context, emergency: !!a.cancelled || !!a.signal?.aborted })
+      .catch(error => { a.failure = error; throw error; });
+    a.dispatched ||= response.dispatched !== false;
     if (response.checkReceipt?.changed === true && (event.type !== 'mouse_move' || a.context.operation === 'hover')) {
       a.checkReceipt = response.checkReceipt;
     }
@@ -173,6 +183,8 @@ export async function connectHttpSurfaceBridge({
   const core = createRemoteSurfaceAdapter({ id: meta.id, kind: meta.kind, os: meta.os, width: meta.width, height: meta.height,
     singleUseObservation: meta.singleUseObservation, readFrame, sendEvent, sleepFn, nowFn });
   const remoteMeta = Object.freeze({ ...core.capabilities, driverKind: meta.driverKind, hasAccessibilityTree: !!meta.hasAccessibilityTree,
+    supportedOps: Object.freeze([...(meta.supportedOps ?? core.capabilities.supportedOps)]),
+    directedOps: Object.freeze([...(meta.directedOps ?? ['click', 'hover', 'type'])]),
     supportsDirectedElementAct: meta.supportsDirectedElementAct === true });
   const refused = reason => ({ ok: false, status: 'refused', reason });
   async function perform(operation, opts, work) {
@@ -180,14 +192,24 @@ export async function connectHttpSurfaceBridge({
     if (!last || last.accessDenied) return refused(last ? 'protected_window_blocked' : 'missing_observation');
     if (remoteMeta.singleUseObservation && spent) return refused('consumed_single_use_frame');
     if (opts.frameObsId != null && opts.frameObsId !== last.obsId) return refused('stale_or_missing_frame_obs_id');
-    const context = { frameObsId: last.obsId, actionId: ++serial, operation, approvedCommit: opts.approvedCommit === true };
+    if (operation !== 'done' && !remoteMeta.supportedOps.includes(operation === 'dictate' ? 'type' : operation)) {
+      return refused('unsupported_operation');
+    }
+    const targetElementId = opts.targetElementId ?? opts.elementId ?? opts.expectedScope?.targetElementId ?? null;
+    const expectedScope = { ...last.source, ...opts.expectedScope, targetElementId };
+    const context = { frameObsId: last.obsId, actionId: ++serial, operation, expectedScope, approvedCommit: opts.approvedCommit === true };
     const a = active = { context, signal: opts.signal };
     try {
       const result = await work(context);
-      if (a.cancelled || a.signal?.aborted) return refused('aborted');
+      a.dispatched ||= result.dispatched === true;
+      if (a.cancelled || a.signal?.aborted) return { ...refused('aborted'), dispatched: !!a.dispatched };
       if (result.ok !== false && !['done', 'wait'].includes(operation)) spent = true;
-      return a.checkReceipt ? { ...result, checkReceipt: a.checkReceipt } : result;
-    } catch (e) { spent = true; throw e; }
+      return { ...result, dispatched: !!a.dispatched, ...(a.checkReceipt && { checkReceipt: a.checkReceipt }) };
+    } catch (e) {
+      spent = true;
+      e.dispatched = !!a.dispatched || !e.preInputRefused;
+      throw e;
+    }
     finally { active = null; }
   }
   const adapter = Object.freeze({
@@ -196,7 +218,10 @@ export async function connectHttpSurfaceBridge({
     async observe() {
       if (closing || active || reading) throw fault(closing ? 'closed' : 'bridge_busy');
       reading = true;
-      try { return await core.observe(); } finally { reading = false; }
+      try {
+        const frame = await core.observe();
+        return { ...frame, ...last.source, source: last.source, hasImage: last.hasImage, accessDenied: last.accessDenied };
+      } finally { reading = false; }
     },
     dispatch(step, options = {}) {
       return perform(step.do, { ...step, signal: options.signal }, () => core.dispatch(step, options));
@@ -213,6 +238,6 @@ export async function connectHttpSurfaceBridge({
     })();
   }
   return Object.freeze({ adapter, remoteMeta, getLastObservation: () => last, sleepFn, nowFn,
-    actElement: (payload, opts = {}) => perform(payload.do, opts, ctx => request('act_element', { ...payload, ...ctx })),
-    insertText: (text, opts = {}) => perform('type', opts, ctx => request('type', { text, ...ctx })), release, close });
+    actElement: (payload, opts = {}) => perform(payload.do, { ...opts, elementId: payload.elementId }, ctx => request('act', { ...payload, ...ctx })),
+    insertText: (text, opts = {}) => perform('type', opts, ctx => request('act', { text, ...ctx })), release, close });
 }

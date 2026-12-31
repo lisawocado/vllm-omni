@@ -54,11 +54,26 @@ export const asIntent = (ir = {}) => ({
   ...ir, irKind: 'intent', urgent: ir.urgent ?? (ir.action === 'stop' || ir.action === 'agree_no'),
 });
 
+const HEARD_PREFIXES = [
+  'what the person says in the recording. Written down from it, where a name may be spelled differently:',
+  'what the person says in the recording, first the job and then what they changed. The job as it is now, where a name may be spelled differently:',
+  'what the person says in the recording, where a name may be spelled differently:',
+];
 // Unwraps only the adapter's own spoken-transcript envelope; typed goals (`spoken: false`) are preserved verbatim.
-export const cleanSpokenJobLine = (raw, { spoken = true } = {}) => unwrapSpokenEnvelope(raw, { spoken });
+export function cleanSpokenJobLine(raw, { spoken = true } = {}) {
+  const s = String(raw ?? '');
+  if (!spoken) return s;
+  const unwrapped = unwrapSpokenEnvelope(s, { spoken: true });
+  if (unwrapped !== s) return unwrapped;
+  const t = s.trim();
+  for (const p of HEARD_PREFIXES) if (t.startsWith(p)) return t.slice(p.length).trim();
+  return s;
+}
 
 export const asObservation = (ir = {}) => {
   const coordTransform = ir.coordinateTransform ?? ir.coordTransform ?? null;
+  const explicitTyped = Object.hasOwn(ir, 'spoken') && ir.spoken === false;
+  const shouldUnwrap = !explicitTyped && (Boolean(ir.spoken) || HEARD_PREFIXES.some((p) => String(ir.jobText ?? '').trim().startsWith(p)));
   return {
     taskKind: 'job', surfaceId: DEFAULT_SURFACE_ID, url: '', surfaces: [], asSaid: ir.jobText ?? '', spoken: false, language: '',
     sound: [], screenshotUrl: '', extraImages: [], videoFrames: [], controls: [], cells: [], past: [], hints: [],
@@ -69,7 +84,7 @@ export const asObservation = (ir = {}) => {
     turnIntent: null, turnPhase: '', pageCaps: null, stepState: null, gameState: ir.gameState ?? null, targetQuery: '', targetLabel: '',
     proposals: [], critiques: [], fixes: {}, supportedOps: null, view: VIEW_BOX,
     ...ir, coordinateTransform: coordTransform, coordTransform,
-    jobText: unwrapSpokenEnvelope(ir.jobText ?? '', { spoken: Boolean(ir.spoken) }), irKind: 'observation',
+    jobText: cleanSpokenJobLine(ir.jobText ?? '', { spoken: shouldUnwrap }), irKind: 'observation',
   };
 };
 
@@ -107,10 +122,15 @@ export const asSpeech = (ir = {}) => ({ text: '', language: 'en', mode: 'read_al
 export const [createIntentIR, createObservationIR, createPlanIR, createVerifyIR, createSpeechIR] = [asIntent, asObservation, asPlan, asVerify, asSpeech];
 
 export function decodeVerifierText(raw, { adapterFormat = 'auto', parseSuggested = null } = {}) {
-  const res = decodeVerifierEnvelope(raw, { adapterFormat, parseSuggested });
+  const wrapped = typeof parseSuggested === 'function'
+    ? (s) => { const o = typeof s === 'string' ? parseJsonLoose(s) : s; return parseSuggested.length >= 2 ? parseSuggested(typeof s === 'string' ? s : JSON.stringify(s), o) : parseSuggested(s, o); }
+    : null;
+  const res = decodeVerifierEnvelope(raw, { adapterFormat, parseSuggested: wrapped });
+  const hasConf = typeof raw === 'string' && raw.includes('"confidence"');
   return asVerify({
     verdict: res.verdict, issues: [...res.issues],
-    suggestedPlan: res.suggestedPlan ? asPlan(res.suggestedPlan) : null, confidence: res.confidence,
+    suggestedPlan: res.suggestedPlan ? asPlan(res.suggestedPlan) : null,
+    confidence: hasConf ? res.confidence : (res.verdict === 'reject' ? 0 : 1),
   });
 }
 

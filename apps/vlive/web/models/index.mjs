@@ -116,7 +116,7 @@ const qwenRoleCodec = {
       }
       return asIntent({ action: lower === 'stop' || lower === 'stop!' ? 'stop' : 'new', transcript: text, language: ir.language || 'en' });
     }
-    if (role === 'verifier') return decodeVerifierText(text, { parseSuggested: (_t, o) => (o?.do ? qwenRoleCodec.decode('planner', text, ir) : null) });
+    if (role === 'verifier') return decodeVerifierText(text, { parseSuggested: (sTxt, o) => (o?.do ? qwenRoleCodec.decode('planner', sTxt, ir) : null) });
     if (role === 'grounder') {
       const at = obj?.at ?? obj?.point;
       if (Array.isArray(at) && at.length >= 2) {
@@ -238,7 +238,7 @@ const openAiJsonCodec = {
       if (obj?.answer === 'yes' || obj?.answer === 'not_yes') return asIntent({ action: obj.answer === 'yes' ? 'agree_yes' : 'agree_no', transcript: obj.answer, language: ir.language || 'en', urgent: false });
       return asIntent(obj ?? { action: text.toLowerCase() === 'stop' ? 'stop' : 'new', transcript: text });
     }
-    if (role === 'verifier') return decodeVerifierText(text, { parseSuggested: (_t, o) => ((o?.op || o?.do) ? openAiJsonCodec.decode('planner', text, ir) : null) });
+    if (role === 'verifier') return decodeVerifierText(text, { parseSuggested: (sTxt, o) => ((o?.op || o?.do) ? openAiJsonCodec.decode('planner', sTxt, ir) : null) });
     if (role === 'speaker') return asSpeech({ text: obj?.text ?? text, language: ir.language || 'en' });
     if (role === 'grounder') {
       const rawPt = obj?.point ?? obj?.at ?? obj?.coordinate;

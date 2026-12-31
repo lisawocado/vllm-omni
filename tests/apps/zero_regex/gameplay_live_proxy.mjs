@@ -201,10 +201,10 @@ export async function createLiveWireTapProxy({
   let head = GENESIS_HASH, stream = 0, closing;
   function record(path, direction, payload, fields, opaque = false) {
     const transport = fields.opcode == null ? 'http' : 'ws';
-    const { atMonoNs, atIso } = clock();
+    const { atMonoNs, atIso, clockDomain = 'local_monotonic' } = clock();
     const { frameSha256, byteLength, summary } = summarizeWirePayload(payload, { direction, transport, path, forbiddenSecrets: secrets });
     const route = path.split('?')[0];
-    const event = { seq: events.length, atMonoNs: Number(atMonoNs), atIso, direction, transport,
+    const event = { seq: events.length, atMonoNs: Number(atMonoNs), atIso, clockDomain, direction, transport,
       path: hasSecret(route, secrets) ? redact : route, statusCode: null, opcode: null, ...fields,
       byteLength, frameSha256, summary: opaque ? { omitted: true } : summary, prevEventSha256: head };
     head = sha256Hex(canonical(event));
@@ -307,7 +307,7 @@ export async function createLiveWireTapProxy({
 }
 
 export async function probeUpstreamEnvelope({
-  upstreamOrigin, gpuSnapshot = null, vllmVersion = 'unreported', timeoutMs = 3000,
+  upstreamOrigin, gpuSnapshot = null, telemetrySource = null, verifiedGpuHost = false, vllmVersion = 'unreported', timeoutMs = 3000,
 } = {}) {
   const origin = target(upstreamOrigin, ['http:', 'https:']);
   async function read(path) {
@@ -320,7 +320,9 @@ export async function probeUpstreamEnvelope({
   ]);
   if (!Array.isArray(catalog?.data)) throw new TypeError('Expected a model catalog');
   const modelIds = catalog.data.map(m => m?.id).filter(id => typeof id === 'string');
-  const loopback = ['127.0.0.1', 'localhost', '::1'].includes(unbracket(origin.hostname));
+  const host = unbracket(origin.hostname).toLowerCase();
+  const loopback = ['localhost', 'localhost.', '::1', '::', '0.0.0.0'].includes(host) || host.startsWith('127.') ||
+    host.endsWith('.localhost') || host.startsWith('::ffff:7f');
   let gpu = null;
   if (typeof gpuSnapshot?.gpuModel === 'string' && gpuSnapshot.gpuModel.trim() &&
       Number.isFinite(gpuSnapshot.vramTotalMiB) && gpuSnapshot.vramTotalMiB > 0) {
@@ -330,7 +332,10 @@ export async function probeUpstreamEnvelope({
     if (typeof driverVersion === 'string') gpu.driverVersion = driverVersion;
     if (typeof cudaVersion === 'string') gpu.cudaVersion = cudaVersion;
   }
-  const originKind = gpu ? 'live_gpu_upstream' : loopback ? 'loopback_upstream' : 'unverified_upstream';
-  return freeze({ upstreamOrigin: origin.origin, originKind, vllmVersion, modelIds, models: modelIds, capabilities,
+  // Hardware values alone cannot establish how or where they were measured.
+  const measured = gpu && telemetrySource === 'nvidia_smi' && (!loopback || verifiedGpuHost === true);
+  const source = measured ? 'nvidia_smi' : gpuSnapshot != null || telemetrySource === 'custom_injected' ? 'custom_injected' : null;
+  const originKind = measured ? 'live_gpu_upstream' : loopback && !gpu ? 'loopback_upstream' : 'unverified_upstream';
+  return freeze({ upstreamOrigin: origin.origin, originKind, telemetrySource: source, vllmVersion, modelIds, models: modelIds, capabilities,
     gpuSnapshot: gpu, gpuModel: gpu?.gpuModel ?? null, vramUsedMiB: gpu?.vramUsedMiB ?? null, vramTotalMiB: gpu?.vramTotalMiB ?? null });
 }

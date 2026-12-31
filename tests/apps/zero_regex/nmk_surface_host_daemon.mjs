@@ -3,7 +3,6 @@
 
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-
 class HostError extends Error {}
 const fail = (code, status = 400) => { throw Object.assign(new HostError(code), { code, status }); };
 const buttons = ['left', 'middle', 'right'];
@@ -24,7 +23,6 @@ function keyInfo({ key, modifiers = 0 }) {
   return { vk, mac, code, q: qkeys[index] ?? k, x: xkeys[index] ?? (fn ? key : k),
     modifier: ({ 2: 'ctrl', 4: 'meta_l', 8: 'shift' })[modifiers] };
 }
-
 // This describes host API calls only. It never starts a process or evaluates command text.
 export function buildOsActionCommands(osKind, event, { display = ':99', width = 1920, height = 1080 } = {}) {
   const { type, x, y, button = 'left', text, dy, modifiers = 0 } = event;
@@ -87,22 +85,37 @@ export function buildOsActionCommands(osKind, event, { display = ':99', width = 
   } else events.push(btn(button, down));
   return [{ execute: 'input-send-event', arguments: { events } }];
 }
-
+const operations = ['click', 'hover', 'drag', 'type', 'key', 'scroll'];
+const intersect = list => Object.freeze([...operations.filter(op => !list || list.includes(op)), 'wait']);
+const identity = ['envInstanceId', 'surfaceKey', 'windowId', 'windowGeneration', 'docGeneration', 'taskRevision', 'units', 'scale'];
+const refused = () => ({ ok: false, status: 'refused', reason: 'host_scope_changed', preInputRefused: true, effectOccurred: false });
+const scopedClone = (v, backend = {}) => structuredClone(Object.fromEntries(
+  [...identity, 'focusedWindowId', 'focusedElementId', 'origin'].map(k => [k, k in v ? v[k] : backend[k]])));
 export function createVirtualFramebufferBackend({
   kind = 'desktop', os = 'linux', width = 1920, height = 1080, singleUseObservation = kind === 'vm_remote',
-  windowTitle = 'Sandbox Desktop', sandboxRect = null,
+  windowTitle = 'Sandbox Desktop', sandboxRect = null, envInstanceId = kind === 'vm_remote' ? 'vm:qemu0' : 'desktop:local',
+  windowId = 'win_A', surfaceKey, focusedWindowId, windowGeneration = 1, docGeneration = 1, taskRevision = 0,
+  origin = [0, 0], units = 'px', scale = 1, supportedOps, controls = [],
 } = {}) {
   const events = [], capabilities = Object.freeze({ id: 'surface:virtual', kind, os, width, height, singleUseObservation,
-    hasAccessibilityTree: false, supportsDirectedElementAct: false, driverKind: kind === 'vm_remote' ? 'vm_remote' : 'native_os' });
+    supportedOps: intersect(supportedOps), hasAccessibilityTree: !!controls.length, supportsDirectedElementAct: false,
+    driverKind: kind === 'vm_remote' ? 'vm_remote' : 'native_os' });
   let moves = 0;
   return {
-    capabilities, events, sandboxRect, windowTitle, accessDenied: false, isSensitiveFocus: false,
+    capabilities, events, sandboxRect, windowTitle, accessDenied: false, isSensitiveFocus: false, controls,
+    envInstanceId, windowGeneration, docGeneration, taskRevision, origin, units, scale, focusedElementId: null,
+    get windowId() { return windowId; },
+    set windowId(id) { if (id !== windowId) { this.windowGeneration++; this.docGeneration++; windowId = id; } },
+    get surfaceKey() { return surfaceKey ?? 'window:' + windowId; }, set surfaceKey(v) { surfaceKey = v; },
+    get focusedWindowId() { return focusedWindowId ?? windowId; }, set focusedWindowId(v) { focusedWindowId = v; },
+    peekScope() { return scopedClone(this); },
     getEvents: () => events.slice(),
     setWindowTitle(title) { this.windowTitle = title; },
     observe() {
       const colors = Array.from({ length: 256 }, (_, i) => (i * 3 + moves * 37) % 224);
-      const data = colors.flatMap(v => [v, v, v, 255]);
-      return { windowTitle: this.windowTitle, isSensitiveFocus: this.isSensitiveFocus, controls: [],
+      const data = colors.flatMap(v => [v, v, v, 255]), obsId = randomUUID();
+      return { ...scopedClone(this), obsId, observationId: obsId, observation_id: obsId, hasImage: false,
+        windowTitle: this.windowTitle, isSensitiveFocus: this.isSensitiveFocus, controls: this.controls,
         accessDenied: this.accessDenied, rgba: { width: 16, height: 16, data } };
     },
     sendEvent(e) {
@@ -112,12 +125,10 @@ export function createVirtualFramebufferBackend({
     insertText(text) { this.sendEvent({ type: 'type', text }); },
   };
 }
-
 const digest = v => createHash('sha256').update(v).digest();
-const endpoints = ['capabilities', 'observe', 'event', 'act_element', 'type', 'release'];
+const endpoints = ['capabilities', 'observe', 'act', 'event', 'act_element', 'type', 'release'];
 async function bodyOf(req) {
-  const chunks = [];
-  let bytes = 0;
+  const chunks = []; let bytes = 0;
   for await (const chunk of req) {
     if ((bytes += chunk.length) > 65536) fail('request_too_large', 413);
     chunks.push(chunk);
@@ -130,9 +141,10 @@ async function bodyOf(req) {
 }
 const guardControl = (c, allowed) => {
   if (c?.isPersonal) fail('sensitive_control', 403);
-  if (c?.asks && !allowed) fail('AWAITING_CONFIRMATION', 403);
+  const asks = [c.asks, c.requiresConfirmation, c.isPrivilegeEscalation, c.isPurchase, c.isDestructive].includes(true) ||
+    c.priceAmount != null || ['irreversible_commit', 'destructive_delete', 'security_bypass'].includes(c.risk);
+  if (asks && !allowed) fail('AWAITING_CONFIRMATION', 403);
 };
-
 export async function createSurfaceHostDaemon({
   backend, authToken, host = '127.0.0.1', port = 0, allowedOrigins = [],
   blockedWindowTokens = ['password', 'keychain', '1password', 'sudo', 'polkit', 'uac', 'credential'],
@@ -141,7 +153,8 @@ export async function createSurfaceHostDaemon({
   if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(host)) fail('loopback_required');
   if (typeof authToken !== 'string' || authToken.length < 16 || [...authToken].some(c => c < '!' || c > '~')) fail('invalid_token');
   if (!Number.isInteger(deadManTimeoutMs) || deadManTimeoutMs < 1 || deadManTimeoutMs > 2147483647) fail('invalid_timeout');
-  const secret = digest('Bearer ' + authToken), origins = new Set(allowedOrigins), caps = backend.capabilities;
+  const secret = digest('Bearer ' + authToken), origins = new Set(allowedOrigins);
+  const caps = { ...backend.capabilities, supportedOps: intersect(backend.capabilities.supportedOps) };
   const { width, height } = caps, scale = Math.min(640 / width, 480 / height);
   if (![width, height].every(v => Number.isSafeInteger(v) && v > 0)) fail('invalid_surface_dimensions');
   const dx = (640 - width * scale) / 2, dy = (480 - height * scale) / 2;
@@ -176,28 +189,30 @@ export async function createSurfaceHostDaemon({
   }
   async function observe() {
     frame = spent = null;
-    const r = await backend.observe(), obsId = randomUUID();
+    const r = await backend.observe(), src = scopedClone(r.source ?? r, backend);
+    const obsId = String(r.obsId ?? r.observationId ?? r.observation_id ?? randomUUID());
+    if (!obsId || !src.windowId || !src.surfaceKey || !src.envInstanceId || !['px', 'dip'].includes(src.units) ||
+        !Number.isFinite(src.scale) || src.scale <= 0 || !Array.isArray(src.origin) || src.origin.length !== 2 ||
+        !src.origin.every(Number.isFinite) || !Number.isSafeInteger(src.taskRevision) || src.taskRevision < 0 ||
+        ![src.windowGeneration, src.docGeneration].every(v => Number.isSafeInteger(v) && v > 0)) fail('invalid_scope', 502);
+    const ids = { ...src, obsId, observationId: obsId, observation_id: obsId, hasImage: !!r.pictureDataUrl };
     if (protectedState(r)) {
       await release();
-      return frame = { obsId, accessDenied: true, windowTitle: '', controls: [], pictureDataUrl: '', isSensitiveFocus: true };
+      return frame = { ...ids, accessDenied: true, hasImage: false, windowTitle: '', controls: [], pictureDataUrl: '', isSensitiveFocus: true };
     }
-    const controls = (r.controls ?? []).map(c => c.isPersonal || c.secure || c.redacted ? {
+    const controls = structuredClone(r.controls ?? []).map(c => c.isPersonal || c.secure || c.redacted ? {
       n: c.n, tag: c.tag, kind: 'field', name: 'Private field', isEditable: true, isPersonal: true, elementId: c.elementId,
-      box: c.box, focused: !!c.focused, value: '' } : c);
-    frame = { obsId, accessDenied: false, windowTitle: r.windowTitle ?? '', controls,
+      box: c.box, x: c.x, y: c.y, w: c.w, h: c.h, focused: !!c.focused, value: '' } : c);
+    frame = { ...ids, accessDenied: false, windowTitle: r.windowTitle ?? '', controls,
       isSensitiveFocus: !!r.isSensitiveFocus || controls.some(c => c.focused && c.isPersonal) };
     const rgba = r.rgba && { width: r.rgba.width, height: r.rgba.height, data: Array.from(r.rgba.data) };
     return { ...frame, pictureDataUrl: r.pictureDataUrl ?? '', rgba };
   }
-
   // Reserve one VM frame for one logical gesture, including its constituent low-level events.
   function reserve(b, type) {
     if ((caps.singleUseObservation || b.frameObsId != null) && b.frameObsId !== frame.obsId) fail('stale_or_missing_frame_obs_id', 409);
     if (!caps.singleUseObservation) return;
-    if (!spent) {
-      spent = { id: b.actionId, operation: b.operation, aiming: type === 'mouse_move' };
-      return;
-    }
+    if (!spent) { spent = { id: b.actionId, operation: b.operation, aiming: type === 'mouse_move' }; return; }
     if (b.actionId != null && b.actionId === spent.id && b.operation === spent.operation) {
       const expected = b.operation === 'key' ? 'key_down' : ['click', 'drag'].includes(b.operation) ? 'mouse_down' : '';
       if (spent.aiming && type === expected) { spent.aiming = false; return; }
@@ -250,10 +265,41 @@ export async function createSurfaceHostDaemon({
   }
   async function handle(route, b) {
     if (route === 'capabilities') return caps;
-    if (route === 'release') return release();
-    if (route === 'observe') return observe();
+    if (route === 'release' || route === 'observe') return route === 'release' ? release() : observe();
+    const expected = b.expectedScope;
+    if (route === 'act') {
+      if (!frame || !expected || expected.observationId !== frame.obsId) return refused();
+      route = b.event || b.type ? 'event' : b.elementId != null ? 'act_element' : 'type';
+    }
     if (!frame) await observe();
     if (protectedState(frame)) { await release(); fail('protected_window_blocked', 403); }
+    let live;
+    try { live = backend.peekScope ? await backend.peekScope() : backend; }
+    catch { live = null; }
+    if (!live || typeof live !== 'object') { if (held.size) await release(); return refused(); }
+    if (protectedState(live)) { await release(); fail('protected_window_blocked', 403); }
+    const same = v => v && identity.every(k => frame[k] === v[k]) && Array.isArray(v.origin) &&
+      v.origin.length === 2 && frame.origin.every((n, i) => n === v.origin[i]);
+    const scope = scopedClone(live, backend);
+    if (!same(scope) || scope.focusedWindowId != null && scope.focusedWindowId !== frame.windowId ||
+        frame.focusedWindowId != null && frame.focusedWindowId !== frame.windowId ||
+        (scope.focusedElementId ?? null) !== (frame.focusedElementId ?? null) || live.isSensitiveFocus && !frame.isSensitiveFocus ||
+        expected && (!same(expected) || expected.observationId !== frame.obsId ||
+          expected.focusedWindowId != null && expected.focusedWindowId !== frame.windowId ||
+          expected.focusedElementId != null && expected.focusedElementId !== frame.focusedElementId ||
+          route === 'act_element' && expected.targetElementId !== b.elementId)) {
+      if (held.size) await release();
+      return refused();
+    }
+    const type = (b.event ?? b).type, pointer = ['click', 'drag', 'key'].includes(b.operation) ? b.operation : 'hover';
+    const op = route === 'type' ? 'type' : route === 'act_element' ? b.do : ['key_down', 'key_up'].includes(type) ? 'key' :
+      type === 'wheel' ? 'scroll' : type === 'mouse_move' ? pointer : b.operation === 'drag' ? 'drag' : 'click';
+    if (expected?.targetElementId != null && route !== 'act_element') {
+      const matches = frame.controls.filter(c => c.elementId === expected.targetElementId);
+      if (matches.length !== 1) return refused();
+      guardControl(matches[0], b.approvedCommit === true);
+    }
+    if (op && !caps.supportedOps.includes(op === 'dictate' ? 'type' : op)) fail('unsupported_operation', 403);
     const approved = b.approvedCommit === true;
     let result;
     if (route === 'event') result = await event(b, approved);
@@ -283,12 +329,10 @@ export async function createSurfaceHostDaemon({
     }
     if (result?.ok === false) fail('driver_refused', 403);
     const c = result?.checkReceipt ?? result;
-    return { ok: true, checkReceipt: { changed: c?.changed === true, receiptText: c?.receiptText ?? '' } };
+    return { ok: true, dispatched: result?.dispatched !== false, checkReceipt: { changed: c?.changed === true, receiptText: c?.receiptText ?? '' } };
   }
-
   const server = createServer(async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store'); res.setHeader('Content-Type', 'application/json');
     try {
       const h = req.headers, list = req.headersDistinct;
       if (list.host?.length !== 1 || h.host.toLowerCase() !== authority) fail('host_forbidden', 403);
@@ -324,15 +368,12 @@ export async function createSurfaceHostDaemon({
     server.once('error', bad);
     server.listen(port, host.includes(':') ? '::1' : '127.0.0.1', () => { server.off('error', bad); ok(); });
   });
-  const address = server.address();
-  authority = (host.includes(':') ? '[::1]' : '127.0.0.1') + ':' + address.port;
+  authority = (host.includes(':') ? '[::1]' : '127.0.0.1') + ':' + server.address().port;
   const origin = 'http://' + authority;
-  function close() {
-    return closing ??= (async () => {
-      const ended = new Promise(ok => server.close(ok));
-      for (const socket of sockets) socket.destroy();
-      await tail; await release(); await backend.close?.(); await ended;
-    })();
-  }
-  return Object.freeze({ origin, url: origin, bridgeOrigin: origin, port: address.port, close });
+  const close = () => closing ??= (async () => {
+    const ended = new Promise(ok => server.close(ok));
+    for (const socket of sockets) socket.destroy();
+    await tail; await release(); await backend.close?.(); await ended;
+  })();
+  return Object.freeze({ origin, url: origin, bridgeOrigin: origin, port: server.address().port, close });
 }

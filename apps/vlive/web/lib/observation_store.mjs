@@ -106,6 +106,7 @@ export function sanitizeObservationControls(controls = []) {
   const sanitized = list.map((ctrl) => {
     if (!ctrl || typeof ctrl !== 'object') return ctrl;
     const clone = deepClonePlain(ctrl);
+    if (clone.id === undefined && clone.elementId !== undefined && clone.elementId !== null) clone.id = clone.elementId;
     if (!isSensitiveControl(ctrl)) {
       clone.redacted = false;
       return deepFreeze(clone);

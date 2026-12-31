@@ -248,8 +248,12 @@ test('Canonical IR zero-copy contracts, MolmoWeb2 mimicry codec, and custom adap
     'post-checkout receipt must clarify empty basket',
   );
   assert.equal(
-    decodeRole('molmoweb2', 'verifier', 'Clicking Branches is logical.\nReply APPROVE.', authObs).verdict,
+    decodeRole('molmoweb2', 'verifier', 'VERDICT: APPROVE', authObs).verdict,
     'approve',
+  );
+  assert.equal(
+    decodeRole('molmoweb2', 'verifier', 'Clicking Branches is logical.\nDo not APPROVE.', authObs).verdict,
+    'reject',
   );
   assert.equal(
     createObservationIR({ jobText: 'what the person says in the recording. Written down from it, where a name may be spelled differently: Read Hilltop hours' }).jobText,
