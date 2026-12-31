@@ -26,6 +26,6 @@ export { agreeing, finishing, replying, sending } from './send.mjs';
 export { reallyStopping, stopping } from './stop.mjs';
 export * as tables from './tables.mjs';
 export { joined, talk } from './talk.mjs';
-export { dictating, transcribing, translating, writeDown } from './transcribe.mjs';
+export { dictating, dictationCommand, DICTATION_COMMAND_SCHEMA, parseDictationCommand, transcribing, translating, writeDown } from './transcribe.mjs';
 export { recalling } from './values.mjs';
 export { recallingAgain } from './values_again.mjs';

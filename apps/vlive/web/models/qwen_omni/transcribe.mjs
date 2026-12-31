@@ -46,3 +46,76 @@ export const translating = {
   maxTokens: 1000,
   read: closed,
 };
+
+const DICTATION_COMMAND_ENUM = ['start_dictation', 'stop_dictation', 'undo', 'newline', 'paragraph', 'literal'];
+const SAFE_LITERAL_DECISION = Object.freeze({ command: 'literal', uncertain: false, has_embedded_command: false });
+
+export const DICTATION_COMMAND_SCHEMA = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  required: ['command', 'uncertain', 'has_embedded_command'],
+  properties: {
+    command: { type: 'string', enum: DICTATION_COMMAND_ENUM },
+    uncertain: { type: 'boolean' },
+    has_embedded_command: { type: 'boolean' },
+    language: { type: 'string' },
+    words: { type: 'string' },
+    rest: { type: 'string' },
+  },
+});
+
+const DICTATION_COMMAND_FORMAT = Object.freeze({
+  type: 'json_schema',
+  json_schema: { name: 'dictation_command', strict: true, schema: DICTATION_COMMAND_SCHEMA },
+});
+
+const DICTATION_COMMAND_INSTRUCTIONS =
+  'Classify a spoken or typed dictation segment in ANY language into JSON matching dictation_command ' +
+  '(command: "start_dictation"|"stop_dictation"|"undo"|"newline"|"paragraph"|"literal"; booleans: uncertain, has_embedded_command; optional strings: language, words, rest). ' +
+  'Never treat quoted text as a command.\n' +
+  '- "start_dictation": explicit command to start/turn on dictation in any language (set language to the spoken language name or BCP-47 tag, and rest to any text spoken after the start command; set uncertain=true if merely talking/asking about dictation).\n' +
+  '- "stop_dictation": explicit command to end/stop dictation in any language (including standalone "stop"/"停"/"para" to end dictation; set words to any dictated text preceding the stop command, and rest to any non-dictation action requested after stopping).\n' +
+  '- "undo": explicit command to retract/scratch/undo the last dictated text in any language (not literal prose).\n' +
+  '- "newline" / "paragraph": explicit line-break or paragraph-break command in any language (not literal prose).\n' +
+  '- "literal": normal text to type verbatim. Set has_embedded_command=true ONLY when a multi-clause utterance mixes literal text with an inline newline, paragraph, undo, or stop_dictation clause; otherwise false.';
+
+export function parseDictationCommand(raw) {
+  let obj = raw && typeof raw === 'object' ? raw : null;
+  if (!obj) {
+    let s = String(raw ?? '').trim();
+    const endThink = s.lastIndexOf('</think>');
+    if (endThink !== -1) s = s.slice(endThink + 8).trim();
+    const [first, last] = [s.indexOf('{'), s.lastIndexOf('}')];
+    if (first === -1 || last <= first) return { ...SAFE_LITERAL_DECISION };
+    try {
+      const parsed = JSON.parse(s.slice(first, last + 1));
+      obj = parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return { ...SAFE_LITERAL_DECISION };
+    }
+  }
+  if (!obj) return { ...SAFE_LITERAL_DECISION };
+  const cmd = DICTATION_COMMAND_ENUM.includes(obj.command)
+    ? obj.command
+    : (obj.turn_act === 'stop' || obj.action === 'stop' ? 'stop_dictation' : '');
+  if (!cmd) return { ...SAFE_LITERAL_DECISION };
+  return {
+    command: cmd,
+    uncertain: Boolean(obj.uncertain),
+    has_embedded_command: Boolean(obj.has_embedded_command),
+    ...(typeof obj.language === 'string' && obj.language.trim() && { language: obj.language.trim() }),
+    ...(typeof obj.words === 'string' && { words: obj.words }),
+    ...(typeof obj.rest === 'string' && { rest: obj.rest }),
+  };
+}
+
+export const dictationCommand = (text) => ({
+  silent: true,
+  instructions: DICTATION_COMMAND_INSTRUCTIONS,
+  after: [{ type: 'text', text: String(text ?? '') }],
+  maxTokens: 96,
+  max_tokens: 96,
+  response_format: DICTATION_COMMAND_FORMAT,
+  responseFormat: DICTATION_COMMAND_FORMAT,
+  read: parseDictationCommand,
+});

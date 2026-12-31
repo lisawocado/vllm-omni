@@ -5,6 +5,7 @@ import { syncPermissionEpoch } from '../lib/observation_store.mjs';
 import { CHUNK_MS, errorOf, SAMPLE_RATE } from '../lib/protocol.mjs';
 import * as modelRegistry from '../models/index.mjs';
 import { activeModel, question } from '../models/index.mjs';
+import { createSessionCommandOf } from './dictation.mjs';
 import { isRetryableRealtimeError, negotiateVisualTransport, SERVER_BUSY } from './duplex_guard.mjs';
 import * as liveLoop from './live_loop.mjs';
 import { Microphone, NO_MICROPHONE } from './microphone.mjs';
@@ -60,15 +61,16 @@ export class Session {
       }
     }
 
-    const workerProps = this.#initWorker(config.worker);
+    const [workerProps, sessionAsk] = [this.#initWorker(config.worker), this.#wrapGraphAsk((parts, signal) => this.#askList(parts, signal), false)];
+    const commandOf = createSessionCommandOf(config, task, this.#loop, sessionAsk, this.#graphQuestions);
     // ---- Agent & task-controller wiring
     this.agent = new this.#loop.Agent({
       screen,
       task,
       note: (kind, fields) => this.#noted(kind, fields),
-      ask: this.#wrapGraphAsk((parts, signal) => this.#askList(parts, signal), false),
+      ask: sessionAsk,
       ...workerProps,
-      ...(typeof (config.commandOf ?? task?.commandOf) === 'function' && { commandOf: config.commandOf ?? ((seg, sig) => task.commandOf(seg, sig, this.#graphQuestions)) }),
+      ...(commandOf && { commandOf }),
       isSplit: Boolean(workerProps.isSplit || this.#graph?.plannerRequiresTranscript),
       recorded: () => this.#recording.sentence,
       askSend: task.asksSend && (() => this.#controller.askSend()),

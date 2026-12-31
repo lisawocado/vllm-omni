@@ -4,13 +4,14 @@
 // Model-driven & protocol-compliant dictation session wrapper (`dictate(words)`, `unsay()`, `createDictationCommandClassifier`).
 // Contains zero natural-language word lists and zero regular expressions.
 import { detectWritingScripts, holds, inferLanguageFromScripts, isWordGrapheme, normalizeTokens, plain } from '../lib/text.mjs';
-import { dictating } from '../models/index.mjs';
+import { dictating, dictationCommand, parseDictationCommand } from '../models/index.mjs';
 
 const QUOTE_SPANS = [['"', '"'], ['“', '”'], ['„', '“'], ['„', '”'], ['‚', '‘'], ['‚', '’'], ['‘', '’'], ['「', '」'], ['『', '』'], ['《', '》'], ['«', '»'], ['‹', '›']];
 const CLAUSE_PUNCT = new Set(['.', ',', ';', ':', '!', '?', '。', '，', '、', '；', '：', '！', '？', '…']);
 const COMMA_PUNCT = new Set([',', '，', '、']);
 const VALID_COMMANDS = new Set(['start_dictation', 'stop_dictation', 'undo', 'newline', 'paragraph', 'literal']);
 const PHRASE_COMMANDS = new Set(['stop_dictation', 'undo', 'newline', 'paragraph']);
+const SAFE_LITERAL = Object.freeze({ command: 'literal', uncertain: false, has_embedded_command: false });
 const LANG_DISPLAY = new Intl.DisplayNames(['en'], { type: 'language' });
 
 function findQuotedEnd(src, idx) {
@@ -38,36 +39,48 @@ function parseStructuredEnvelope(raw) {
   if (raw && typeof raw === 'object') return raw;
   const s = String(raw ?? '').trim();
   if (!s.startsWith('{') || !s.endsWith('}')) return null;
-  try {
-    const obj = JSON.parse(s);
-    return obj && typeof obj === 'object' ? obj : null;
-  } catch {
-    return null;
-  }
+  try { const obj = JSON.parse(s); return obj && typeof obj === 'object' ? obj : null; } catch { return null; }
 }
 
-function wireCommandOf(toks) {
-  const wire = toks.join('_');
-  return VALID_COMMANDS.has(wire) && wire !== 'literal' ? wire : '';
-}
+const wireCommandOf = (toks) => { const w = toks.join('_'); return VALID_COMMANDS.has(w) && w !== 'literal' ? w : ''; };
 
 export const createDictationCommandClassifier = (classifyFn) => async (segment, signal) => {
   if (typeof classifyFn !== 'function' || hasQuotedPhrase(segment)) return { command: 'literal', uncertain: false };
   const res = await classifyFn(segment, signal);
   if (!res || typeof res !== 'object') return null;
-  const cmd = VALID_COMMANDS.has(res.command)
-    ? res.command
-    : (res.turn_act === 'stop' || res.action === 'stop' ? 'stop_dictation' : '');
-  return cmd
-    ? {
-        command: cmd,
-        uncertain: Boolean(res.uncertain),
-        ...(res.language !== undefined && { language: res.language }),
-        ...(res.text !== undefined && { text: res.text }),
-        ...(res.rest !== undefined && { rest: res.rest }),
-      }
-    : null;
+  const cmd = VALID_COMMANDS.has(res.command) ? res.command : (res.turn_act === 'stop' || res.action === 'stop' ? 'stop_dictation' : '');
+  return cmd ? { command: cmd, uncertain: Boolean(res.uncertain), ...(res.has_embedded_command !== undefined && { has_embedded_command: Boolean(res.has_embedded_command) }), ...(res.language !== undefined && { language: res.language }), ...(res.words !== undefined && { words: res.words }), ...(res.text !== undefined && { text: res.text }), ...(res.rest !== undefined && { rest: res.rest }) } : null;
 };
+
+export function createSessionCommandOf(config, task, loop, sessionAsk, graphQuestions = null) {
+  if (typeof config?.commandOf === 'function') return config.commandOf;
+  if (typeof task?.commandOf === 'function') return (seg, sig) => task.commandOf(seg, sig, graphQuestions ?? sessionAsk);
+  if (!loop?.hasDictation || typeof sessionAsk !== 'function') return undefined;
+  const cache = new Map();
+  let noSchema = false;
+  return createDictationCommandClassifier(async (segment, sig) => {
+    const key = String(segment ?? '').trim();
+    if (!key) return SAFE_LITERAL;
+    const wire = wireCommandOf(normalizeTokens(segment));
+    if (wire) return { command: wire, uncertain: false, has_embedded_command: false };
+    if (cache.has(key)) { const hit = cache.get(key); cache.delete(key); cache.set(key, hit); return hit; }
+    const baseReq = dictationCommand(segment), strip = { ...baseReq, response_format: undefined, responseFormat: undefined };
+    let raw;
+    try {
+      raw = await sessionAsk(noSchema ? strip : baseReq, sig);
+    } catch (err) {
+      if (sig?.aborted || err?.name === 'AbortError') throw err;
+      const msg = String(err?.message ?? '');
+      if (noSchema || !(err?.status === 400 || err?.status === 422 || msg.includes('400') || msg.includes('422'))) return SAFE_LITERAL;
+      noSchema = true;
+      try { raw = await sessionAsk(strip, sig); } catch (err2) { if (sig?.aborted || err2?.name === 'AbortError') throw err2; return SAFE_LITERAL; }
+    }
+    const parsed = parseDictationCommand(raw);
+    if (cache.size >= 64) cache.delete(cache.keys().next().value);
+    cache.set(key, parsed);
+    return parsed;
+  });
+}
 
 export function classifyDictationCommand(segment, { alone: _alone = false, structured = null } = {}) {
   if (hasQuotedPhrase(segment)) return { command: 'literal', phrase: '', matchedStop: '' };
@@ -136,15 +149,18 @@ function runDictatedIn(text, wholeEnv = null, partEnvs = null, fromClassifier = 
 
 export function dictatedIn(text, structured = null, signal = undefined) {
   if (typeof structured !== 'function') return runDictatedIn(text, structured);
+  if (!phraseOf(text) || (!hasQuotedPhrase(text) && wireCommandOf(normalizeTokens(text)))) return runDictatedIn(text, null);
   const parts = partsOf(text);
+  if (parts.length <= 1 && hasQuotedPhrase(text)) return runDictatedIn(text, null);
   const whole = hasQuotedPhrase(text) ? null : structured(text, signal);
   const finish = (wEnv) => {
-    if (wEnv && PHRASE_COMMANDS.has(wEnv.command)) return runDictatedIn(text, wEnv, null, true);
     if (parts.length <= 1) return runDictatedIn(text, wEnv, parts.length === 1 ? [wEnv] : null, true);
+    if (wEnv?.command === 'literal' && wEnv.has_embedded_command === false) return runDictatedIn(text, null, null, true);
+    if (wEnv?.command === 'stop_dictation' && wEnv.words !== undefined) return runDictatedIn(text, wEnv, null, true);
     const mapped = parts.map((p) => (hasQuotedPhrase(p) || wireCommandOf(normalizeTokens(p)) ? null : structured(p, signal)));
     return mapped.some((m) => m && typeof m.then === 'function')
-      ? Promise.all(mapped).then((pEnvs) => runDictatedIn(text, wEnv, pEnvs, true))
-      : runDictatedIn(text, wEnv, mapped, true);
+      ? Promise.all(mapped).then((pEnvs) => runDictatedIn(text, null, pEnvs, true))
+      : runDictatedIn(text, null, mapped, true);
   };
   return whole && typeof whole.then === 'function' ? whole.then(finish) : finish(whole);
 }
@@ -175,12 +191,7 @@ const isPrimarySubtag = (s) => s.length >= 2 && s.length <= 3 && [...s].every((c
 function displayLanguageOf(tag) {
   const primary = String(tag ?? '').trim().replaceAll('_', '-').split('-')[0].toLowerCase();
   if (!isPrimarySubtag(primary) || primary === 'und') return '';
-  try {
-    const name = LANG_DISPLAY.of(primary);
-    return name && name.toLowerCase() !== primary ? name : '';
-  } catch {
-    return '';
-  }
+  try { const name = LANG_DISPLAY.of(primary); return name && name.toLowerCase() !== primary ? name : ''; } catch { return ''; }
 }
 
 export function resolveStartLanguage(sample, hint = '') {
@@ -217,6 +228,7 @@ const isDuplexFunctionCallEvent = (event) =>
 
 export const withDictation = (loop) => ({
   ...loop,
+  hasDictation: true,
   Agent: class extends Dictation { constructor(parts) { super(loop.Agent, parts); } },
 });
 
@@ -315,21 +327,17 @@ class Dictation {
 
   #next(step) {
     const { signal } = this.#session;
-    this.#turn = this.#turn
-      .then(() => signal.throwIfAborted())
-      .then(step)
-      .catch((error) => {
-        if (!signal.aborted) this.#parts.end(error.message);
-      });
+    this.#turn = this.#turn.then(() => signal.throwIfAborted()).then(step).catch((e) => { if (!signal.aborted) this.#parts.end(e.message); });
     return this.#turn;
   }
 
-  async #resolveCommand(segment, toks, signal) {
+  async #resolveCommand(segment, toks, signal, skipClassifier = false) {
     if (!phraseOf(segment) || hasQuotedPhrase(segment)) return null;
     const parsed = parseStructuredEnvelope(segment);
     if (parsed) return parsed;
     const wire = wireCommandOf(toks);
     if (wire) return { command: wire, uncertain: false };
+    if (skipClassifier) return null;
     return typeof this.#parts.commandOf === 'function' ? this.#parts.commandOf(segment, signal) : null;
   }
 
@@ -344,7 +352,7 @@ class Dictation {
     const beginning = await this.#written(sound.slice(0, START_CHUNKS), undefined, signal);
     if (signal?.aborted) return undefined;
     const first = firstOf(beginning);
-    const env = await this.#resolveCommand(first.part, first.toks, signal);
+    const env = await this.#resolveCommand(first.part, first.toks, signal, first.toks.length > 8);
     if (signal?.aborted) return undefined;
     const startLang = env?.command === 'start_dictation' && !env.uncertain ? resolveStartLanguage(beginning, env.language) : '';
     if (!startLang) return undefined;
