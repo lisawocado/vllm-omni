@@ -3,7 +3,7 @@
 
 // Slice-1 planner request, moment assembly, and standing projection for `tasks/job/loop.mjs`,
 // gating `[NOW, BEFORE]` frames and `ir.gameState` strictly on `fixes.gamePlay && job.gameplay.isActive(...)` (`P1`).
-import { isSensitiveControl, sanitizeObservationControls } from '../../lib/observation_store.mjs';
+import { isSensitiveControl, sanitizeObservationControls, syncPermissionEpoch } from '../../lib/observation_store.mjs';
 import { VERIFICATION_STATUS } from '../../lib/records.mjs';
 import { begun, examples, moments, rules } from '../../models/index.mjs';
 import { bindStepPlanSource, boardOf, drawFacts } from './drawing_session.mjs';
@@ -67,6 +67,7 @@ export function buildInWritingPrompt({ screen, fixes, sessionHistory, job }) {
 }
 
 export async function buildPlannerRequest({ screen, task, sessionHistory, graph, ctxForControls, job, signal, sanitizedControls = null, maxTokens = 220 }) {
+  const capturePermissionEpoch = syncPermissionEpoch(screen);
   const [plannedSource, plannedScope] = [bindStepPlanSource.capture(screen, job), readScopeOf(screen, job)];
   job.__plannedScope = plannedScope;
   const controls = sanitizedControls ?? job.latestObs?.controls ?? sanitizeObservationControls(screen.controls ?? []);
@@ -100,15 +101,15 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
   const coverage = screen?.coverage || job?.latestObs?.coverage || 'full';
   const ir = {
     jobText: typed || written || asSaid || '', asSaid: line, spoken: !typed, language: job.language || '',
-    coverage, sound: job.sound ?? [], screenshotUrl, extraImages, controls, cells: screen.cells ?? [], past,
+    coverage, capturePermissionEpoch, sound: job.sound ?? [], screenshotUrl, extraImages, controls, cells: screen.cells ?? [], past,
     turnIntent: job.turnIntent ?? null, supportedOps, fixes, ...(gameExtras ?? {}),
   };
   if (gameActive && !isAccessDenied && typeof graph?.scheduleHint === 'function') {
     const h = job.gameplay.nextHintSignal(signal);
-    graph.scheduleHint({ ir, signal: h.signal, generation: h.generation, onHint: (txt, gen) => job.gameplay?.setMacroHint?.(txt, gen) });
+    graph.scheduleHint({ ir, screen, signal: h.signal, generation: h.generation, onHint: (txt, gen) => job.gameplay?.setMacroHint?.(txt, gen) });
   }
   const parts = {
-    sound: job.sound, ir, graphRole: 'planner', directPlan: true,
+    sound: job.sound, ir, capturePermissionEpoch, graphRole: 'planner', directPlan: true,
     instructions: rules(fixes, fixes.tell && isQuestion(written, fixes), fixes.map ? mapRules(shown) : '') + examples(fixes, fixes.map ? mapExamples(shown) : [], shown),
     after: [...(screenshotUrl ? [picturePart(screenshotUrl)] : []), ...extraImages.filter(Boolean).map(picturePart), textPart(now)], maxTokens,
   };

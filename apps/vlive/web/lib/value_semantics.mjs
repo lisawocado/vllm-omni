@@ -9,7 +9,7 @@ const decimalMark = ch => ch === '.' || ch === ',' || ch === '٫';
 
 function canonicalChar(ch) {
   const cp = ch.codePointAt(0);
-  for (const zero of [0x30, 0x660, 0x6f0, 0xff10]) {
+  for (const zero of [0x30, 0x660, 0x6f0, 0x966, 0x9e6, 0xe50, 0xff10]) {
     if (cp >= zero && cp <= zero + 9) return String(cp - zero);
   }
   if (space(ch)) return ' ';

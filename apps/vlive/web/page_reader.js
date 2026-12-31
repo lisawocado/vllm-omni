@@ -1440,17 +1440,14 @@ globalThis.vlive ??= (() => {
   let isDragZoomEnabled = false;
   let isStructuredIOEnabled = false;
   const OUTCOME_NOTICE_SELECTOR = '[role=status], [role=alert], [aria-live], dialog[open], output';
-  const OUTCOME_NEG_TOKENS = new Set(['not', 'no', 'never', 'cannot', 'couldnt', 'cant', 'unable', 'non', 'pas', 'nicht', 'kein', 'keine']);
   const OUTCOME_ERR_TOKENS = new Set(['error', 'invalid', 'failed', 'failure', 'denied', 'rejected', 'pudo', 'fallo', 'erreur', 'echec', 'fehler']);
-  const OUTCOME_ACK_TOKENS = new Set(['sent', 'saved', 'submitted', 'confirmed', 'received', 'created', 'completed']);
   const OUTCOME_ERR_CJK = ['失败', '未送达', '未能', '不能', '错误', 'エラー', 'できません', '실패'];
-  const OUTCOME_ACK_CJK = ['已发送', '已提交', '已保存', '送信しました', '전송되었습니다'];
   function countAsyncResources() {
     const entries = typeof performance?.getEntriesByType === 'function' ? performance.getEntriesByType('resource') : [];
     let count = 0;
     for (const e of entries ?? []) {
       const t = String(e?.initiatorType ?? '').toLowerCase();
-      if (t === 'fetch' || t === 'xmlhttprequest') count += 1;
+      if ((t === 'fetch' || t === 'xmlhttprequest') && !(Number(e?.responseStatus) >= 400)) count += 1;
     }
     return count;
   }
@@ -1462,14 +1459,11 @@ globalThis.vlive ??= (() => {
     const scope = closestOf(el, 'form') ? 'form' : closestOf(el, 'dialog, [role=dialog]') ? 'dialog' : 'page';
     const inActedForm = Boolean(actedForm && (el === actedForm || holds(actedForm, el)));
     const toks = splitIdentifierTokens(text);
-    const hasNeg = toks.some((t) => OUTCOME_NEG_TOKENS.has(t));
     const hasErr =
       role === 'alert' ||
       toks.some((t) => OUTCOME_ERR_TOKENS.has(t)) ||
-      OUTCOME_ERR_CJK.some((c) => text.includes(c)) ||
-      (hasNeg && toks.some((t) => OUTCOME_ACK_TOKENS.has(t)));
-    const hasAck = !hasErr && !hasNeg && (toks.some((t) => OUTCOME_ACK_TOKENS.has(t)) || OUTCOME_ACK_CJK.some((c) => text.includes(c)));
-    const kind = hasErr ? 'error' : hasAck ? 'ack' : 'info';
+      OUTCOME_ERR_CJK.some((c) => text.includes(c));
+    const kind = hasErr ? 'error' : 'info';
     return { scope, role, kind, text, inActedForm, timing: 'during_act', observedAt: now };
   }
   function formTextValues(form) {
@@ -1955,12 +1949,29 @@ globalThis.vlive ??= (() => {
     if (tag === 'TEXTAREA') return 'textarea';
     return '';
   }
+  function defaultFormSubmitterOf(formEl) {
+    for (const cand of formEl?.querySelectorAll?.('button, input') ?? []) {
+      if (!cand || cand.nodeType !== 1 || cand.disabled || attrOf(cand, 'disabled') !== '') continue;
+      const ct = controlTypeOf(cand, formEl);
+      if (ct === 'submit' || ct === 'image') return cand;
+    }
+    return null;
+  }
   function formMethodOf(el, formEl) {
     if (!formEl) return '';
-    const override = attrOf(el, 'formmethod').toLowerCase();
+    const sub = controlTypeOf(el, formEl) === 'submit' || controlTypeOf(el, formEl) === 'image' ? el : defaultFormSubmitterOf(formEl);
+    const override = (attrOf(sub, 'formmethod') || String(sub?.formMethod ?? '')).trim().toLowerCase();
     if (FORM_METHODS.has(override)) return override;
     const raw = attrOf(formEl, 'method').toLowerCase() || (typeof formEl.method === 'string' ? formEl.method.toLowerCase() : '');
     return FORM_METHODS.has(raw) ? raw : 'get';
+  }
+  function formActionOf(el, formEl) {
+    if (!formEl) return '';
+    const sub = controlTypeOf(el, formEl) === 'submit' || controlTypeOf(el, formEl) === 'image' ? el : defaultFormSubmitterOf(formEl);
+    const subHas = Boolean(sub && (typeof sub.hasAttribute === 'function' ? sub.hasAttribute('formaction') : Boolean(sub.formAction)));
+    if (subHas) return String(sub.formAction || attrOf(sub, 'formaction') || '').trim();
+    const formHas = Boolean(typeof formEl.hasAttribute === 'function' ? formEl.hasAttribute('action') : Boolean(formEl.action));
+    return formHas ? String(formEl.action || attrOf(formEl, 'action') || '').trim() : '';
   }
   const isDecorativeSvg = (one) =>
     one.kind === 'drawing' &&
@@ -2316,6 +2327,8 @@ globalThis.vlive ??= (() => {
         one.inForm = Boolean(formEl);
         one.controlType = controlTypeOf(el, formEl);
         one.formMethod = formMethodOf(el, formEl);
+        const fa = formActionOf(el, formEl);
+        if (fa) one.formAction = fa;
         one.inNav = inNav;
       } else if (inNav) {
         one.inNav = true;

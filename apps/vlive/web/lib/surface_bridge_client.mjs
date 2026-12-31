@@ -124,7 +124,7 @@ export async function connectHttpSurfaceBridge({
       let data;
       try { data = await res.json(); } catch { throw fault('invalid_bridge_response', res.status); }
       if (!res.ok || !data || data.ok === false) throw Object.assign(fault(data?.reason || data?.code || data?.error || 'bridge_error', res.status),
-        { preInputRefused: data?.preInputRefused === true || res.status < 500 && !res.ok });
+        { preInputRefused: data?.preInputRefused === true });
       return data;
     }
     const timeout = new Promise((_, reject) => {

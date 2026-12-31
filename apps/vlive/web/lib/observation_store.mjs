@@ -19,6 +19,18 @@ const ALWAYS_NON_SENSITIVE_KINDS = new Set([
 ]);
 const LABEL_EXEMPT_KINDS = new Set(['text', 'dropdown', 'list']);
 const SANITIZED_CONTROLS = new WeakSet();
+const SCREEN_PERM_STATE = new WeakMap();
+
+export function syncPermissionEpoch(screen) {
+  if (!screen || (typeof screen !== 'object' && typeof screen !== 'function')) return 0;
+  const denied = screen.coverage === 'access_denied' || screen.source?.accessDenied === true;
+  let st = SCREEN_PERM_STATE.get(screen);
+  if (!st) SCREEN_PERM_STATE.set(screen, (st = { epoch: Number(screen.permissionEpoch) || (denied ? 1 : 0), denied }));
+  else if (denied && !st.denied) st.epoch += 1;
+  st.denied = denied;
+  try { if (Object.isExtensible(screen)) screen.permissionEpoch = st.epoch; } catch {}
+  return st.epoch;
+}
 
 export const COMMIT_VERBS = new Set([
   'send', 'submit', 'pay', 'purchase', 'checkout', 'book', 'transfer', 'confirm', 'publish', 'post', 'apply', 'order',
@@ -287,12 +299,16 @@ export function hasPositiveCommitEffect(ev, { strict = false } = {}) {
   const [rcpt, sd] = [ev.receipt, ev.receipt?.stateDelta ?? {}];
   if (!rcpt || rcpt.status !== 'ok') return false;
   if (sd.over === true || (sd.formSubmitted === true && !sd.submitCancelled && !(sd.invalidCount > 0))) return true;
-  if (rcpt.code === 'NAVIGATED' || rcpt.code === 'RECONCILED_OK' || String(rcpt.code ?? '').startsWith('HTTP_2') || sd.urlChanged === true) return true;
-  if (ev.causalObservations.some((o) => (o.url && ev.sourceObs?.url && o.url !== ev.sourceObs.url) || o.docGeneration !== ev.sourceObs?.docGeneration)) return true;
-  if (ev.causalNotices.some((n) => (n.kind === 'ack' || n.kind === 'delivery') && n.inActedForm !== false)) return true;
+  if (rcpt.code === 'RECONCILED_OK' || sd.targetEffect?.trustedOperationReceipt === true) return true;
+  if (!(strict && sd.structured)) {
+    const httpConfirmed = ['HTTP_200', 'HTTP_201', 'HTTP_204'].includes(String(rcpt.code ?? ''));
+    if (rcpt.code === 'NAVIGATED' || httpConfirmed || sd.urlChanged === true) return true;
+    if (ev.causalObservations.some((o) => (o.url && ev.sourceObs?.url && o.url !== ev.sourceObs.url) || o.docGeneration !== ev.sourceObs?.docGeneration)) return true;
+    if (!sd.structured && ev.causalNotices.some((n) => (n.kind === 'ack' || n.kind === 'delivery') && n.inActedForm !== false)) return true;
+  }
   if (sd.targetChanged === true && !sd.submitCancelled && !(strict && sd.formSubmitted === false)) return true;
   const postObs = ev.causalObservations.at(-1) ?? null;
-  if (postObs && ev.sourceObs) {
+  if (postObs && ev.sourceObs && !(strict && sd.formSubmitted === false && sd.submitCancelled)) {
     const commitId = String(ev.decision?.operation?.targetSpec?.localControlId ?? '');
     if (commitId && ev.controlStateIn(ev.sourceObs, commitId) !== ev.controlStateIn(postObs, commitId)) return true;
     const preFilled = (ev.sourceObs.formState ?? []).filter((f) => Boolean(f.value));
@@ -387,7 +403,6 @@ export function classifyNoticeKind(raw = {}) {
   const [text, toks] = [String(raw?.text ?? ''), normalizeTokens(raw?.text ?? '')];
   const hasNeg = toks.some((t) => NEG_NOTICE_TOKENS.has(t)) || text.includes('未') || text.includes('不');
   if (String(raw?.role ?? '').toLowerCase() === 'alert' || toks.some((t) => ERROR_TOKENS.has(t))) return 'error';
-  if (toks.includes('background') || ((toks.includes('sync') || toks.includes('synced') || toks.includes('autosave')) && (toks.includes('ago') || toks.includes('completed') || toks.includes('auto')))) return 'background';
   if (!hasNeg && (toks.includes('delivered') || (toks.includes('read') && toks.includes('receipt')) || (toks.includes('received') && toks.includes('by')))) return 'delivery';
   return 'info';
 }

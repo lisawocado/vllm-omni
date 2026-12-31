@@ -114,7 +114,7 @@ export function resolveSubjectQuantity(intent = {}, resolvedControl = null, targ
     if (present(targetKey) && r.targetKey === targetKey) return true;
     if (present(r.anchorId) && sameId(r.anchorId, resolvedControl?.id)) return true;
     const hint = lower(r.hint);
-    return hint !== '' && (hint === name || hint === context);
+    return hint !== '' && (hint === name || (!name && hint === context));
   }
 
   // Repeated evidence for the same reference is idempotent. Independent counts never sum.

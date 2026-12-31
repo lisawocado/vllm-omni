@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import { syncPermissionEpoch } from '../lib/observation_store.mjs';
 import { CHUNK_MS, errorOf, SAMPLE_RATE } from '../lib/protocol.mjs';
 import { activeModel, resolveAdapterForModel } from '../models/index.mjs';
 import {
@@ -39,7 +40,7 @@ export class Listening {
   }
 
   get visualTransport() { return this.#visualTransport; }
-  get permissionEpoch() { return this.#permissionEpoch; }
+  get permissionEpoch() { return Math.max(this.#permissionEpoch, syncPermissionEpoch(this.screen)); }
   get isDuplexActActive() {
     return Boolean(!this.#stopped && this.task?.fixes?.gamePlay === true && this.#capabilities?.tool_mode === 'declared' && (this.#noChat || this.#nativeTurnPolicy));
   }
@@ -64,14 +65,16 @@ export class Listening {
   takeVideoFrames(chunkOrMs = CHUNK_MS) {
     if (this.#visualTransport !== 'audio_paired_video_frames') return null;
     if (this.screen?.coverage === 'access_denied') {
+      const ep = syncPermissionEpoch(this.screen);
       if (!this.#awaitingPostRestoreFrame) {
-        [this.#permissionEpoch, this.#awaitingPostRestoreFrame] = [this.#permissionEpoch + 1, true];
+        [this.#permissionEpoch, this.#awaitingPostRestoreFrame] = [Math.max(this.#permissionEpoch + 1, ep), true];
         this.#revokedFrameB64 = this.#lastFrameB64 || stripDataUrlPrefix(this.screenshot?.() || this.screen?.shown?.() || '');
         [this.#revokedDocGen, this.#revokedLayout] = [this.screen?.docGeneration, this.screen?.layout];
       }
       this.#lastFrameB64 = '';
       return null;
     }
+    this.#permissionEpoch = Math.max(this.#permissionEpoch, syncPermissionEpoch(this.screen));
     if (this.#awaitingPostRestoreFrame) {
       const candB64 = stripDataUrlPrefix(this.screenshot?.() || this.screen?.shown?.() || '');
       const hasFresh = Boolean((candB64 && candB64 !== this.#revokedFrameB64) || (this.screen?.docGeneration !== undefined && this.screen.docGeneration !== this.#revokedDocGen) || (this.screen?.layout !== undefined && this.screen.layout !== this.#revokedLayout));

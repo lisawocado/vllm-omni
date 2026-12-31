@@ -46,7 +46,7 @@ function parseStep(call) {
 }
 
 export function createGameplayTracker({
-  fixes = {}, screen = null, sampleSurface = null, authorizeStep = null, executeStep = null,
+  fixes = {}, screen = null, sampleSurface = null, authorizeStep = null, executeStep = null, abortStep = null,
   nowFn = () => Date.now(), sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
   let tempo = 'turn_based', tempoOverride = '', idleMotionHits = 0, visualSensing = 'in_page';
@@ -55,8 +55,8 @@ export function createGameplayTracker({
   let macroHint = '', hintAbort = null, hintGen = 0, authority = 'none', generation = 0;
   let leaseSteps = 0, stallSteps = 0, lastHudSig = '';
 
-  async function decisionFor(step, i) {
-    const decision = await authorizeStep?.(step, i);
+  async function decisionFor(step, i, ctx = null) {
+    const decision = await authorizeStep?.(step, i, ctx);
     if (decision && decision.verdict !== 'authorized') return decision;
     // The host policy can narrow the key allowlist, never expand it.
     if (step.do === 'key' || step.do === 'hotkey') {
@@ -221,7 +221,7 @@ export function createGameplayTracker({
     },
 
     async runBurst(rawSteps = [], {
-      signal = null, singleUseObservation = false, getDocGeneration = () => 0, releaseHeldInputs = null,
+      signal = null, singleUseObservation = false, getDocGeneration = () => 0, releaseHeldInputs = null, stepCtx = null,
     } = {}) {
       const steps = list(rawSteps).slice(0, singleUseObservation ? 1 : 3), results = [];
       const cappedBySingleUse = singleUseObservation && list(rawSteps).length > 1;
@@ -238,17 +238,22 @@ export function createGameplayTracker({
             const snap = await sampleSurface?.();
             if ((snap?.dialogCount ?? 0) > 0 || stopped()) break;
           }
-          const decision = await decisionFor(step, i);
-          if (decision && decision.verdict !== 'authorized') {
-            results.push({ step, decision, aborted: true });
-            break;
+          const ctx = { ...(stepCtx ?? {}), source: stepCtx?.source || 'http_loop', responseSignal: signal, dispatch: null };
+          try {
+            const decision = await decisionFor(step, i, ctx);
+            if (decision && decision.verdict !== 'authorized') {
+              results.push({ step, decision, aborted: true });
+              break;
+            }
+            if (stopped()) break;
+            const outcome = await executeStep(step, i, ctx);
+            results.push({ step, outcome });
+            if (stopped() || ['refused', 'held', 'hold'].includes(outcome?.receiptStatus)) break;
+            if (step.afterMs > 0 && i + 1 < steps.length) await sleepFn(Math.min(300, Number(step.afterMs) || 0));
+            complete = i + 1 === steps.length;
+          } finally {
+            if (ctx.dispatch) await abortStep?.(ctx);
           }
-          if (stopped()) break;
-          const outcome = await executeStep(step, i);
-          results.push({ step, outcome });
-          if (stopped() || ['refused', 'held', 'hold'].includes(outcome?.receiptStatus)) break;
-          if (step.afterMs > 0 && i + 1 < steps.length) await sleepFn(Math.min(300, Number(step.afterMs) || 0));
-          complete = i + 1 === steps.length;
         }
       } finally {
         if (temporaryOwner && generation === started) this.releaseAuthority('http_loop');
@@ -257,18 +262,19 @@ export function createGameplayTracker({
       return { executed: results.length, cappedBySingleUse, results };
     },
 
-    async handleDuplexActCall(call = {}, { signal = null, releaseHeldInputs = null } = {}) {
+    async handleDuplexActCall(call = {}, { signal = null, releaseHeldInputs = null, stepCtx = null } = {}) {
       const refused = (result) => ({ ok: false, status: 'refused', result });
       if (!this.claimAuthority('duplex_act')) return refused('another planner owns this tab');
       const started = generation;
       const stopped = () => signal?.aborted || generation !== started || authority !== 'duplex_act';
+      const ctx = { ...(stepCtx ?? {}), source: stepCtx?.source || 'duplex_act', responseSignal: signal, dispatch: null };
       let failed = false;
       try {
         let step;
         try { step = parseStep(call); } catch { return refused('invalid tool json'); }
         if (!step) return refused('invalid tool json');
         if (stopped()) return refused('aborted');
-        const decision = await decisionFor(step, 0);
+        const decision = await decisionFor(step, 0, ctx);
         if (decision && decision.verdict !== 'authorized') {
           return { ok: false, status: decision.verdict, reason: decision.reason, result: decision.reason };
         }
@@ -281,7 +287,7 @@ export function createGameplayTracker({
           boardLines: list(reading.boardLines).slice(), gameHud: list(reading.gameHud).slice(),
         };
         if (before) currentStateSig = describe(before).stateSig;
-        const raw = await executeStep(step, 0);
+        const raw = await executeStep(step, 0, ctx);
         if (stopped()) return refused('aborted');
         let after = await this.settleAfterAction({ signal });
         if (after == null && !stopped()) after = await sampleSurface?.();
@@ -295,6 +301,7 @@ export function createGameplayTracker({
         failed = true;
         throw error;
       } finally {
+        if (ctx.dispatch) await abortStep?.(ctx);
         if (failed || stopped()) await releaseHeldInputs?.();
       }
     },

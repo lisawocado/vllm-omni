@@ -26,12 +26,14 @@ export const normalizeTypedReference = (raw = {}, idx = 0) => Object.freeze(defH
   kind: String(raw?.kind || raw?.controlRole || 'entity'),
   scope: String(raw?.scope || 'target_surface'),
   hint: String(raw?.hint ?? raw?.anchorLabel ?? '').trim(),
+  ...(raw?.anchorId !== undefined && { anchorId: raw.anchorId }),
+  ...(raw?.targetKey && { targetKey: String(raw.targetKey) }),
   ...(Number.isInteger(raw?.quantity) && raw.quantity >= 1 && {
     quantity: raw.quantity,
     quantitySource: raw.quantitySource === 'default_cap_one' ? 'default_cap_one' : 'explicit_structured',
   }),
 }, {
-  relation: raw?.relation, anchorId: raw?.anchorId, targetKey: raw?.targetKey,
+  relation: raw?.relation,
   anchorLabel: raw?.anchorLabel ?? String(raw?.hint ?? '').trim(),
   ordinal: raw?.ordinal, excludeLabels: raw?.excludeLabels, controlRole: raw?.controlRole,
 }));
@@ -169,7 +171,7 @@ export function evaluateTypedConstraint(rawConstraint, { control = null, control
   const [target, actualStr, checked] = [hits[0], readCtrlValue(hits[0]), isCtrlOn(hits[0])];
   const expStr = String(c.value ?? '');
   const kind = c.operator === 'selected' || typeof c.value === 'boolean' ? 'option' : typeof c.value === 'number' || c.kind === 'number' || ['lt', 'lte', 'gt', 'gte'].includes(c.operator) ? 'number' : 'text';
-  const rawOk = c.operator === 'contains' ? (containsTokenSequence(actualStr, expStr) || (Boolean(expStr.trim()) && actualStr.toLowerCase().includes(expStr.trim().toLowerCase())))
+  const rawOk = c.operator === 'contains' ? (containsTokenSequence(actualStr, expStr) || (Boolean(expStr.trim()) && compareFieldValues(actualStr, expStr, { kind: 'text', operator: 'contains' })))
     : compareFieldValues(actualStr, c.operator === 'selected' ? Boolean(c.value ?? true) : c.value, { kind, operator: c.operator === 'selected' ? 'eq' : c.operator, checked });
   return Object.freeze({ satisfied: c.negated ? !rawOk : rawOk, unknown: false, actual: c.operator === 'selected' ? checked : actualStr, expected: c.value, control: target, fromPreSubmit });
 }

@@ -207,7 +207,8 @@ function project(wire, cdp, snapshots, decisions, fail = () => {}, legacy = fals
     if (allowed) attempts.add(attemptId);
     const reported = d.receipt?.dispatchedToPage || d.receipt?.effectOccurred;
     if (!allowed && (attemptId !== null || refused || reported || inputs.some(owns) || !burst && window.length)) fail(denied, i);
-    if (refused && (inputs.some(owns) || !burst && window.length || reported || d.receipt?.status === 'ok')) fail(missing, i);
+    if (refused && (inputs.some(owns) || !burst && window.length || reported || d.receipt && (d.receipt.status !== 'refused' || d.receipt.stateDelta && d.receipt.stateDelta.preInputRefused !== true))) fail(missing, i);
+    if (!refused && d.receipt?.stateDelta?.preInputRefused === true) fail(missing, i);
     const candidates = allowed && !refused ? window.filter(e => !used.has(e.cdpSeq) &&
       (domain(e) === domain(reply) || owns(e)) && (tag(e, 'attemptId') == null || tag(e, 'attemptId') === attemptId) &&
       (tag(e, 'decisionId') == null || tag(e, 'decisionId') === decisionId)) : [];
@@ -314,11 +315,11 @@ export function verifyLiveProvenanceBundle(bundle, auditOpts = {}) {
         times.set(domain(e), e.atMonoNs); seq = e[field];
       }
     }
-    let prior;
+    const priorByDomain = new Map();
     for (const e of cdp.filter(capture)) {
-      if ((e.atMonoNs - prior) / 1e6 < (auditOpts.minCaptureGapMs ?? trace.minCaptureGapMs ?? 550)) fail('CAPTURE_QUOTA_EXCEEDED');
+      if ((e.atMonoNs - priorByDomain.get(domain(e))) / 1e6 < (auditOpts.minCaptureGapMs ?? trace.minCaptureGapMs ?? 550)) fail('CAPTURE_QUOTA_EXCEEDED');
       if (e.conflict || (e.imageSha256 !== undefined && !digest(e.imageSha256))) fail(mismatch);
-      prior = e.atMonoNs;
+      priorByDomain.set(domain(e), e.atMonoNs);
     }
     const legacy = !Object.hasOwn(data, 'decisions') && !Object.hasOwn(data, 'attestation');
     const fresh = project(wire, cdp, snaps, legacy ? trace.steps : data.decisions, fail, legacy);

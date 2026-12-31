@@ -4,7 +4,7 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 class HostError extends Error {}
-const fail = (code, status = 400) => { throw Object.assign(new HostError(code), { code, status }); };
+const fail = (code, status = 400, preInputRefused = true) => { throw Object.assign(new HostError(code), { code, status, preInputRefused }); };
 const buttons = ['left', 'middle', 'right'];
 const keyNames = ['Enter', 'Escape', 'Tab', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '];
 const xkeys = ['Return', 'Escape', 'Tab', 'BackSpace', 'Delete', 'Up', 'Down', 'Left', 'Right', 'space'];
@@ -327,7 +327,7 @@ export async function createSurfaceHostDaemon({
         result = await backend.actElement({ do: action, elementId: b.elementId, button: b.button, text: b.text, approvedCommit: approved });
       }
     }
-    if (result?.ok === false) fail('driver_refused', 403);
+    if (result?.ok === false) fail('driver_refused', 403, result.preInputRefused === true && result.dispatched === false);
     const c = result?.checkReceipt ?? result;
     return { ok: true, dispatched: result?.dispatched !== false, checkReceipt: { changed: c?.changed === true, receiptText: c?.receiptText ?? '' } };
   }
@@ -359,8 +359,8 @@ export async function createSurfaceHostDaemon({
       tail = work.catch(() => {});
       res.end(JSON.stringify(await work));
     } catch (e) {
-      const { code, status } = e instanceof HostError ? e : { code: 'driver_error', status: 502 };
-      res.writeHead(status).end(JSON.stringify({ ok: false, code, error: code }));
+      const { code, status, preInputRefused = false } = e instanceof HostError ? e : { code: 'driver_error', status: 502 };
+      res.writeHead(status).end(JSON.stringify({ ok: false, code, error: code, preInputRefused }));
     }
   });
   server.on('connection', socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); });

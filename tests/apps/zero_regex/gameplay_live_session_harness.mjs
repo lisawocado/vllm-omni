@@ -114,8 +114,9 @@ function makeRecorders(clock, secrets, lastReply) {
         driverReceipt.preInputRefused != null && sent.preInputRefused !== driverReceipt.preInputRefused) {
       throw new TypeError('Inconsistent pre-input refusal');
     }
+    const effectOccurred = Boolean(driverReceipt.effectOccurred);
     const receipt = { atMonoNs, clockDomain: 'local_monotonic', status: driverReceipt.status, code: driverReceipt.code,
-      dispatchedToPage: sent?.dispatchedToPage, effectOccurred: driverReceipt.effectOccurred };
+      dispatchedToPage: sent?.dispatchedToPage, effectOccurred, stateDelta: { preInputRefused, effectOccurred } };
     return decisions[i] = freeze(clean({ ...d, preInputRefused, receipt }));
   }
   return { callbacks: { recordCdpEvent, recordMcpInput, recordSnapshot, recordDecision, recordReceipt }, clean,

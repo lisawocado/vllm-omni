@@ -1390,11 +1390,8 @@ globalThis.vlive.act ??= (() => {
   }
 
   const NOTICE_SELECTOR = '[role=status], [role=alert], [aria-live], dialog[open], output';
-  const NOTICE_NEG_TOKENS = new Set(['not', 'no', 'never', 'cannot', 'couldnt', 'cant', 'unable', 'non', 'pas', 'nicht', 'kein', 'keine']);
   const NOTICE_ERR_TOKENS = new Set(['error', 'invalid', 'failed', 'failure', 'denied', 'rejected', 'pudo', 'fallo', 'erreur', 'echec', 'fehler']);
-  const NOTICE_ACK_TOKENS = new Set(['sent', 'saved', 'submitted', 'confirmed', 'received', 'created', 'completed']);
   const NOTICE_ERR_CJK = ['失败', '未送达', '未能', '不能', '错误', 'エラー', 'できません', '실패'];
-  const NOTICE_ACK_CJK = ['已发送', '已提交', '已保存', '送信しました', '전송되었습니다'];
   function noticeElementsFrom(node, out) {
     if (!node) return;
     const el = node.nodeType === 1 ? node : parentOf(node);
@@ -1406,14 +1403,16 @@ globalThis.vlive.act ??= (() => {
     }
     for (const child of el.querySelectorAll?.(NOTICE_SELECTOR) ?? []) out.add(child);
   }
-  function countAsyncResources() {
+  function getAsyncEntries() {
     const entries = typeof performance?.getEntriesByType === 'function' ? performance.getEntriesByType('resource') : [];
-    let count = 0;
-    for (const e of entries ?? []) {
+    return (entries ?? []).filter((e) => {
       const t = String(e?.initiatorType ?? '').toLowerCase();
-      if (t === 'fetch' || t === 'xmlhttprequest') count += 1;
-    }
-    return count;
+      return t === 'fetch' || t === 'xmlhttprequest';
+    });
+  }
+  function pathnameOfUrl(u) {
+    if (!u) return '';
+    try { return new URL(String(u), typeof location !== 'undefined' ? location.href : 'http://localhost/').pathname; } catch { return ''; }
   }
   function isNodeInForm(form, node) {
     if (!form || !node) return false;
@@ -1430,14 +1429,11 @@ globalThis.vlive.act ??= (() => {
     const scope = el.closest?.('form') ? 'form' : el.closest?.('dialog, [role=dialog]') ? 'dialog' : 'page';
     const inActedForm = isNodeInForm(actedForm, el);
     const toks = splitAsciiTokens(text);
-    const hasNeg = toks.some((t) => NOTICE_NEG_TOKENS.has(t));
     const hasErr =
       role === 'alert' ||
       toks.some((t) => NOTICE_ERR_TOKENS.has(t)) ||
-      NOTICE_ERR_CJK.some((c) => text.includes(c)) ||
-      (hasNeg && toks.some((t) => NOTICE_ACK_TOKENS.has(t)));
-    const hasAck = !hasErr && !hasNeg && (toks.some((t) => NOTICE_ACK_TOKENS.has(t)) || NOTICE_ACK_CJK.some((c) => text.includes(c)));
-    const kind = hasErr ? 'error' : hasAck ? 'ack' : 'info';
+      NOTICE_ERR_CJK.some((c) => text.includes(c));
+    const kind = hasErr ? 'error' : 'info';
     return { scope, role, kind, text, inActedForm, timing: 'during_act', observedAt: now };
   }
   function collectSubmittedFormValues(actedForm) {
@@ -1453,43 +1449,64 @@ globalThis.vlive.act ??= (() => {
     }
     return vals;
   }
+  function findDefaultSubmitter(actedForm) {
+    for (const cand of actedForm?.querySelectorAll?.('button, input') ?? actedForm?.elements ?? []) {
+      if (!cand || cand.nodeType !== 1 || cand.disabled || cand.hasAttribute?.('disabled')) continue;
+      const ct = String(cand.getAttribute?.('type') ?? cand.type ?? '').toLowerCase();
+      if ((cand.tagName === 'BUTTON' && ct !== 'button' && ct !== 'reset') || (cand.tagName === 'INPUT' && (ct === 'submit' || ct === 'image'))) {
+        return cand;
+      }
+    }
+    return null;
+  }
   function resolveSubmitContext(step, one, freeTarget = null) {
     const el = one?.element ?? freeTarget ?? (step?.do === 'key' ? focused() : null);
-    if (!el || el.nodeType !== 1) return { step, actedEl: null, actedForm: null, isSubmitTrigger: false, formMethod: '', noValidate: false, submittedValues: [] };
+    if (!el || el.nodeType !== 1) return { step, actedEl: null, actedForm: null, isSubmitTrigger: false, formMethod: '', formAction: '', hasExplicitAction: false, noValidate: false, submittedValues: [] };
     const actedForm = 'form' in el && el.form?.nodeType === 1 ? el.form : el.closest?.('form') ?? null;
-    if (!actedForm) return { step, actedEl: el, actedForm: null, isSubmitTrigger: false, formMethod: '', noValidate: false, submittedValues: [] };
+    if (!actedForm) return { step, actedEl: el, actedForm: null, isSubmitTrigger: false, formMethod: '', formAction: '', hasExplicitAction: false, noValidate: false, submittedValues: [] };
     let isSubmitTrigger = false;
+    let submitter = null;
     if (step?.do === 'click') {
       const rawType = String(el.getAttribute?.('type') ?? el.type ?? '').toLowerCase();
       const isDisclosure = Boolean(
         el.getAttribute?.('aria-expanded') || (el.getAttribute?.('aria-haspopup') && el.getAttribute?.('aria-haspopup') !== 'false'),
       );
-      if (!isDisclosure && el.tagName === 'BUTTON' && rawType !== 'button' && rawType !== 'reset') isSubmitTrigger = true;
-      else if (el.tagName === 'INPUT' && (rawType === 'submit' || rawType === 'image')) isSubmitTrigger = true;
+      if (!isDisclosure && el.tagName === 'BUTTON' && rawType !== 'button' && rawType !== 'reset') { isSubmitTrigger = true; submitter = el; }
+      else if (el.tagName === 'INPUT' && (rawType === 'submit' || rawType === 'image')) { isSubmitTrigger = true; submitter = el; }
     } else if (step?.do === 'key' && String(step.key ?? '').trim().toLowerCase() === 'enter') {
-      if (!fits(el, 'textarea, [type=button], [type=reset]') && one?.enter !== 'shows') isSubmitTrigger = true;
+      if (!fits(el, 'textarea, [type=button], [type=reset]') && one?.enter !== 'shows') {
+        isSubmitTrigger = true;
+        submitter = findDefaultSubmitter(actedForm);
+      }
     } else if (step?.do === 'type' && fits(el, 'input') && hasTrailingLineBreak(step.text) && one?.enter !== 'shows') {
       isSubmitTrigger = true;
+      submitter = findDefaultSubmitter(actedForm);
     }
-    const rawOverrideMethod = isSubmitTrigger ? String(el.getAttribute?.('formmethod') ?? '').trim().toLowerCase() : '';
+    const rawOverrideMethod = isSubmitTrigger && submitter ? String(submitter.getAttribute?.('formmethod') || submitter.formMethod || '').trim().toLowerCase() : '';
     const rawFormMethod = String(actedForm.getAttribute?.('method') ?? actedForm.method ?? 'get').trim().toLowerCase();
     const effMethod = ['get', 'post', 'dialog'].includes(rawOverrideMethod)
       ? rawOverrideMethod
       : (['get', 'post', 'dialog'].includes(rawFormMethod) ? rawFormMethod : 'get');
+    const subHasAction = Boolean(isSubmitTrigger && submitter && (typeof submitter.hasAttribute === 'function' ? submitter.hasAttribute('formaction') : Boolean(submitter.formAction)));
+    const formHasAction = Boolean(typeof actedForm.hasAttribute === 'function' ? actedForm.hasAttribute('action') : Boolean(actedForm.action));
+    const rawSubAction = subHasAction ? String(submitter.formAction || submitter.getAttribute?.('formaction') || '').trim() : '';
+    const rawFormAction = formHasAction ? String(actedForm.action || actedForm.getAttribute?.('action') || '').trim() : '';
+    const formAction = rawSubAction || rawFormAction;
+    const hasExplicitAction = Boolean(rawSubAction || rawFormAction);
     const noValidate = Boolean(
-      (isSubmitTrigger && (el.formNoValidate === true || el.hasAttribute?.('formnovalidate'))) ||
+      (isSubmitTrigger && submitter && (submitter.formNoValidate === true || submitter.hasAttribute?.('formnovalidate'))) ||
       actedForm.noValidate === true ||
       actedForm.hasAttribute?.('novalidate'),
     );
     const submittedValues = isSubmitTrigger ? collectSubmittedFormValues(actedForm) : [];
-    return { step, actedEl: el, actedForm, isSubmitTrigger, formMethod: effMethod, noValidate, submittedValues };
+    return { step, actedEl: el, actedForm, isSubmitTrigger, formMethod: effMethod, formAction, hasExplicitAction, noValidate, submittedValues };
   }
   async function withActNoticeObserver(run, submitCtx = {}) {
     const rootBody = typeof document !== 'undefined' ? document.body : null;
     const actedForm = submitCtx.actedForm?.nodeType === 1 ? submitCtx.actedForm : null;
     const actedFormId = actedForm ? idOf(actedForm) : 0;
     globalThis.vlive.__lastActedForm = actedForm;
-    const preResourceCount = countAsyncResources();
+    const preResourceLen = getAsyncEntries().length;
     const submitEvents = [];
     const clickEvents = [];
     const keydownEvents = [];
@@ -1568,7 +1585,12 @@ globalThis.vlive.act ??= (() => {
       notices.push(item);
       if (notices.length >= 6) break;
     }
-    const asyncRequestCount = Math.max(0, countAsyncResources() - preResourceCount);
+    const newAsync = getAsyncEntries().slice(preResourceLen);
+    const okAsync = newAsync.filter((e) => !(Number(e?.responseStatus) >= 400));
+    const asyncRequestCount = okAsync.length;
+    const asyncHttpErrorCount = newAsync.length - okAsync.length;
+    const targetPath = submitCtx.hasExplicitAction ? pathnameOfUrl(submitCtx.formAction) : '';
+    const matchingActionRequestCount = targetPath ? okAsync.filter((e) => pathnameOfUrl(e?.name) === targetPath).length : asyncRequestCount;
     const isDialogForm = submitCtx.formMethod === 'dialog';
     const nativeSubmitted = submitEvents.some((ev) => !ev.defaultPrevented);
     const submitAttempted = Boolean(actedForm && (submitEvents.length > 0 || submitCtx.isSubmitTrigger || invalidTargets.size > 0));
@@ -1604,9 +1626,13 @@ globalThis.vlive.act ??= (() => {
       telemetry: {
         actedFormId,
         asyncRequestCount,
+        matchingActionRequestCount,
+        asyncHttpErrorCount,
         submitAttempted,
         submitEventUncancelled: nativeSubmitted,
         formMethod: submitCtx.formMethod || '',
+        formAction: submitCtx.formAction || '',
+        hasExplicitAction: Boolean(submitCtx.hasExplicitAction),
         isDialogForm,
         validationBlockedDefault,
         formSubmitted,

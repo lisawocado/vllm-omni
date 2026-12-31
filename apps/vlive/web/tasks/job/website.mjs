@@ -33,7 +33,10 @@ function buildDriverReceipt(prose = '', did = null, detail = null) {
   const urlChanged = Boolean(nonFragmentUrlChanged || (!did?.submitCancelled && detail?.stateDelta?.urlChanged));
   const actedFormCleared = Boolean(detail?.actedFormCleared ?? detail?.formCleared ?? did?.actedFormCleared);
   const candidateRequests = Math.max(Number(did?.asyncRequestCount) || 0, Number(detail?.asyncRequestCount) || 0);
+  const matchingRequests = did?.hasExplicitAction ? Number(did?.matchingActionRequestCount ?? 0) : candidateRequests;
+  const httpErrorCount = Number(did?.asyncHttpErrorCount ?? detail?.asyncHttpErrorCount ?? 0);
   const formMethod = String(did?.formMethod ?? '').toLowerCase();
+  const formAction = String(did?.formAction ?? '');
   const isDialogForm = Boolean(did?.isDialogForm || formMethod === 'dialog');
   const submitEventUncancelled = Boolean(did?.submitEventUncancelled ?? did?.formSubmitted);
   const rawSubmitted = Boolean(!isDialogForm && (did?.formSubmitted || detail?.formSubmitted));
@@ -42,17 +45,16 @@ function buildDriverReceipt(prose = '', did = null, detail = null) {
   const validationBlockedDefault = Boolean(did?.validationBlockedDefault || (submitAttempted && !submitEventUncancelled && invalidCount > 0));
   const preInputRefused = Boolean(did?.refused || detail?.status === 'refused' || low.startsWith('nothing was done') || low.startsWith('refused'));
   const dispatchedToPage = Boolean(!preInputRefused && did?.dispatchedToPage !== false);
-  const possibleBackgroundWrite = Boolean(dispatchedToPage && (candidateRequests > 0 || (navigationOccurred && formMethod === 'post')));
+  const possibleBackgroundWrite = Boolean(dispatchedToPage && (candidateRequests > 0 || httpErrorCount > 0 || (navigationOccurred && formMethod === 'post')));
   const trustedOperationReceipt = Boolean(did?.trustedOperationReceipt || detail?.trustedOperationReceipt);
   const targetValueBound = Boolean(did?.targetValueBound || detail?.targetValueBound);
-  const hasSubmittedVals = Array.isArray(did?.submittedValues) && did.submittedValues.length > 0;
-  const unverifiedPostNav = Boolean(submitAttempted && formMethod === 'post' && navigationOccurred && hasSubmittedVals && !trustedOperationReceipt && !targetValueBound);
-  const asyncConfirmed = !isDialogForm && !unverifiedPostNav && (trustedOperationReceipt || actedFormCleared || (nonFragmentUrlChanged && (!rawCancelled || formMethod !== 'post' || targetValueBound)) || (candidateRequests > 0 && targetValueBound));
+  const unverifiedPostNav = Boolean(submitAttempted && formMethod === 'post' && navigationOccurred && !trustedOperationReceipt && !targetValueBound);
+  const asyncConfirmed = !isDialogForm && !unverifiedPostNav && httpErrorCount === 0 && (trustedOperationReceipt || (nonFragmentUrlChanged && (!rawCancelled || formMethod !== 'post' || targetValueBound)) || (matchingRequests > 0 && targetValueBound));
   const formSubmitted = Boolean(invalidCount === 0 && !errNotice && !isDialogForm && !unverifiedPostNav && (rawSubmitted || (submitAttempted && asyncConfirmed)));
   const submitCancelled = Boolean(submitAttempted && !formSubmitted && rawCancelled);
   const changedControlIds = Array.isArray(detail?.changedControlIds) ? [...detail.changedControlIds] : [];
   const issuedInput = { dispatchedToPage, preInputRefused };
-  const browserPath = { submitAttempted, submitEventUncancelled, formMethod, isDialogForm, validationBlockedDefault, navigationOccurred, nonFragmentUrlChanged, possibleBackgroundWrite, candidateRequests };
+  const browserPath = { submitAttempted, submitEventUncancelled, formMethod, ...(formAction && { formAction }), isDialogForm, validationBlockedDefault, navigationOccurred, nonFragmentUrlChanged, possibleBackgroundWrite, candidateRequests };
   const makeMeta = (targetStateChanged, isSub = false, isCan = submitCancelled) => ({
     formSubmitted: isSub, submitCancelled: isCan, actedFormCleared, asyncRequestCount: candidateRequests, invalidCount, notices, changedControlIds,
     issuedInput, browserPath, targetEffect: { trustedOperationReceipt, targetValueBound, actedFormCleared, targetStateChanged },
@@ -281,7 +283,10 @@ export class Website extends Mv3Tab {
       ...(Array.isArray(did.notices) && did.notices.length ? { notices: did.notices } : {}),
       ...(Number(did.actedFormId) > 0 ? { actedFormId: Number(did.actedFormId) } : {}),
       ...(Number(did.asyncRequestCount) > 0 ? { asyncRequestCount: Number(did.asyncRequestCount) } : {}),
+      ...(did.hasExplicitAction ? { hasExplicitAction: true, matchingActionRequestCount: Number(did.matchingActionRequestCount) || 0 } : {}),
+      ...(Number(did.asyncHttpErrorCount) > 0 ? { asyncHttpErrorCount: Number(did.asyncHttpErrorCount) } : {}),
       ...(did.formMethod ? { formMethod: did.formMethod } : {}),
+      ...(did.formAction ? { formAction: did.formAction } : {}),
       ...(did.isDialogForm ? { isDialogForm: true } : {}),
       ...(did.submitEventUncancelled ? { submitEventUncancelled: true } : {}),
       ...(did.validationBlockedDefault ? { validationBlockedDefault: true } : {}),

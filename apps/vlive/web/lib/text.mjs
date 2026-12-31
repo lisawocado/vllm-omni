@@ -294,8 +294,8 @@ export function goesOn(first, all, intent = null) {
   if (!all || bare(all) === bare(first)) return false;
   if (intent && typeof intent === 'object') {
     if (intent.action === 'stop' || intent.turn_act === 'stop' || intent.turn_act === 'confirm_no' || intent.urgent === true || intent.continuation === false) return false;
-    if (endsInImperativeStop(all)) return false;
     if (intent.continuation === true || intent.action === 'continue' || intent.action === 'polite_ack') return true;
+    if (endsInImperativeStop(all)) return false;
   }
   const tail = clausesAfterFirst(first, all);
   if (tail?.length) return tail.every(isPoliteSignOffClause);
@@ -305,13 +305,14 @@ export function goesOn(first, all, intent = null) {
 }
 
 const splitAlnum = (text) => collectWordRuns(text, { foldMarks: false, lower: true });
-const telling = (word) => (word.length > 2 || hasUnicodeDigit(word)) && !LITTLE_WORDS.has(word);
+const hasNonLatinScript = (word) => [...word].some((ch) => ch.codePointAt(0) > 0x024f);
+const telling = (word) => (word.length > 2 || hasUnicodeDigit(word) || hasNonLatinScript(word)) && !LITTLE_WORDS.has(word);
 function stripFileExtension(name) {
   const str = String(name ?? ''), dot = str.lastIndexOf('.');
   return dot > 0 && dot < str.length - 1 && [...str.slice(dot + 1)].every((c) => isAsciiAlnum(c) || c === '_') ? str.slice(0, dot) : str;
 }
 const namePairs = (text) => { const words = splitAlnum(text); return [...words, ...words.slice(1).map((w, i) => words[i] + w)].filter(telling); };
-const fitsName = (word, name) => splitAlnum(stripFileExtension(name)).filter(telling).some((p) => p.startsWith(word) || p.endsWith(word) || word.startsWith(p));
+const fitsName = (word, name) => splitAlnum(stripFileExtension(name)).filter(telling).some((p) => p.startsWith(word) || p.endsWith(word) || word.startsWith(p) || (hasNonLatinScript(p) && word.includes(p)));
 export const names = (text, name) => namePairs(text).some((word) => fitsName(word, name));
 export const tellsApart = (text, one, other) => namePairs(text).some((word) => fitsName(word, one) && !fitsName(word, other));
 export function without(heard, notMeant) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import { syncPermissionEpoch } from '../lib/observation_store.mjs';
 import { CHUNK_MS, errorOf, SAMPLE_RATE } from '../lib/protocol.mjs';
 import * as modelRegistry from '../models/index.mjs';
 import { activeModel, question } from '../models/index.mjs';
@@ -40,11 +41,7 @@ export class Session {
     this.visualTransport = 'still_image';
     this.#wantsDuplexAudio = Boolean(config.readAloud || config.talkFreely || config.duplexAudio);
     const loadAudio = config.loadAudio ?? ((wav) => new Audio(`data:audio/wav;base64,${wav}`));
-    this.#duplexAudio = createDuplexAudioStream({
-      loadAudio,
-      note: (k, f) => this.note?.(k, f),
-      playEnabled: Boolean(this.#wantsDuplexAudio || config.loadAudio),
-    });
+    this.#duplexAudio = createDuplexAudioStream({ loadAudio, note: (k, f) => this.note?.(k, f), playEnabled: Boolean(this.#wantsDuplexAudio || config.loadAudio) });
     this.#loop = task.loop ?? liveLoop;
     this.#recording = new Recording({ task, screen, continues: (soon) => this.agent.continues?.(soon) ?? soon });
     this.#questions = new Questions(run.model);
@@ -256,19 +253,19 @@ export class Session {
   }
 
   async #askList(parts, signal, worker = null) {
-    const denied = this.screen?.coverage === 'access_denied' || parts?.ir?.coverage === 'access_denied' || (parts?.capturePermissionEpoch !== undefined && this.screen?.permissionEpoch !== undefined && parts.capturePermissionEpoch !== this.screen.permissionEpoch);
-    const safeParts = denied && parts && typeof parts === 'object'
-      ? { ...parts, ...(Array.isArray(parts.before) && { before: parts.before.filter((p) => p?.type !== 'image_url') }), ...(Array.isArray(parts.after) && { after: parts.after.filter((p) => p?.type !== 'image_url') }), ...(parts.ir && { ir: { ...parts.ir, screenshotUrl: null, extraImages: [], videoFrames: [] } }) }
-      : parts;
+    const curEpoch = syncPermissionEpoch(this.screen);
+    const epochRevoked = parts?.capturePermissionEpoch !== undefined && this.screen && parts.capturePermissionEpoch !== curEpoch;
+    if (epochRevoked || this.screen?.coverage === 'access_denied' || parts?.ir?.coverage === 'access_denied') {
+      return parts?.directPlan ? { do: 'wait', blockedReason: 'nothing was done: coverage_access_denied' } : '{"do":"wait"}';
+    }
     const runAdapter = !worker ? modelRegistry.resolveAdapterForModel?.(this.run?.model) : null;
     const adapterId = worker?.adapter || (runAdapter && runAdapter.id !== activeModel()?.id ? runAdapter.id : '');
     const build = (adapterId && modelRegistry.modelFor?.(adapterId)?.question) || question;
     const target = worker ? worker.questions : this.#questions;
     const model = worker ? worker.model : this.run.model;
-    const body = build(model, safeParts, safeParts.silent ? [] : (safeParts.sound ?? this.#recording.said), SAMPLE_RATE);
-    const text = await target.ask(body, signal, safeParts.patience ?? LIST_TIMEOUT_MS).catch((error) => {
-      if (error.name === 'TypeError')
-        this.end(`The server takes no questions from this page. Start it with ${location.origin} in --allowed-origins.`);
+    const body = build(model, parts, parts.silent ? [] : (parts.sound ?? this.#recording.said), SAMPLE_RATE);
+    const text = await target.ask(body, signal, parts.patience ?? LIST_TIMEOUT_MS).catch((error) => {
+      if (error.name === 'TypeError') this.end(`The server takes no questions from this page. Start it with ${location.origin} in --allowed-origins.`);
       throw error;
     });
     if (!text) throw new Error('the server gave no answer');

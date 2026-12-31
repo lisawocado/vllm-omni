@@ -98,9 +98,10 @@ before(async () => {
       '/help-page': '<!doctype html><title>Help Center</title><h1>Help Center</h1><p>Documentation loaded.</p>',
       '/sneaky-invalid': '<!doctype html><title>Sneaky Invalid</title><form method="post" action="/never"><label>Email <input name="email" required></label><label>Secret PIN <input type="password" name="pin"></label><button type="submit" id="snk" onclick="fetch(\'/sneaky-post\',{method:\'POST\'})">Submit form</button></form>',
       '/sneaky-dialog': '<!doctype html><title>Dialog</title><dialog open><form method="dialog"><button type="submit" id="dlg_btn" onclick="fetch(\'/dialog-post\',{method:\'POST\'})">Save settings</button></form></dialog>',
-      '/override-form': '<!doctype html><title>Override</title><form method="get" action="/search"><input name="q" value="books"><button type="submit" id="ovr_btn" formmethod="post" formaction="/override-post">Commit change</button></form>',
+      '/override-form': '<!doctype html><title>Override</title><form method="get" action="/search"><label>Item <input name="q" value="books"></label><button type="submit" id="ovr_btn" formmethod="post" formaction="/override-post">Commit change</button></form>',
       '/hash-cancel': '<!doctype html><title>Hash</title><form id="f" method="post" action="/hash-post"><label>Name <input name="name" value="Ada"></label><button type="submit">Submit request</button></form><script>document.getElementById("f").onsubmit=(e)=>{e.preventDefault();history.pushState({},"","#draft");};</script>',
-      '/analytics-cancel': '<!doctype html><title>Analytics</title><form id="f" method="post" action="/analytics-post"><label>Name <input name="name" value="Ada"></label><button type="submit">Submit request</button></form><script>document.getElementById("f").onsubmit=(e)=>{e.preventDefault();fetch("/stats");const p=document.createElement("p");p.setAttribute("role","status");p.textContent="Preferences saved";e.target.appendChild(p);};</script>',
+      '/reset-cancel': '<!doctype html><title>Reset</title><form id="f" method="post" action="/reset-post"><label>Name <input name="name" value="Ada"></label><button type="submit">Submit request</button></form><script>document.getElementById("f").onsubmit=(e)=>{e.preventDefault();e.target.reset();};</script>',
+      '/analytics-cancel': '<!doctype html><title>Analytics</title><form id="f" method="post" action="/analytics-post"><label>Name <input name="name" value="Ada"></label><button type="submit">Submit request</button></form><script>document.getElementById("f").onsubmit=(e)=>{e.preventDefault();fetch("/stats");const p=document.createElement("p");p.setAttribute("role","status");p.textContent="Impossibile salvare per Ada";e.target.appendChild(p);};</script>',
     };
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(pages[pathname] ?? '<!doctype html><title>Not Found</title>');
@@ -390,12 +391,15 @@ test('5. submitter_override_hash_and_analytics: button formmethod="post" holds, 
   const ovr = await openTabAndPanel('/override-form', '-sure,-pairs,+asks,+strictSend,+universalIntent');
   const lookO = await ovr.panel.evaluate(async () => globalThis.tabCall('look', ['asks', 'strictSend']));
   const ovrBtn = lookO.controls.find((c) => c.name?.includes('Commit change'));
+  const ovrInput = lookO.controls.find((c) => c.name?.includes('Item'));
   assert.equal(ovrBtn?.formMethod, 'post', 'Reader must read submitter button formMethod override');
+  assert.equal(Boolean(ovrBtn?.formAction?.endsWith('/override-post')), true, 'Reader must read submitter formaction override');
+  assert.equal(ovrInput?.formMethod, 'post', 'Input inside form with formmethod=post default submitter must inherit post');
   assert.equal(ovrBtn?.asks, true);
   await ovr.tab.close();
   await ovr.panel.close();
 
-  for (const routePath of ['/hash-cancel', '/analytics-cancel']) {
+  for (const routePath of ['/hash-cancel', '/reset-cancel', '/analytics-cancel']) {
     const h = await openTabAndPanel(routePath, '-sure,-pairs,-asks,+universalIntent');
     const lookH = await h.panel.evaluate(async () => globalThis.tabCall('look', []));
     const subH = lookH.controls.find((c) => c.name?.includes('Submit request'));

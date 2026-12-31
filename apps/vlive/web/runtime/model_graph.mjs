@@ -3,7 +3,7 @@
 
 // Recursive N×M×K model graph: `(ir, ctx) => Promise<ir>` combinators (`leaf`, `route`, `parallel`, `pipe`, `iterate`)
 // with capability-driven role/media/environment routing across all roles (`listener`, `planner`, `grounder`, `verifier`, `speaker`, `fallback`).
-import { isCommitControl, isSensitiveControl } from '../lib/observation_store.mjs';
+import { isCommitControl, isSensitiveControl, syncPermissionEpoch } from '../lib/observation_store.mjs';
 import { SAMPLE_RATE } from '../lib/protocol.mjs';
 import { adapterCapabilities, asObservation, canUsePixelGrounding, classifyRawRole, decodeRole, deriveRoutingContext, encodeRole, evalTypedPredicate, extractLegacyJobText, hydrateObservation, inferAdapterForModel, intentToWireText, isConfirmPhase, isOpSupported, leadsOf, listModels, modelFor, negotiateRoleMedia, normalizeAdapterCapabilities, parseRequest, planToJobStep, planToWireText, question, rankCouncilPlans, reduceListeners, refinePlanWithPoint, requestQuestion, resolveEnvironmentCapabilities, ROUTE_PRED_KEYS, scheduleStrategistHint, VERIFICATION_STATUS, verifyRoleOutput } from '../models/index.mjs';
 import { Questions } from './transport.mjs';
@@ -271,7 +271,8 @@ export function createModelGraph(topologyIn = null, env = {}) {
     const hasExplicitEnv = Boolean(ctx.hasExplicitEnv || ctx.environment || ir?.environment || ctx.screen?.environment || ir?.envCaps || ctx.envCaps);
     const envCaps = ctx.envCaps ?? ir?.envCaps ?? resolveEnvironmentCapabilities(ctx.environment ?? ir?.environment ?? ctx.screen?.environment ?? null);
     const rCtx = { defaultServer: env.defaultServer, defaultModel: env.defaultModel, askTransport, transcribeForPlanner, trace: env.trace, onUrgentStop: env.onUrgentStop, ...ctx, envCaps, hasExplicitEnv, isDefaultWebEnv: !hasExplicitEnv, role, budget: ctx.budget ?? { calls: 0, maxCalls: topo.maxCalls ?? 12 }, observation: ir?.irKind === 'observation' ? ir : ctx.observation };
-    if ((role === 'planner' || role === 'grounder' || role === 'strategist') && (ir?.coverage === 'access_denied' || ctx.screen?.coverage === 'access_denied')) {
+    const revoked = ir?.coverage === 'access_denied' || ctx.screen?.coverage === 'access_denied' || (ir?.capturePermissionEpoch !== undefined && ctx.screen && ir.capturePermissionEpoch !== syncPermissionEpoch(ctx.screen));
+    if ((role === 'planner' || role === 'grounder' || role === 'strategist') && revoked) {
       return Promise.resolve({ irKind: 'plan', op: 'wait', do: 'wait', noMutationRequired: true, verificationStatus: VERIFICATION_STATUS.UNKNOWN, blockedReason: 'nothing was done: coverage_access_denied', why: '' });
     }
     const targetNode = reg.compiled.get(role) ?? reg.compiled.get('default');
@@ -294,10 +295,11 @@ export function createModelGraph(topologyIn = null, env = {}) {
   });
 
   async function askRaw(rawIn, signal, opts = {}) {
-    const isDenied = opts?.screen?.coverage === 'access_denied' || opts?.ir?.coverage === 'access_denied' || rawIn?.ir?.coverage === 'access_denied' || (rawIn?.capturePermissionEpoch !== undefined && opts?.screen?.permissionEpoch !== undefined && rawIn.capturePermissionEpoch !== opts.screen.permissionEpoch);
-    const bodyOrParts = isDenied && rawIn && typeof rawIn === 'object'
-      ? { ...rawIn, videoFrames: [], ...(Array.isArray(rawIn.before) && { before: rawIn.before.filter((p) => p?.type !== 'image_url') }), ...(Array.isArray(rawIn.after) && { after: rawIn.after.filter((p) => p?.type !== 'image_url') }), ...(Array.isArray(rawIn.messages) && { messages: rawIn.messages.map((m) => (Array.isArray(m?.content) ? { ...m, content: m.content.filter((c) => c?.type !== 'image_url') } : m)) }), ...(rawIn.ir && { ir: { ...rawIn.ir, screenshotUrl: '', extraImages: [], videoFrames: [] } }) }
-      : rawIn;
+    const [curEpoch, capEpoch] = [opts?.screen ? syncPermissionEpoch(opts.screen) : undefined, rawIn?.capturePermissionEpoch ?? rawIn?.ir?.capturePermissionEpoch ?? opts?.ir?.capturePermissionEpoch];
+    if (opts?.screen?.coverage === 'access_denied' || opts?.ir?.coverage === 'access_denied' || rawIn?.ir?.coverage === 'access_denied' || (capEpoch !== undefined && curEpoch !== undefined && capEpoch !== curEpoch)) {
+      return opts?.mode === 'answer' ? { kind: 'unclear', error: 'coverage_access_denied' } : opts?.mode === 'complete' ? { cut: false, text: '', sound: undefined } : rawIn?.directPlan ? { do: 'wait', blockedReason: 'nothing was done: coverage_access_denied' } : '{"do":"wait"}';
+    }
+    const bodyOrParts = rawIn;
     const budget = opts.budget ?? bodyOrParts?.budget ?? { calls: 0, maxCalls: topo.maxCalls ?? 12 };
     spendBudget(budget, signal);
     stats.calls += 1;
@@ -360,13 +362,11 @@ export function createModelGraph(topologyIn = null, env = {}) {
   }
 
   function guardEmptyOrNoAxSurface(obs, rCtx) {
-    if (obs.coverage === 'access_denied' || (obs.coverage === 'empty_loading' && !(obs.controls ?? []).length)) {
-      return { do: 'wait', noMutationRequired: true, verificationStatus: VERIFICATION_STATUS.UNKNOWN, blockedReason: `nothing was done: coverage_${obs.coverage}`, why: '' };
-    }
+    const epochBad = obs.capturePermissionEpoch !== undefined && rCtx?.screen && obs.capturePermissionEpoch !== syncPermissionEpoch(rCtx.screen);
+    if (epochBad || obs.coverage === 'access_denied' || (obs.coverage === 'empty_loading' && !(obs.controls ?? []).length)) return { do: 'wait', noMutationRequired: true, verificationStatus: VERIFICATION_STATUS.UNKNOWN, blockedReason: `nothing was done: coverage_${epochBad ? 'access_denied' : obs.coverage}`, why: '' };
     if (!rCtx.envCaps.hasAccessibilityTree) {
       const gRole = hasOwnRole('grounder') ? 'grounder' : 'planner';
-      const gSpec = resolveNodeSpec(reg.compiled.get(gRole) ?? reg.compiled.get('default'), obs, { ...rCtx, role: gRole });
-      const check = canUsePixelGrounding(obs, rCtx.envCaps, leafCapsOf(gSpec));
+      const check = canUsePixelGrounding(obs, rCtx.envCaps, leafCapsOf(resolveNodeSpec(reg.compiled.get(gRole) ?? reg.compiled.get('default'), obs, { ...rCtx, role: gRole })));
       if (!check.ok) return { do: 'wait', noMutationRequired: true, verificationStatus: check.status, blockedReason: `nothing was done: ${check.reason}`, why: '' };
     }
     return null;
@@ -423,17 +423,20 @@ export function createModelGraph(topologyIn = null, env = {}) {
     get hasTurn1Listener() { return checkTurn1Listener(); },
     get plannerRequiresTranscript() { return checkPlannerNeedsTranscript(); },
     hasOwnRole, stats, run, askRaw, askParts, planToStep,
-    scheduleHint: (o = {}) => (o?.ir?.coverage === 'access_denied' || o?.screen?.coverage === 'access_denied' ? Promise.resolve(null) : scheduleStrategistHint({ ...o, node: o.node ?? ((hasOwnRole('strategist') || hasRole('planner') || Boolean(topo.roles?.default)) ? (ir, c) => run(hasOwnRole('strategist') ? 'strategist' : 'planner', hydrateObs(ir, c?.screen ?? o.screen, c), { ...c, skipCritic: true }) : null) })),
+    scheduleHint: (o = {}) => {
+      const [scr, startEp] = [o?.screen ?? o?.ctx?.screen, o?.ir?.capturePermissionEpoch ?? (o?.screen ? syncPermissionEpoch(o.screen) : undefined)];
+      const okEp = () => o?.ir?.coverage !== 'access_denied' && scr?.coverage !== 'access_denied' && (startEp === undefined || !scr || syncPermissionEpoch(scr) === startEp);
+      if (!okEp()) return Promise.resolve('');
+      const rawNode = o.node ?? ((hasOwnRole('strategist') || hasRole('planner') || Boolean(topo.roles?.default)) ? (ir, c) => run(hasOwnRole('strategist') ? 'strategist' : 'planner', hydrateObs(ir, c?.screen ?? scr, c), { ...c, screen: c?.screen ?? scr, skipCritic: true }) : null);
+      return scheduleStrategistHint({ ...o, node: rawNode && (async (ir, c) => (!okEp() ? '' : (await rawNode(ir, c), !okEp() ? '' : undefined))) ? async (ir, c) => { if (!okEp()) return ''; const res = await rawNode(ir, c); return okEp() ? res : ''; } : null, onHint: o.onHint && ((txt, gen) => { if (okEp()) o.onHint(txt, gen); }) });
+    },
     defineRole: (n, s) => defineRole(n, { ...s, node: compileDesc(s.node) }, reg),
     setRoleEnabled: (n, on) => { const r = reg.custom.get(n); if (r) { r.enabled = Boolean(on); compile(); } },
     connectDefault: (url) => { env.defaultServer = typeof url === 'string' ? url : url?.href ?? ''; },
     planJobStep: async (f, c = {}) => {
-      const hasExplicitEnv = Boolean(f?.environment || f?.envCaps || c?.environment || c?.envCaps || c?.screen?.environment);
-      const envCaps = c.envCaps ?? f?.envCaps ?? resolveEnvironmentCapabilities(c.environment ?? f?.environment ?? c.screen?.environment ?? null);
+      const [hasExplicitEnv, envCaps] = [Boolean(f?.environment || f?.envCaps || c?.environment || c?.envCaps || c?.screen?.environment), c.envCaps ?? f?.envCaps ?? resolveEnvironmentCapabilities(c.environment ?? f?.environment ?? c.screen?.environment ?? null)];
       const o = hydrateObs(f, c.screen, { ...c, envCaps });
-      const guarded = guardEmptyOrNoAxSurface(o, { ...c, envCaps, hasExplicitEnv });
-      if (guarded) return guarded;
-      return planToStep(await run('planner', o, { ...c, envCaps, hasExplicitEnv }), o, { ...c, envCaps, hasExplicitEnv });
+      return guardEmptyOrNoAxSurface(o, { ...c, envCaps, hasExplicitEnv }) ?? planToStep(await run('planner', o, { ...c, envCaps, hasExplicitEnv }), o, { ...c, envCaps, hasExplicitEnv });
     },
   };
 }

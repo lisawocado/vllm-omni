@@ -7,7 +7,8 @@ import { resolveSubjectQuantity } from '../../lib/identity_scope.mjs';
 import { parseIntentLexicalCues } from '../../lib/intent_cues.mjs';
 import {
   COMMIT_CJK, COMMIT_VERBS, createOperationIdRegistry, deepCloneFreeze,
-  digestValue, isCommitControl, isSensitiveControl, latestReceiptsByAttempt, sanitizeObservationControls,
+  digestValue, isCommitControl, isSensitiveControl, latestReceiptsByAttempt,
+  sanitizeObservationControls, syncPermissionEpoch,
 } from '../../lib/observation_store.mjs';
 import {
   approvalMatches, classifyOutcomeReceipt, computePreControlStateSig, createDecisionRecord,
@@ -21,6 +22,31 @@ import { normalizeActionStep, told } from './steps.mjs';
 const IDEMPOTENT_OPS = new Set(['scroll', 'wait', 'tell', 'done', 'zoom', 'hover']);
 const STANDALONE_OP_REGISTRY = createOperationIdRegistry();
 const SURFACE_DRIVER_QUEUES = new WeakMap();
+
+function boxOfControl(c) {
+  if (!c || c.n === 0 || c.out) return null;
+  if (Array.isArray(c.box) && c.box.length === 4 && c.box.every(Number.isFinite)) return c.box;
+  if (Number.isFinite(c.x) && Number.isFinite(c.y)) {
+    const [w, h] = [Number.isFinite(c.w) && c.w > 0 ? c.w : 24, Number.isFinite(c.h) && c.h > 0 ? c.h : 24];
+    return [c.x - w / 2, c.y - h / 2, w, h];
+  }
+  return null;
+}
+
+function hitTestPointControl(step, controls = []) {
+  const pt = Array.isArray(step?.point) ? step.point : (Number.isFinite(step?.x) && Number.isFinite(step?.y) ? [step.x, step.y] : null);
+  if (!pt || !['click', 'hover', 'drag', 'key'].includes(String(step?.do ?? ''))) return null;
+  const [px, py] = pt;
+  let [best, bestArea] = [null, Infinity];
+  for (const c of controls ?? []) {
+    if (!c || c.kind === 'board' || (c.kind === 'drawing' && c.isCanvas)) continue;
+    const b = boxOfControl(c);
+    if (b && b[2] > 0 && b[3] > 0 && px >= b[0] && py >= b[1] && px <= b[0] + b[2] && py <= b[1] + b[3] && b[2] * b[3] < bestArea) {
+      [best, bestArea] = [c, b[2] * b[3]];
+    }
+  }
+  return best;
+}
 
 function withSerializedSurfaceDriver(screen, run) {
   if (!screen || (typeof screen !== 'object' && typeof screen !== 'function')) return run();
@@ -50,9 +76,11 @@ export function authorizeOperation({ proposal, intent = null, observation = null
   const keyTail = actionKind === 'key' ? String(step.key ?? '').split('+').at(-1).toLowerCase() : '';
   const isEnterKey = actionKind === 'key' && (keyTail === 'enter' || keyTail === 'return' || keyTail === 'numpadenter');
   let resolved = resolveTargetCandidates(step, observation);
+  const pointHitCtrl = !resolved.control ? hitTestPointControl(step, observation?.controls) : null;
+  const effTargetCtrl = resolved.control ?? pointHitCtrl;
   const focusedCtrl = (observation?.controls ?? []).find((c) => c && c.n !== 0 && (c.isFocused === true || String(c.now ?? '').includes('has the cursor'))) ?? null;
-  const [isWebSurface, keyTarget] = [(observation?.envCaps?.kind ?? screen?.envCaps?.kind ?? 'web') === 'web', resolved.control ?? focusedCtrl];
-  const isKeyTargetSensitive = Boolean((resolved.control && (resolved.control.redacted || isSensitiveControl(resolved.control))) || (keyTarget && (keyTarget.redacted || isSensitiveControl(keyTarget))));
+  const [isWebSurface, keyTarget] = [(observation?.envCaps?.kind ?? screen?.envCaps?.kind ?? 'web') === 'web', effTargetCtrl ?? focusedCtrl];
+  const isKeyTargetSensitive = Boolean((effTargetCtrl && (effTargetCtrl.redacted || isSensitiveControl(effTargetCtrl))) || (keyTarget && (keyTarget.redacted || isSensitiveControl(keyTarget))));
   let keyAuth = (actionKind === 'key' || actionKind === 'hotkey') && step.key && (isWebSurface || isKeyTargetSensitive)
     ? (step.key === '[REDACTED]' && isKeyTargetSensitive ? { ok: false, refuse: 'sensitive_control', isActivation: false } : classifyKeyAuthority({ step, focusedCtrl: keyTarget, isSensitive: isKeyTargetSensitive, gameSurfaceActive }))
     : null;
@@ -68,18 +96,18 @@ export function authorizeOperation({ proposal, intent = null, observation = null
       resolved = resolveTargetCandidates(focusedCtrl.n ? { do: 'key', on: focusedCtrl.n } : { do: 'key', controlId: focusedCtrl.id }, observation);
     } else if (isEnterKey && submitControls.length === 1) resolved = resolveTargetCandidates({ do: 'click', on: submitControls[0].n }, observation);
   }
-  const activeField = resolved.control ?? focusedCtrl;
+  const activeField = effTargetCtrl ?? focusedCtrl;
   const hasTrailingEnter = actionKind === 'type' && !activeField?.lines && (String(step.text ?? '').includes('\n') || String(step.text ?? '').includes('\r'));
   const fieldSubmits = Boolean(activeField && !activeField.lines && activeField.enter !== 'shows' && (activeField.enter === 'asks' || activeField.inForm === true || isCommitControl(activeField)));
-  const isCommit = isCommitControl(resolved.control) || ((isActivationKey || hasTrailingEnter) && (fieldSubmits || (activeField?.enter !== 'shows' && submitControls.length > 0)));
+  const isCommit = isCommitControl(effTargetCtrl) || ((isActivationKey || hasTrailingEnter) && (fieldSubmits || (activeField?.enter !== 'shows' && submitControls.length > 0)));
   const isAdditive = Boolean(proposal?.additive || intent?.goalKind === 'additive_step');
-  const isFocusFieldClick = actionKind === 'click' && Boolean(resolved.control && String(resolved.control.kind ?? '').toLowerCase().includes('field'));
-  const isTypeReplace = actionKind === 'type' && !hasTrailingEnter && !isCommit && Boolean(resolved.control && String(resolved.control.kind ?? '').toLowerCase().includes('field'));
+  const isFocusFieldClick = actionKind === 'click' && Boolean(effTargetCtrl && String(effTargetCtrl.kind ?? '').toLowerCase().includes('field'));
+  const isTypeReplace = actionKind === 'type' && !hasTrailingEnter && !isCommit && Boolean(effTargetCtrl && String(effTargetCtrl.kind ?? '').toLowerCase().includes('field'));
   const idempotency = !isCommit && !isAdditive && (IDEMPOTENT_OPS.has(actionKind) || isFocusFieldClick || isTypeReplace) ? 'idempotent' : 'non_idempotent';
 
   const [surfaceKey, envInstanceId, docGeneration] = [String(observation?.surfaceKey || 'tab:active'), String(observation?.envInstanceId || 'web:default'), Number(observation?.docGeneration) || 0];
   const targetKey = resolved.targetSpec?.targetKey || (resolved.targetSpec ? `${resolved.targetSpec.kind}::${resolved.targetSpec.frameObsId || docGeneration}::${resolved.targetSpec.x},${resolved.targetSpec.y}` : createScopedControlKey({ envInstanceId, surfaceKey, docGeneration, localControlId: `${actionKind}:${keyAuth?.refuse === 'sensitive_control' ? '[REDACTED]' : (step.key ?? step.on ?? '')}` }));
-  const isSensitiveTarget = Boolean(resolved.control && (resolved.control.redacted || isSensitiveControl(resolved.control)));
+  const isSensitiveTarget = Boolean(effTargetCtrl && (effTargetCtrl.redacted || isSensitiveControl(effTargetCtrl)));
   const maskSensitiveKey = Boolean(keyAuth?.refuse === 'sensitive_control' && step.key !== undefined && step.key !== '');
   const basePreSig = computePreControlStateSig(resolved.control, graph, targetKey);
   const preControlStateSig = !isCommit && gameSurfaceActive && observation?.gameplayStateSig ? `${basePreSig}@@${observation.gameplayStateSig}` : basePreSig;
@@ -89,9 +117,10 @@ export function authorizeOperation({ proposal, intent = null, observation = null
   const structKey = resolved.control ? `${envInstanceId}::${surfaceKey}::g${docGeneration}::${canonicalKind}::${normalizeTokens(`${resolved.control.kind ?? ''} | ${resolved.control.name ?? ''} | ${resolved.control.of ?? ''}`).join(' ')}` : targetKey;
 
   const turnDecs = graph ? (intent?.turnId ? graph.decisionsForTurn(intent.turnId) : graph.decisions()) : [];
-  const subjQty = resolveSubjectQuantity(intent, resolved.control, targetKey);
+  const subjQty = resolveSubjectQuantity(intent, effTargetCtrl, targetKey);
   const hasMultiRefs = (intent?.references ?? []).filter((r) => r && r.kind !== 'recipient').length > 1;
-  const requestedQty = subjQty.quantitySource === 'explicit_structured' ? subjQty.quantity : (hasMultiRefs ? 1 : Math.max(1, Number(intent?.requestedQuantity) || 1));
+  const fallbackQty = intent?.quantitySource === 'explicit_structured' ? Math.max(1, Number(intent?.requestedQuantity) || 1) : 1;
+  const requestedQty = subjQty.quantitySource === 'explicit_structured' ? subjQty.quantity : (hasMultiRefs ? 1 : fallbackQty);
   let [occupiedTargetUnits, lastExecMatchId] = [0, ''];
   if (graph && !isFocusFieldClick && !IDEMPOTENT_OPS.has(actionKind)) {
     const [inFlightIds, checkHistoryDups] = [new Set((graph.activeAttempts?.() ?? []).map((a) => a.decisionId)), fixes?.stuck !== false];
@@ -103,7 +132,10 @@ export function authorizeOperation({ proposal, intent = null, observation = null
       const isInFlight = inFlightIds.has(d.decisionId);
       const isDone = checkHistoryDups && ev.dispatches.length > 0 && (ev.receipt === null || ev.receipt?.status === 'ok' || ev.receipt?.status === 'unknown');
       if (!isInFlight && !isDone) continue;
-      if (isInFlight || op?.preControlStateSig === preControlStateSig) { occupiedTargetUnits += 1; lastExecMatchId ||= d.operationId; } else break;
+      if (isInFlight || op?.preControlStateSig === preControlStateSig) {
+        occupiedTargetUnits += Math.max(1, Number(ev.receipt?.stateDelta?.unitDelta) || 1);
+        lastExecMatchId ||= d.operationId;
+      } else break;
     }
   }
   const isDup = Boolean(graph && !requiresApproval && !priorApproval && occupiedTargetUnits >= requestedQty);
@@ -203,6 +235,7 @@ export function recordConfirmationIntent(job, ti) {
 
 export function recordScreenObservation(job, screen, pageEpoch = 0, extraNotices = [], gameplayMeta = null) {
   if (!job?.executionGraph || !screen) return null;
+  syncPermissionEpoch(screen);
   const explicitGen = screen.docGeneration ?? screen.source?.docGeneration ?? screen.source?.windowGeneration;
   const curUrl = String(screen.url ?? screen.controls?.find((c) => c?.n === 0 && c?.kind === 'page')?.url ?? '');
   if (explicitGen === undefined || explicitGen === null) {
@@ -222,8 +255,46 @@ export function recordScreenObservation(job, screen, pageEpoch = 0, extraNotices
   return job.latestObs;
 }
 
-export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCurrent, curSaid, curHeld, agreedYes, index, signal, notKnownText, dispatchTimeoutMs = 15000, fixes = null, onWish, takeFn }) {
+const makePreInputReceipt = (attemptId, operationId, err = 'aborted before dispatch') =>
+  createReceiptRecord({ attemptId, operationId, status: 'refused', code: 'INTERRUPTED_PRE_INPUT', stateDelta: { changed: false, effectOccurred: false, preInputRefused: true, structured: true }, error: err });
+
+async function runSerializedDispatch({ screen, disp, job, expectedEpoch, signal, timeoutMs = 15000, notKnownText, graph, operationId, take }) {
+  let [settled, timedOut, timer, outcome, transportDropped, interruptedCode, preAborted] = [false, false, null, null, false, '', null];
+  const rawPromise = withSerializedSurfaceDriver(screen, () => {
+    if (timedOut) return Promise.reject(Object.assign(new Error('timed out while queued'), { __timedOutQueued: true }));
+    const [qEnv, qSurf, qDoc] = [String(screen?.envInstanceId ?? screen?.source?.envInstanceId ?? 'web:default'), String(screen?.surfaceKey ?? screen?.source?.surfaceKey ?? screen?.source?.surfaceId ?? 'tab:active'), screen?.docGeneration ?? screen?.source?.docGeneration ?? screen?.source?.windowGeneration];
+    const qScopeBad = Boolean(disp && (qEnv !== disp.envInstanceId || qSurf !== disp.surfaceKey || (qDoc !== undefined && Number(qDoc) !== Number(disp.docGeneration)))) || screen?.coverage === 'access_denied';
+    const qEpochBad = expectedEpoch !== undefined && job?.turnEpoch !== undefined && Number(job.turnEpoch) !== Number(expectedEpoch);
+    if (signal?.aborted || qScopeBad || qEpochBad) return Promise.reject(Object.assign(new Error(qScopeBad ? 'scope changed before dispatch' : 'aborted'), { __preInputAborted: true }));
+    return Promise.resolve().then(take);
+  });
+  try {
+    outcome = await new Promise((resolve, reject) => {
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) timer = setTimeout(() => { if (!settled) { timedOut = true; reject(Object.assign(new Error('dispatch timeout'), { __interrupted: 'DISPATCH_TIMEOUT' })); } }, timeoutMs);
+      rawPromise.then((v) => { settled = true; resolve(v); }, (e) => { settled = true; reject(e); });
+    });
+  } catch (err) {
+    if (err?.__preInputAborted) {
+      const preHeld = { result: 'nothing was done: aborted', receiptStatus: 'refused' };
+      const receipt = disp ? graph.appendReceipt(makePreInputReceipt(disp.attemptId, operationId, err.message)) : null;
+      preAborted = { outcome: preHeld, receipt, effectiveHeld: preHeld, transportDropped: true };
+    } else if ((interruptedCode = err?.__interrupted || '') || isTransportDropError(err)) {
+      [transportDropped, outcome] = [true, { result: notKnownText, receiptStatus: 'unknown', code: interruptedCode || 'LOST_ACK', error: err.message }];
+      if (interruptedCode) {
+        void screen?.releaseHeldInputs?.();
+        if (disp) rawPromise.then((lateOut) => { graph.reconcileAttempt(disp.attemptId, { lateOutcome: lateOut, notKnownText }); }, () => {});
+      }
+    } else {
+      if (disp) graph.appendReceipt(createReceiptRecord({ attemptId: disp.attemptId, operationId, status: 'unknown', code: 'DRIVER_EXCEPTION', error: err?.message ?? String(err) }));
+      throw err;
+    }
+  } finally { if (timer) clearTimeout(timer); }
+  return { preAborted, outcome, transportDropped, interruptedCode };
+}
+
+export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCurrent, curSaid, curHeld, agreedYes, index, signal, turnEpoch, notKnownText, dispatchTimeoutMs = 15000, fixes = null, onWish, takeFn }) {
   if (signal?.aborted) return { outcome: { result: 'nothing was done: aborted', receiptStatus: 'refused' }, receipt: null, decision: null, effectiveHeld: { result: 'nothing was done: aborted' }, transportDropped: false, haltLostAck: false };
+  const expectedEpoch = turnEpoch ?? job?.turnEpoch;
   syncJobIntent(job);
   const current = normalizeActionStep(rawCurrent);
   const [graph, obs] = [job.executionGraph, job.latestObs ?? recordScreenObservation(job, screen, pageEpoch)];
@@ -249,8 +320,7 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
   const [liveEnv, liveSurf, liveDoc] = [String(screen?.envInstanceId ?? screen?.source?.envInstanceId ?? 'web:default'), String(screen?.surfaceKey ?? screen?.source?.surfaceKey ?? screen?.source?.surfaceId ?? 'tab:active'), screen?.docGeneration ?? screen?.source?.docGeneration ?? screen?.source?.windowGeneration];
   const expScope = job.__plannedScope ?? obs;
   const scopeChanged = Boolean(!curHeld && expScope && (liveEnv !== expScope.envInstanceId || liveSurf !== expScope.surfaceKey || (liveDoc !== undefined && Number(liveDoc) !== Number(expScope.docGeneration))));
-  const questionId = index === 0 ? String(agreedYes?.questionId || '') : '';
-  const priorApproval = index === 0 ? (agreedYes?.approvalBinding ?? null) : null;
+  const [questionId, priorApproval] = [index === 0 ? String(agreedYes?.questionId || '') : '', index === 0 ? (agreedYes?.approvalBinding ?? null) : null];
   const reserved = proposal
     ? (curHeld || scopeChanged
       ? { decision: graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, priorApproval, questionId, heldReason: curHeld?.result ?? '', refusedReason: scopeChanged ? 'observation_source_changed' : '', taskRevision: job.taskRevision, screen, fixes })), dispatch: null }
@@ -259,54 +329,44 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
   const [authDec, disp] = [reserved.decision, reserved.dispatch];
   const effectiveHeld = curHeld ?? (scopeChanged ? { result: 'nothing was done: observation source changed before action' } : (authDec && authDec.verdict !== 'authorized' ? { result: `nothing was done: ${authDec.reason}` } : null));
   if (!effectiveHeld) onWish?.(curSaid);
-  let [outcome, receipt, transportDropped, interruptedCode] = [effectiveHeld, null, false, ''];
+  let [outcome, receipt, transportDropped] = [effectiveHeld, null, false];
   if (!effectiveHeld && disp) {
-    let [settled, timer] = [false, null];
-    const rawPromise = withSerializedSurfaceDriver(screen, () => (signal?.aborted ? Promise.reject(Object.assign(new Error('aborted'), { __preInputAborted: true })) : Promise.resolve().then(() => takeFn(current))));
-    try {
-      outcome = await new Promise((resolve, reject) => {
-        if (Number.isFinite(dispatchTimeoutMs) && dispatchTimeoutMs > 0) {
-          timer = setTimeout(() => !settled && reject(Object.assign(new Error('dispatch timeout'), { __interrupted: 'DISPATCH_TIMEOUT' })), dispatchTimeoutMs);
-          timer.unref?.();
-        }
-        rawPromise.then((v) => { settled = true; resolve(v); }, (e) => { settled = true; reject(e); });
-      });
-    } catch (err) {
-      if (err?.__preInputAborted) {
-        const preHeld = { result: 'nothing was done: aborted', receiptStatus: 'refused' };
-        receipt = graph.appendReceipt(createReceiptRecord({ attemptId: disp.attemptId, operationId: authDec?.operationId, status: 'refused', code: 'INTERRUPTED_PRE_INPUT', stateDelta: { changed: false, effectOccurred: false, preInputRefused: true, structured: true }, error: 'aborted before dispatch' }));
-        return { outcome: preHeld, receipt, decision: authDec, effectiveHeld: preHeld, transportDropped: true, haltLostAck: false };
-      }
-      interruptedCode = err?.__interrupted || '';
-      if (interruptedCode || isTransportDropError(err)) {
-        [transportDropped, outcome] = [true, { result: notKnownText, receiptStatus: 'unknown', code: interruptedCode || 'LOST_ACK', error: err.message }];
-        if (interruptedCode) {
-          void screen?.releaseHeldInputs?.();
-          rawPromise.then((lateOut) => { graph.reconcileAttempt(disp.attemptId, { lateOutcome: lateOut, notKnownText }); }, () => {});
-        }
-      } else {
-        receipt = graph.appendReceipt(createReceiptRecord({ attemptId: disp.attemptId, operationId: authDec?.operationId, status: 'unknown', code: 'DRIVER_EXCEPTION', error: err?.message ?? String(err) }));
-        throw err;
-      }
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    const ran = await runSerializedDispatch({ screen, disp, job, expectedEpoch, signal, timeoutMs: dispatchTimeoutMs, notKnownText, graph, operationId: authDec?.operationId, take: () => takeFn(current) });
+    if (ran.preAborted) return { ...ran.preAborted, decision: authDec, haltLostAck: false };
+    [outcome, transportDropped] = [ran.outcome, ran.transportDropped];
     const rc = classifyOutcomeReceipt(outcome, notKnownText);
     receipt = graph.appendReceipt(createReceiptRecord({ attemptId: disp.attemptId, operationId: authDec?.operationId, status: rc.status, code: rc.code, stateDelta: { ...rc.stateDelta, changed: rc.changed, structured: rc.structured }, notices: rc.notices, error: outcome?.error ?? '' }));
     const resStr = String(outcome?.result ?? '');
     if (screen.docGeneration === undefined && screen.source?.docGeneration === undefined && (rc.code === 'NAVIGATED' || (resStr.startsWith('the page "') && resStr.endsWith('" is open now')))) job.__docGen = (job.__docGen ?? 1) + 1;
     const gpMeta = obs?.gameSurfaceActive ? { gameSurfaceActive: true, gameplayStateSig: job.__gameplayStateSig || obs.gameplayStateSig || '', gameTempo: job.gameplay?.tempo || obs.gameTempo || '' } : null;
     const postObs = recordScreenObservation(job, screen, pageEpoch + 1, rc.notices, gpMeta);
-    if (rc.status === 'unknown' && !interruptedCode) reconcileBeforeRetry({ graph, operationId: authDec?.operationId, attemptId: disp.attemptId, freshObservation: postObs });
+    if (rc.status === 'unknown' && !ran.interruptedCode) reconcileBeforeRetry({ graph, operationId: authDec?.operationId, attemptId: disp.attemptId, freshObservation: postObs });
   }
   return { outcome, receipt, decision: authDec, effectiveHeld, transportDropped, haltLostAck: Boolean(transportDropped && authDec?.operation?.idempotency === 'non_idempotent') };
 }
 
 const DUPLEX_ACT_OPS = new Set(['click', 'drag', 'hover', 'key', 'hotkey', 'type', 'scroll', 'wait', 'done']);
 
-function violatesMixedPageGameplayGoalFit(job, step, resolvedControl) {
-  if (!resolvedControl || !['type', 'dictate'].includes(String(step?.do ?? ''))) return false;
-  if (resolvedControl.cell?.grid?.isGameBoard || String(resolvedControl.kind ?? '') === 'board') return false;
+function findPrimaryGameBox(controls = [], sample = null) {
+  if (sample?.rect && Number.isFinite(sample.rect.x) && Number.isFinite(sample.rect.w)) return [sample.rect.x, sample.rect.y, sample.rect.w, sample.rect.h];
+  const pageRect = controls.find((c) => c?.n === 0)?.primaryGameRect;
+  if (pageRect && Number.isFinite(pageRect.x) && Number.isFinite(pageRect.w)) return [pageRect.x, pageRect.y, pageRect.w, pageRect.h];
+  const board = controls.find((c) => c && !c.out && (c.kind === 'board' || (c.kind === 'drawing' && c.isCanvas === true && c.w >= 120 && c.h >= 120)));
+  return board ? boxOfControl(board) : null;
+}
+
+function violatesMixedPageGameplayGoalFit(job, step, resolvedControl, controls = [], sample = null) {
+  const act = String(step?.do ?? '');
+  if (!resolvedControl || !['click', 'drag', 'hover', 'type', 'dictate'].includes(act)) return false;
+  const lowKind = String(resolvedControl.kind ?? '').toLowerCase();
+  if (resolvedControl.cell?.grid?.isGameBoard || lowKind === 'board' || (lowKind === 'drawing' && resolvedControl.isCanvas)) return false;
+  if (!['type', 'dictate'].includes(act) && !resolvedControl.asks && !isCommitControl(resolvedControl) && !isSensitiveControl(resolvedControl)) {
+    const [gBox, cBox] = [findPrimaryGameBox(controls, sample), boxOfControl(resolvedControl)];
+    if (gBox && cBox) {
+      const [cx, cy] = [cBox[0] + cBox[2] / 2, cBox[1] + cBox[3] / 2];
+      if (cx >= gBox[0] && cy >= gBox[1] && cx <= gBox[0] + gBox[2] && cy <= gBox[1] + gBox[3]) return false;
+    }
+  }
   const intent = job?.currentIntent;
   const hasExplicitTargetRef = [...(intent?.references ?? []), ...(intent?.constraints ?? [])].some((r) => {
     const h = normalizeTokens(r?.hint ?? r?.field ?? '').join(' ');
@@ -337,44 +397,45 @@ export async function executeKernelStep({
   const obs = recordScreenObservation(job, screen, pageEpoch, [], gameActive ? { gameSurfaceActive: true, gameplayStateSig: job.__gameplayStateSig || '', gameTempo: job.gameplay?.tempo || 'turn_based' } : null);
   const proposal = job.executionGraph.appendProposal({ turnId: `${job.jobId}:r${job.taskRevision}`, intentId: job.currentIntent?.intentId, sourceObsId: obs?.obsId, proposedStep: step, said: told(step, obs?.controls ?? [], fixes) });
   const resolved = resolveTargetCandidates(step, obs);
+  const targetCtrl = resolved.control ?? hitTestPointControl(step, obs?.controls);
   let refusedReason = '';
   if (source === 'duplex_act' && !DUPLEX_ACT_OPS.has(String(step.do || ''))) refusedReason = `unsupported_duplex_operation:${step.do || 'unknown'}`;
   else if (source === 'duplex_act' && !gameActive) refusedReason = 'inactive_game_surface';
-  else if (gameActive && violatesMixedPageGameplayGoalFit(job, step, resolved.control)) refusedReason = 'outside_gameplay_goal_scope';
+  else if (gameActive && violatesMixedPageGameplayGoalFit(job, step, targetCtrl, obs?.controls, sample)) refusedReason = 'outside_gameplay_goal_scope';
   else if (gameActive && job.gameplay) {
     const blocked = job.gameplay.isMoveBlocked(step, job.__gameplayStateSig);
     if (blocked?.blocked) refusedReason = blocked.reason || 'blocked_on_unchanged_game_state';
   }
-  const requiresApproval = Boolean(!refusedReason && fixes?.asks !== false && (resolved.control?.asks === true || isCommitControl(resolved.control)));
+  const requiresApproval = Boolean(!refusedReason && (source === 'duplex_act' || fixes?.asks !== false) && (targetCtrl?.asks === true || isCommitControl(targetCtrl)));
   const reserved = job.executionGraph.authorizeAndReserveDispatch({ proposal, intent: job.currentIntent, observation: obs, requiresApproval, refusedReason, taskRevision: job.taskRevision, screen });
   return { ...reserved.decision, decision: reserved.decision, dispatch: reserved.dispatch, notKnownText };
 }
 
 export function ensureKernelGameplay(curJob, { screen, fixes, getPageEpoch, takeTracked, notKnownText = 'not known' }) {
   if (!curJob || !fixes?.gamePlay) return null;
+  const closePreInput = (disp, err) => disp && curJob.executionGraph.appendReceipt(makePreInputReceipt(disp.attemptId, disp.operationId, err));
   return (curJob.gameplay ??= createGameplayTracker({
     fixes,
     sampleSurface: () => (typeof screen?.sampleGameSurface === 'function' ? screen.sampleGameSurface() : Promise.resolve(null)),
-    authorizeStep: async (rawStep) => {
-      const ctx = curJob.__activeKernelCtx ?? {};
-      const res = await executeKernelStep({
-        job: curJob, screen, pageEpoch: getPageEpoch(), step: rawStep,
-        source: ctx.source || 'http_loop', turnEpoch: ctx.turnEpoch, turnSignal: ctx.turnSignal,
-        responseSignal: ctx.responseSignal, fixes, notKnownText,
-      });
-      curJob.__pendingKernelDispatch = res.dispatch ?? null;
+    authorizeStep: async (rawStep, _idx, stepCtx = null) => {
+      const ctx = stepCtx ?? {};
+      const res = await executeKernelStep({ job: curJob, screen, pageEpoch: getPageEpoch(), step: rawStep, source: ctx.source || 'http_loop', turnEpoch: ctx.turnEpoch, turnSignal: ctx.turnSignal, responseSignal: ctx.responseSignal, fixes, notKnownText });
+      if (stepCtx && typeof stepCtx === 'object') stepCtx.dispatch = res.dispatch ?? null;
       return res.decision ?? res;
     },
-    executeStep: async (rawStep) => {
-      const [n, disp, ctx] = [normalizeActionStep(rawStep), curJob.__pendingKernelDispatch, curJob.__activeKernelCtx ?? {}];
-      curJob.__pendingKernelDispatch = null;
-      if (ctx.responseSignal?.aborted || ctx.turnSignal?.aborted) return { result: 'nothing was done: aborted', receiptStatus: 'refused' };
-      const out = await takeTracked(curJob, n, told(n, curJob.latestObs?.controls ?? [], fixes));
+    abortStep: (stepCtx = null) => { if (stepCtx?.dispatch) { const d = stepCtx.dispatch; stepCtx.dispatch = null; closePreInput(d); } },
+    executeStep: async (rawStep, _idx, stepCtx = null) => {
+      const [n, ctx, disp] = [normalizeActionStep(rawStep), stepCtx ?? {}, stepCtx?.dispatch ?? null];
+      if (stepCtx && typeof stepCtx === 'object') stepCtx.dispatch = null;
+      const sig = ctx.responseSignal?.aborted ? ctx.responseSignal : (ctx.turnSignal ?? ctx.responseSignal ?? null);
+      if (sig?.aborted) { closePreInput(disp); return { result: 'nothing was done: aborted', receiptStatus: 'refused' }; }
+      const ran = await runSerializedDispatch({ screen, disp, job: curJob, expectedEpoch: ctx.turnEpoch, signal: sig, timeoutMs: Number(ctx.dispatchTimeoutMs) > 0 ? Number(ctx.dispatchTimeoutMs) : 15000, notKnownText, graph: curJob.executionGraph, operationId: disp?.operationId, take: () => takeTracked(curJob, n, told(n, curJob.latestObs?.controls ?? [], fixes)) });
+      if (ran.preAborted) return ran.preAborted.outcome;
       if (disp) {
-        const rc = classifyOutcomeReceipt(out, notKnownText);
-        curJob.executionGraph.appendReceipt(createReceiptRecord({ attemptId: disp.attemptId, operationId: disp.operationId, status: rc.status, code: rc.code, stateDelta: { ...rc.stateDelta, changed: rc.changed, structured: rc.structured }, notices: rc.notices, error: out?.error ?? '' }));
+        const rc = classifyOutcomeReceipt(ran.outcome, notKnownText);
+        curJob.executionGraph.appendReceipt(createReceiptRecord({ attemptId: disp.attemptId, operationId: disp.operationId, status: rc.status, code: rc.code, stateDelta: { ...rc.stateDelta, changed: rc.changed, structured: rc.structured }, notices: rc.notices, error: ran.outcome?.error ?? '' }));
       }
-      return out;
+      return ran.outcome;
     },
   }));
 }

@@ -11,7 +11,7 @@ import { agreed, asWritten, listen, NO_ANSWER, writeDown } from './conversation.
 import { bindAgentPlanSource, bindStepPlanSource, boardOf, placedStep } from './drawing_session.mjs';
 import {
   createExecutionGraph, createSessionHistoryView, finalizeJobVerification,
-  reconcileBeforeRetry, recordScreenObservation, runAuthorizedStep, syncJobIntent,
+  reconcileBeforeRetry, recordScreenObservation, runAuthorizedStep, syncJobIntent, verifyGoal,
 } from './execution_graph.mjs';
 import { remember } from './facts/index.mjs';
 import { entriesOn } from './facts/mail.mjs';
@@ -73,12 +73,11 @@ export class Agent extends Listening {
   }
   async #handleDuplexToolCall(call) {
     if (!this.task?.fixes?.gamePlay) return { ok: false, status: 'refused', result: 'gamePlay is disabled' };
-    const curJob = (this.#job ??= newJob('', [], this.#episodicGraph, this.#frameStore)), gp = this.#ensureGameplay(curJob), prevCtx = curJob.__activeKernelCtx;
-    curJob.__activeKernelCtx = { source: 'duplex_act', turnEpoch: curJob.turnEpoch ?? 1, responseSignal: call?.signal ?? null };
-    try { const out = await gp.handleDuplexActCall(call, { signal: call?.signal ?? null, releaseHeldInputs: () => this.screen?.releaseHeldInputs?.() }); return ((curJob.authoritySource = gp.authoritySource), out); }
-    finally { curJob.__activeKernelCtx = prevCtx; }
+    const curJob = (this.#job ??= newJob('', [], this.#episodicGraph, this.#frameStore)), gp = this.#ensureGameplay(curJob);
+    const out = await gp.handleDuplexActCall(call, { signal: call?.signal ?? null, stepCtx: { source: 'duplex_act', turnEpoch: curJob.turnEpoch ?? 1, responseSignal: call?.signal ?? null }, releaseHeldInputs: () => this.screen?.releaseHeldInputs?.() });
+    return ((curJob.authoritySource = gp.authoritySource), out);
   }
-  handle(event) { super.handle(event); if (this.task.fixes.prefetch && event.type === 'input_audio_buffer.speech_started') this.#startPrefetch(); }
+  handle(event) { if (event?.type === 'input_audio_buffer.speech_started' && this.#job) this.#job.turnEpoch = (this.#job.turnEpoch ?? 1) + 1; super.handle(event); if (this.task.fixes.prefetch && event.type === 'input_audio_buffer.speech_started') this.#startPrefetch(); }
 
   #ensureLookHook() {
     if (!this.screen?.look || this.screen.look === this.#hookedLook) return;
@@ -132,7 +131,7 @@ export class Agent extends Listening {
   }
 
   #archiveJob(prev) {
-    if (prev?.executionGraph?.records().length) this.#sessionHistory.recordJob(prev.jobId, prev.executionGraph, { utterance: prev.typed || prev.written || prev.asSaid, summary: prev.ending, verification: prev.verification });
+    if (prev?.executionGraph?.records().length) this.#sessionHistory.recordJob(prev.jobId, prev.executionGraph, { utterance: prev.typed || prev.written || prev.asSaid, summary: prev.ending, verification: prev.verification, reverify: () => verifyGoal({ intent: prev.currentIntent, graph: prev.executionGraph, latestObs: prev.latestObs, declinedCommit: Boolean(prev.declinedButtons?.size) }) });
   }
 
   #ctx(controlsOverride = null) {
@@ -322,7 +321,7 @@ export class Agent extends Listening {
       const from = there && { from: [there.x, there.y] };
       const gameActive = Boolean(fixes.gamePlay && job.gameplay?.isActive(batchControls, job.__lastGameSample));
       const auth = await runAuthorizedStep({
-        job, screen: this.screen, pageEpoch: this.#pageEpoch, current, curSaid, curHeld, agreedYes, index, signal, notKnownText: NOT_KNOWN, fixes,
+        job, screen: this.screen, pageEpoch: this.#pageEpoch, current, curSaid, curHeld, agreedYes, index, signal, turnEpoch: job.turnEpoch, notKnownText: NOT_KNOWN, fixes,
         onWish: (does) => this.note('wish', { steps: [{ does }] }),
         takeFn: async (normStep) => {
           const effStep = normStep ?? current;
@@ -341,7 +340,7 @@ export class Agent extends Listening {
       if (auth.ends !== undefined) return { ends: auth.ends };
       const { outcome, receipt, effectiveHeld, transportDropped, haltLostAck } = auth;
       if (gameActive && !effectiveHeld && Array.isArray(current.burst) && current.burst.length > 0 && !signal.aborted) {
-        await job.gameplay.runBurst(current.burst, { signal, singleUseObservation: Boolean(this.screen?.envCaps?.singleUseObservation), getDocGeneration: () => Number(this.screen?.docGeneration ?? 1), releaseHeldInputs: () => this.screen?.releaseHeldInputs?.() });
+        await job.gameplay.runBurst(current.burst, { signal, singleUseObservation: Boolean(this.screen?.envCaps?.singleUseObservation), getDocGeneration: () => Number(this.screen?.docGeneration ?? 1), releaseHeldInputs: () => this.screen?.releaseHeldInputs?.(), stepCtx: { source: 'http_loop', turnEpoch: job.turnEpoch ?? 1, turnSignal: signal } });
       }
       const [{ result, over }, safeSaid] = [outcome, auth.decision?.operation?.said || curSaid];
       job.acted ||= !effectiveHeld && ['click', 'type', 'key', 'hover'].includes(current.do);

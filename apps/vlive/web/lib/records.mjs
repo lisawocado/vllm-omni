@@ -199,23 +199,27 @@ export function createSessionHistoryView(maxJobs = MAX_SESSION_JOBS, { frameStor
     frameStore,
     recordJob(jobId, graph, meta = {}) {
       const id = String(jobId);
-      const build = (prev = null) => {
+      const build = (prev = null, fromReconcile = false) => {
         const [rawObs, intent] = [graph?.observations?.() ?? [], graph?.latestIntent?.() ?? null];
         const observations = Object.freeze(rawObs.slice(-SCREENSHOT_TTL_OBSERVATIONS).map((o) => (!o?.frame ? o : Object.freeze({ ...o, frame: frameStore.bindFrame(o.frame.obsId || o.obsId, { ...o.frame, dataUrl: o.frame.dataUrl }) }))));
         const lastObs = observations.at(-1) ?? null;
+        const liveVer = fromReconcile && typeof meta.reverify === 'function' ? meta.reverify() : null;
+        const effVer = liveVer ? deepCloneFreeze(liveVer) : (meta.verification ? deepCloneFreeze(meta.verification) : (prev?.verification ?? null));
+        const prevSum = String(meta.summary ?? prev?.summary ?? '');
+        const summary = liveVer?.message && (!prevSum || prevSum === LOST_ACK_MESSAGE) ? String(liveVer.message) : prevSum;
         return Object.freeze({
           jobId: id, recordedAt: prev?.recordedAt ?? Date.now(), utterance: String(meta.utterance ?? prev?.utterance ?? intent?.rawUtterance ?? ''),
-          summary: String(meta.summary ?? prev?.summary ?? ''), surfaceKey: String(lastObs?.surfaceKey ?? meta.surfaceKey ?? prev?.surfaceKey ?? 'tab:active'),
+          summary, surfaceKey: String(lastObs?.surfaceKey ?? meta.surfaceKey ?? prev?.surfaceKey ?? 'tab:active'),
           envInstanceId: String(lastObs?.envInstanceId ?? meta.envInstanceId ?? prev?.envInstanceId ?? 'web:default'),
           entities: deepCloneFreeze(intent?.references ?? prev?.entities ?? []), formState: deepCloneFreeze(lastObs?.formState ?? prev?.formState ?? []),
-          observations, decisions: deepCloneFreeze(graph?.pastView?.() ?? []), verification: meta.verification ? deepCloneFreeze(meta.verification) : (prev?.verification ?? null),
+          observations, decisions: deepCloneFreeze(graph?.pastView?.() ?? []), verification: effVer,
         });
       };
       const [prevIdx, entry] = [ring.findIndex((r) => r.jobId === id), build(ring.find((r) => r.jobId === id) ?? null)];
       if (prevIdx >= 0) ring[prevIdx] = entry; else ring.push(entry);
       const subscribe = graph?.onAttemptReconciled ?? graph?.onReconcile;
       if (!unsubByJobId.has(id) && typeof subscribe === 'function') {
-        unsubByJobId.set(id, subscribe(() => { const i = ring.findIndex((r) => r.jobId === id); if (i >= 0) ring[i] = build(ring[i]); }));
+        unsubByJobId.set(id, subscribe(() => { const i = ring.findIndex((r) => r.jobId === id); if (i >= 0) ring[i] = build(ring[i], true); }));
       }
       while (ring.length > Math.min(maxJobs, FORM_HISTORY_TTL_JOBS)) {
         const ev = ring.shift();

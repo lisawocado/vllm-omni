@@ -28,7 +28,7 @@ export {
 export function createExecutionGraph({ frameStore: externalFrameStore = null } = {}) {
   const [frameStore, operationRegistry] = [externalFrameStore ?? createFramePayloadStore(SCREENSHOT_TTL_OBSERVATIONS), createOperationIdRegistry()];
   const [log, intents, proposals, decisions, dispatches, receipts, observations] = [[], [], [], [], [], [], []];
-  const [consumedQuestionIds, reconcileListeners, inheritedUnresolved] = [new Set(), new Set(), new Set()];
+  const [consumedQuestionIds, reconcileListeners, inheritedUnresolved, inheritedGraphs] = [new Set(), new Set(), new Set(), new Set()];
   const push = (bucket, rec) => (bucket.push(rec), log.push(rec), rec);
   const notifyReconcile = (rec) => { for (const fn of reconcileListeners) fn(rec); };
   const controlStateIn = (obs, key) => {
@@ -94,16 +94,24 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
     const intentIds = new Set(intents.filter((i) => i.turnId === turnId).map((i) => i.intentId));
     return Object.freeze(decisions.filter((d) => d.intentId && intentIds.has(d.intentId)));
   };
-  function reconcileAttempt(attemptId, { status = '', code = '', error = '', observation = null, lateOutcome = null, notKnownText = '' } = {}) {
+  function reconcileAttempt(attemptId, { status = '', code = '', error = '', observation = null, lateOutcome = null, notKnownText = '', trusted = false } = {}) {
     const ev = deriveAttemptEvidence(attemptId);
-    if (!ev.dispatch || (ev.receipt && ev.receipt.status !== 'unknown')) return null;
+    if (!ev.dispatch) return null;
+    if (ev.receipt && ev.receipt.status !== 'unknown') {
+      if (trusted && status && status !== 'unknown' && status !== ev.receipt.status && !ev.receipt.stateDelta?.evidenceConflict) {
+        const conflictRec = push(receipts, createReceiptRecord({ attemptId, operationId: ev.dispatch.operationId, status: 'unknown', code: code || 'EVIDENCE_CONFLICT', stateDelta: { changed: false, effectOccurred: false, structured: true, reconciled: true, evidenceConflict: true }, error: error || `conflicting evidence: ${ev.receipt.status} vs ${status}` }));
+        return (notifyReconcile(conflictRec), conflictRec);
+      }
+      return null;
+    }
     if (status && status !== 'unknown') {
       const rec = push(receipts, createReceiptRecord({ attemptId, operationId: ev.dispatch.operationId, status, code: code || status.toUpperCase(), stateDelta: { changed: status === 'ok', effectOccurred: status === 'ok', structured: true, reconciled: true }, error }));
       return (notifyReconcile(rec), rec);
     }
     if (lateOutcome && typeof lateOutcome === 'object') {
       const rc = classifyOutcomeReceipt(lateOutcome, notKnownText);
-      if (rc.status !== 'unknown') {
+      const untrustedCommitOk = rc.status === 'ok' && ev.decision?.operation?.isCommit && !rc.structured && !trusted;
+      if (rc.status !== 'unknown' && !untrustedCommitOk) {
         const rec = push(receipts, createReceiptRecord({ attemptId, operationId: ev.dispatch.operationId, status: rc.status, code: rc.code || 'LATE_RECONCILED', stateDelta: { ...rc.stateDelta, changed: rc.changed, structured: true, reconciled: true }, notices: rc.notices, error: lateOutcome.error ?? '' }));
         return (notifyReconcile(rec), rec);
       }
@@ -114,26 +122,37 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
     }
     return null;
   }
+  const hasLiveUnresolvedIn = (g, tKey, sKey, isCom, visited = new Set()) => {
+    if (!g || visited.has(g)) return false;
+    visited.add(g);
+    for (const d of g.dispatches?.() ?? []) {
+      const ev = g.deriveAttemptEvidence ? g.deriveAttemptEvidence(d.attemptId) : g.deriveOperationEvidence(d.operationId);
+      const op = ev?.decision?.operation;
+      if (op?.idempotency === 'non_idempotent' && (!ev.receipt || ev.receipt.status === 'unknown')) {
+        if ((tKey && op.targetKey === tKey) || (sKey && op.structKey === sKey) || (isCom && op.isCommit)) return true;
+      }
+    }
+    for (const parent of g.__inheritedGraphs?.() ?? []) if (hasLiveUnresolvedIn(parent, tKey, sKey, isCom, visited)) return true;
+    return false;
+  };
   const onAttemptReconciled = (fn) => (typeof fn === 'function' ? (reconcileListeners.add(fn), () => reconcileListeners.delete(fn)) : () => {});
   let api;
   return (api = {
     frameStore, operationRegistry, activeAttempts, deriveDecisionEvidence, deriveAttemptEvidence, deriveOperationEvidence, reconcileAttempt,
     onAttemptReconciled, onReconcile: onAttemptReconciled,
+    __inheritedGraphs: () => [...inheritedGraphs],
     isQuestionConsumed: (qid) => Boolean(qid && consumedQuestionIds.has(String(qid))),
     consumeQuestionId: (qid) => { if (qid) consumedQuestionIds.add(String(qid)); },
-    hasInheritedUnresolved: (tKey, sKey, isCom) => inheritedUnresolved.has(tKey) || inheritedUnresolved.has(sKey) || (isCom && inheritedUnresolved.has('__commit__')),
+    hasInheritedUnresolved: (tKey, sKey, isCom) => inheritedUnresolved.has(tKey) || inheritedUnresolved.has(sKey) || (isCom && inheritedUnresolved.has('__commit__')) || [...inheritedGraphs].some((g) => hasLiveUnresolvedIn(g, tKey, sKey, isCom)),
     exportInheritedUnresolved: () => [...inheritedUnresolved],
     inheritUnresolvedFrom(prevGraph) {
-      for (const k of prevGraph?.exportInheritedUnresolved?.() ?? []) inheritedUnresolved.add(k);
-      if (!prevGraph?.dispatches) return;
-      for (const d of prevGraph.dispatches()) {
-        const ev = prevGraph.deriveAttemptEvidence ? prevGraph.deriveAttemptEvidence(d.attemptId) : prevGraph.deriveOperationEvidence(d.operationId);
-        if (ev.decision?.operation?.idempotency === 'non_idempotent' && (!ev.receipt || ev.receipt.status === 'unknown')) {
-          if (ev.decision.operation.targetKey) inheritedUnresolved.add(ev.decision.operation.targetKey);
-          if (ev.decision.operation.structKey) inheritedUnresolved.add(ev.decision.operation.structKey);
-          if (ev.decision.operation.isCommit) inheritedUnresolved.add('__commit__');
-        }
+      if (!prevGraph) return;
+      if (typeof prevGraph.dispatches === 'function') {
+        inheritedGraphs.add(prevGraph);
+        for (const k of prevGraph.exportInheritedUnresolved?.() ?? []) inheritedUnresolved.add(k);
+        return;
       }
+      for (const k of prevGraph?.exportInheritedUnresolved?.() ?? []) inheritedUnresolved.add(k);
     },
     authorizeAndReserveDispatch(params = {}) {
       const qid = String(params.questionId || params.priorApproval?.questionId || '');
@@ -185,7 +204,7 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
       return Object.freeze({ decisionId: d.decisionId, operationId: d.operationId, attemptId: disp?.attemptId ?? '', verdict: d.verdict, status: disp ? (ev.receipt?.status ?? 'pending') : d.verdict, held: d.verdict !== 'authorized', surfaceKey: disp?.surfaceKey ?? d.approvalBinding?.surfaceKey ?? '', envInstanceId: disp?.envInstanceId ?? d.approvalBinding?.envInstanceId ?? 'web:default', docGeneration: Number(disp?.docGeneration ?? d.approvalBinding?.docGeneration ?? 0) || 0, reason: d.reason, ...target });
     })),
     pruneExpired: () => Object.freeze([...observations]),
-    reset() { for (const arr of [log, intents, proposals, decisions, dispatches, receipts, observations]) arr.length = 0; consumedQuestionIds.clear(); inheritedUnresolved.clear(); operationRegistry.clear(); },
+    reset() { for (const arr of [log, intents, proposals, decisions, dispatches, receipts, observations]) arr.length = 0; consumedQuestionIds.clear(); inheritedUnresolved.clear(); inheritedGraphs.clear(); operationRegistry.clear(); },
   });
 }
 
@@ -198,8 +217,11 @@ export function verifyGoal({ intent: explicitIntent = null, graph, latestObs: ex
   const [decIds, opIds] = [new Set(allDecs.map((d) => d.decisionId)), new Set(allDecs.map((d) => d.operationId))];
   const turnDisps = graph ? graph.dispatches().filter((d) => decIds.has(d.decisionId) || opIds.has(d.operationId)) : [];
   const attIds = new Set(turnDisps.map((d) => d.attemptId));
-  const turnRcpts = latestReceiptsByAttempt(graph ? graph.receipts().filter((r) => attIds.has(r.attemptId) || opIds.has(r.operationId)) : []);
-  const [cIds, unknownAtts] = [intent.constraints.map((c) => c.id), turnRcpts.filter((r) => r.status === 'unknown').map((r) => r.attemptId)];
+  const effDispRcpts = graph?.deriveAttemptEvidence ? turnDisps.map((d) => graph.deriveAttemptEvidence(d.attemptId)?.receipt).filter(Boolean) : [];
+  const legacyOpRcpts = latestReceiptsByAttempt(graph ? graph.receipts().filter((r) => !attIds.has(r.attemptId) && opIds.has(r.operationId)) : []);
+  const turnRcpts = [...effDispRcpts, ...legacyOpRcpts];
+  const unreturnedAtts = turnDisps.filter((d) => !effDispRcpts.some((r) => r.attemptId === d.attemptId)).map((d) => d.attemptId);
+  const [cIds, unknownAtts] = [intent.constraints.map((c) => c.id), [...unreturnedAtts, ...turnRcpts.filter((r) => r.status === 'unknown').map((r) => r.attemptId)]];
   if (unknownAtts.length > 0) return verdict(VERIFICATION_STATUS.ATTEMPTED_UNVERIFIED, [], cIds, unknownAtts, LOST_ACK_MESSAGE);
   for (const d of allDecs) {
     const ev = graph.deriveOperationEvidence(d.operationId), errNotice = ev.causalNotices.find((n) => n.kind === 'error');
