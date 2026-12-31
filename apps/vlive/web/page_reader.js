@@ -347,43 +347,37 @@ globalThis.vlive ??= (() => {
   }
 
   function isPanOrMaskedSecret(raw) {
-    const s = String(raw ?? '').trim();
+    const s = String(raw ?? '');
     if (s.length < 4) return false;
     let bullets = 0;
     for (const ch of s) {
-      if (MASK_BULLETS.has(ch)) {
-        bullets += 1;
-        if (bullets >= 4) return true;
-      }
+      if (MASK_BULLETS.has(ch) && ++bullets >= 4) return true;
     }
-    const starIdx = s.lastIndexOf('****');
-    if (starIdx !== -1) {
-      let [tailDigits, okTail] = [0, true];
-      for (let i = starIdx + 4; i < s.length; i += 1) {
-        const ch = s[i];
-        if (ch >= '0' && ch <= '9') tailDigits += 1;
-        else if (ch !== ' ' && ch !== '-') { okTail = false; break; }
-      }
-      if (okTail && tailDigits >= 2 && tailDigits <= 4) return true;
+    for (let at = s.indexOf('****'); at >= 0; at = s.indexOf('****', at + 1)) {
+      let [j, td] = [at + 4, 0];
+      while (j < s.length && (s[j] === ' ' || s[j] === '-')) j += 1;
+      while (j < s.length && isAsciiDigit(s[j]) && td <= 5) { td += 1; j += 1; }
+      if (td >= 2 && td <= 4 && !isAsciiDigit(s[j] ?? '')) return true;
     }
-    let digits = '';
     for (let i = 0; i < s.length; i += 1) {
-      const ch = s[i];
-      if (ch >= '0' && ch <= '9') digits += ch;
-      else if (ch !== ' ' && ch !== '-') return false;
-    }
-    if (digits.length < 13 || digits.length > 19 || [...digits].every((d) => d === digits[0])) return false;
-    let [sum, doubleIt] = [0, false];
-    for (let i = digits.length - 1; i >= 0; i -= 1) {
-      let d = digits.charCodeAt(i) - 48;
-      if (doubleIt) {
-        d *= 2;
-        if (d > 9) d -= 9;
+      if (!isAsciiDigit(s[i]) || isAsciiAlnum(s[i - 1] ?? '')) continue;
+      let [digits, j] = ['', i];
+      while (j < s.length && (isAsciiDigit(s[j]) || ((s[j] === ' ' || s[j] === '-') && isAsciiDigit(s[j + 1] ?? '')))) {
+        if (isAsciiDigit(s[j]) && digits.length <= 20) digits += s[j];
+        j += 1;
       }
-      sum += d;
-      doubleIt = !doubleIt;
+      if (digits.length > 19) { i = j - 1; continue; }
+      if (digits.length < 13 || isAsciiAlnum(s[j] ?? '') || [...digits].every((d) => d === digits[0])) continue;
+      let [sum, doubleIt] = [0, false];
+      for (let k = digits.length - 1; k >= 0; k -= 1) {
+        let d = digits.charCodeAt(k) - 48;
+        if (doubleIt && (d *= 2) > 9) d -= 9;
+        sum += d;
+        doubleIt = !doubleIt;
+      }
+      if (sum % 10 === 0) return true;
     }
-    return sum % 10 === 0;
+    return false;
   }
 
   function resolveLabelControl(labelEl) {

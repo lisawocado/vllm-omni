@@ -131,7 +131,7 @@ before(async () => {
         references_prior_turn: false,
         goal_kind: 'filter_or_view',
         requirements: [],
-        requested_quantity: 1,
+        requested_quantity: null,
         uncertain: false,
       };
       return route.fulfill({ json: { choices: [{ message: { content: JSON.stringify(turnIntent) } }] }, headers: { 'Access-Control-Allow-Origin': '*' } });

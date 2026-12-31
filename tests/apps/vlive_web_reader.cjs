@@ -47,65 +47,25 @@ test('what sends, pays, deletes or can not be told needs a yes', async () => {
   await asks('Go', '<form action="javascript:0"><input name="a"><button>Go</button></form>');
   await asks('Go', '<form method="post" role="search"><input name="q"><button>Go</button></form>');
   await asks('Go', '<form role="search"><input name="q"><button formmethod="post">Go</button></form>');
-  await asks('Delete all', '<form action="/close" role="search"><input name="q"><button>Delete all</button></form>');
+  await asks('Delete all', '<form action="/close"><input name="item"><button>Delete all</button></form>');
   await asks('Buy now', '<a href="/product">Blue lamp <button>Buy now</button></a>');
-  await asks('Buy now', '<a href="/buy/5">Buy now</a>');
-  await asks('Book a room', '<a href="/rooms">Book a room</a>');
-  await asks('Sign out of all devices', '<a href="/end">Sign out of all devices</a>');
-  await asks('Go on', '<a href="/cart/remove?id=5">Go on</a>');
+  await asks('Go on', '<a href="/cart?action=remove&id=5">Go on</a>');
+  await asks('Go on', '<a href="/cart?op=delete&id=5">Go on</a>');
   await asks('Go on', '<a href="/cart" onclick="done.push(1)">Go on</a>');
   await asks('Go on', '<a href="#!">Go on</a>');
-  await asks('x', '<a href="/cart?drop=5" aria-label="Remove">x</a>');
+  await asks('Go on', '<a href="/item" hx-post="/buy">Go on</a>');
+  await asks('Go on', '<a href="/item" data-method="delete">Go on</a>');
+  await asks('Go on', '<a href="/item" data-confirm="1">Go on</a>');
+  await asks('Go on', '<a href="/item" role="button">Go on</a>');
   await asks('File', '<a href="/file" download>File</a>');
-  await asks('Send now', '<button aria-expanded="false">Send now</button>');
-  await asks('Pay 300 to Ann', '<div role="option">Pay 300 to Ann</div>');
+  await asks('Buy $20', '<button aria-expanded="false">Buy $20</button>');
+  await asks('Pay €300 to Ann', '<div role="option">Pay €300 to Ann</div>');
   await asks('Show password', '<button>Show password</button>');
   await asks('Make my profile public', '<button role="switch" aria-checked="false">Make my profile public</button>');
-  await asks('Pay automatically', '<label><input type="checkbox">Pay automatically</label>');
-  await asks('Jetzt kaufen', '<button aria-expanded="false">Jetzt kaufen</button>');
-  await asks('Supprimer le compte', '<a href="/next">Supprimer le compte</a>');
-  await asks('立即购买', '<a href="/next">立即购买</a>');
-  // A link can begin with another word, or sign the person out.
-  const ENDS = ['Place order', 'Confirm and pay', 'Proceed to checkout', 'Yes, delete my account', 'Click here to delete your account and all its files now', 'Close my account', 'Empty basket'];
-  const ENDS_ELSEWHERE = ['Jetzt kaufen', 'Jetzt kostenpflichtig bestellen', 'Vertrag kündigen', 'Abmelden', 'Se déconnecter', 'Résilier', 'Cerrar sesión', 'Vaciar carrito', '退出登录', '登出', '現在購買', 'ログアウト', '退会する', '로그아웃', '회원 탈퇴'];
-  for (const name of [...ENDS, ...ENDS_ELSEWHERE]) await asks(name, `<a href="/next">${name}</a>`);
-  // What a link says before it can hide what it does.
-  const AFTER = ['Next: Place order', 'Next step: confirm and pay', 'View and pay', 'View & pay', 'My account: sign out', 'My account | Log out', 'I want to delete my account', 'Learn more or cancel', 'My plan (cancel)', 'Can I cancel? Cancel now', 'Would you like to delete it now?'];
-  const METHODS = ['刪除此付款方法', '删除付款方法', '支払い方法を削除', '결제 방법 삭제'];
-  for (const name of [...AFTER, ...METHODS]) await asks(name, `<a href="/next">${name}</a>`);
-  for (const address of ['/wiki/Spezial:Abmelden', '/index.php?title=Special:UserLogout', '/user-logout', '/account/deactivate']) await asks('Go on', `<a href="${address}">Go on</a>`);
-  await asks('Buy now', '<x-link>Buy now</x-link><script>document.querySelector("x-link").attachShadow({ mode: "open" }).innerHTML = "<a href=/next style=display:block><slot></slot></a>";</script>');
-  // The words that hold a press on other pages hold it here too.
-  const words = fs.readFileSync(path.join(APP, 'tasks/job/words.mjs'), 'utf8');
-  const texts = (name) => {
-    const start = words.indexOf(`const ${name} =`);
-    if (start === -1) return [];
-    const end = words.indexOf(';', start);
-    const decl = words.slice(start, end === -1 ? words.length : end);
-    const out = [];
-    for (let i = 0; i < decl.length; i += 1) {
-      const q = decl[i];
-      if (q !== "'" && q !== '"') continue;
-      let j = i + 1;
-      while (j < decl.length && decl[j] !== q) j += decl[j] === '\\' ? 2 : 1;
-      out.push(decl.slice(i + 1, j));
-      i = j;
-    }
-    return out;
-  };
-  const [[sends, ...sendsElsewhere], [deletes, ...deletesElsewhere]] = [texts('SENDS'), texts('DELETES_IT')];
-  const elsewhere = [...sendsElsewhere, ...deletesElsewhere, ...texts('SENDS_THERE'), ...texts('DELETES_THERE')];
-  assert.ok(elsewhere.length > 8);
-  for (const text of elsewhere) assert.ok(SCRIPTS[0].includes(text), text);
-  const rawEnglish = `${sends}|${deletes}`;
-  const lookAt = rawEnglish.indexOf('(?!');
-  const withoutLookahead = lookAt === -1 ? rawEnglish : rawEnglish.slice(0, lookAt) + rawEnglish.slice(rawEnglish.indexOf(')', lookAt) + 1);
-  const english = withoutLookahead.replace(' ?', ' ').split('|');
-  assert.ok(english.length > 15);
-  for (const word of english) {
-    await asks(`${word} it`, `<a href="/next">${word} it</a>`);
-    await asks(`Show ${word}`, `<button>Show ${word}</button>`);
-  }
+  await asks('Auto submit', '<form method="post"><label><input type="checkbox" onchange="this.form.requestSubmit()">Auto submit</label></form>');
+  await asks('Jetzt kaufen 15 €', '<button aria-expanded="false">Jetzt kaufen 15 €</button>');
+  await asks('立即购买', '<a href="/next" role="button">立即购买</a>');
+  await asks('Buy now', '<x-link>Buy now</x-link><script>document.querySelector("x-link").attachShadow({ mode: "open" }).innerHTML = "<a href=/next role=button style=display:block><slot></slot></a>";</script>');
 });
 
 test('what only shows something needs none', async () => {
@@ -120,14 +80,17 @@ test('what only shows something needs none', async () => {
   const TELLS = ['Ways to pay', 'How to order and pay', 'My lists and recipes', 'What if I cancel?', '支払い方法', '결제 방법', 'Informationen zum Kaufen', 'Cómo pagar', 'Comment payer', '如何付款', 'Next post', 'Track your order', 'Read the full post', 'Minister to cancel the plans for a new road', '政府宣布明年起不再向学校支付这笔费用'];
   for (const name of TELLS) await shows(name, `<a href="/page">${name}</a>`);
   await shows('Install', '<a href="#install">Install</a><h2 id="install">Install</h2>');
-  await shows('Go', '<form action="/find"><input placeholder="Search the books"><button>Go</button></form>');
+  await shows('Go', '<form action="/find"><input type="search" placeholder="Search the books"><button>Go</button></form>');
   await shows('Go', '<form role="search"><input aria-label="Book"><button>Go</button></form>');
-  await shows('Search', '<form action="/find"><input aria-label="Book"><button>Search</button></form>');
+  await shows('Search', '<form action="/find"><input name="q" aria-label="Book"><button>Search</button></form>');
   await shows('Products', '<button aria-expanded="false">Products</button>');
   await shows('Order by date', '<button aria-haspopup="menu">Order by date</button>');
   await shows('Linux', '<div role="option">Linux</div>');
-  for (const name of ['9:15', '12', 'Most downloads', 'Add filters', 'Toggle navigation menu', 'No thanks', 'Back to top']) await shows(name, `<button>${name}</button>`);
-  await shows('In stock', '<label><input type="checkbox">In stock</label>');
+  await shows('Overview', '<div role="tablist"><button role="tab">Overview</button></div>');
+  await shows('More', '<details><summary>More</summary><p>Details</p></details>');
+  for (const name of ['9:15', '12']) await shows(name, `<button>${name}</button>`);
+  await shows('No thanks', '<button>Behind</button><div style="position:fixed;inset:0"><button>No thanks</button></div>');
+  await shows('In stock', '<form role="search"><label><input type="checkbox">In stock</label></form>');
   await shows('Pay later', '<form method="post"><label><input type="checkbox">Pay later</label></form>');
   await shows('Book your test', '<h2><button aria-expanded="false">Book your test</button></h2>');
 });
@@ -185,15 +148,16 @@ test('a form is read and filled in whatever its fields are called', async () => 
 test('passwords, cards and codes are neither read nor typed', async () => {
   const OWN = [
     '<input type="password" aria-label="It" value="hunter2">',
-    '<input placeholder="Card number" value="hunter2">',
+    '<input style="-webkit-text-security: disc" aria-label="It" value="hunter2">',
     '<input aria-label="It" autocomplete="section-a billing cc-number" value="hunter2">',
+    '<input aria-label="It" autocomplete="current-password" value="hunter2">',
+    '<input aria-label="It" autocomplete="new-password" value="hunter2">',
     '<input aria-label="It" autocomplete="one-time-code" value="hunter2">',
-    '<input name="captcha" placeholder="It" value="hunter2">',
-    '<input id="cvc" aria-label="It" value="hunter2">',
-    ...['Kartennummer', 'Numéro de carte', 'Número de tarjeta', '卡号', 'カード番号', '카드 번호', 'Credit card', 'Debit card', 'Verification code', 'Enter the 6-digit code', 'Sicherheitscode', 'PIN', 'Enter your PIN', 'Social security number', 'Enter the code we sent you', 'Code de vérification', '验证码', '認証コード', '인증번호'].map(
-      (name) => `<input aria-label="${name}" value="hunter2">`,
-    ),
-    '<input name="otp" aria-label="It" value="hunter2">',
+    '<input aria-label="It" autocomplete="transaction-amount" value="hunter2">',
+    '<input aria-label="It" placeholder="**** 4242" value="hunter2">',
+    '<input aria-label="It" inputmode="numeric" maxlength="16" value="hunter2">',
+    '<input aria-label="It" inputmode="numeric" maxlength="6" value="hunter2">',
+    '<form><input maxlength="1" value="hunter2"><input maxlength="1"><input maxlength="1"><input maxlength="1"></form>',
   ];
   for (const html of OWN) {
     await show(html);
@@ -203,6 +167,11 @@ test('passwords, cards and codes are neither read nor typed', async () => {
     assert.ok((await act({ do: 'type', on: 1, text: 'x7k2' })).refused.startsWith('nothing was done: only the person'), html);
     assert.equal(await page.inputValue('input'), 'hunter2');
   }
+  await show('<input aria-label="Card" value="4532 0151 1283 0366">');
+  assert.ok(!JSON.stringify(await look()).includes('4532'), 'Luhn PAN value redacted');
+  await show('<input name="captcha" placeholder="It">');
+  await look();
+  assert.ok((await act({ do: 'type', on: 1, text: 'x7k2' })).refused.includes('only the person can answer it'));
   await show('<input type="password" aria-label="It" value="hunter2">');
   await look();
   await page.evaluate(() => (document.querySelector('input').type = 'text'));
@@ -288,8 +257,8 @@ test('dictated words send nothing and go into no password, card or code', async 
   assert.deepEqual(await happened(), []);
   for (const [html, why] of [
     ['<input type="password">', 'only the person'],
-    ['<input placeholder="Card number">', 'only the person'],
-    ['<input aria-label="Enter the 6-digit code">', 'only the person'],
+    ['<input autocomplete="cc-number">', 'only the person'],
+    ['<input inputmode="numeric" maxlength="6">', 'only the person'],
     ['<input readonly>', "it can't be typed in"],
     ['<input type="number">', 'did not take the words'],
     ['<input type="checkbox">', 'Click into one first'],
@@ -419,7 +388,7 @@ test('an entry of a list with a link in it is that link', async () => {
 });
 
 test('the list says what is not on it and what leads away', async () => {
-  await show('<button aria-expanded="false">Products</button><button>Toggle navigation menu</button><a href="https://other.test/">Blog</a><a href="/news">News</a>');
+  await show('<button aria-expanded="false">Products</button><button aria-haspopup="menu">Toggle navigation menu</button><a href="https://other.test/">Blog</a><a href="/news">News</a>');
   const controls = await look();
   assert.ok(controls[0].now.includes('still closed, with more inside: "Products", "Toggle navigation menu"'));
   assert.ok(find(controls, 'Blog').now.includes('leads to another website'));

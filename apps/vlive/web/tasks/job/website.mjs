@@ -79,7 +79,7 @@ function buildDriverReceipt(prose = '', did = null, detail = null) {
 }
 
 export class Website extends Mv3Tab {
-  #fixes = []; #fixSet = new Set(); #site = ''; #slow = ''; #captureThrottle; #cdpTracker; #decodeLuma; #holdAbort = null; #closed = false;
+  #fixes = []; #fixSet = new Set(); #site = ''; #slow = ''; #captureThrottle; #cdpTracker; #decodeLuma; #holdAbort = null; #closed = false; #lastGuardToken = '';
 
   constructor(id, onEnd, options = {}) {
     super(id);
@@ -256,9 +256,10 @@ export class Website extends Mv3Tab {
     const interceptCommits = Boolean(activeSet.has('asks') && !confirmedCommit && !gameActive);
     const cdpTransport = await this.#resolveCdpTransport();
     if (sig?.aborted || this.#closed) return makeAborted();
-    const guardInstalled = Boolean((await this.runMainFunc(mainWorldActGuard, 'guard_install', { guardToken, confirmedCommit, allowCrossOrigin: Boolean(step?.__authorizedCrossOrigin), interceptCommits }).catch(() => null))?.installed);
+    const guardInstalled = Boolean((await this.runMainFunc(mainWorldActGuard, 'guard_install', { guardToken, prevToken: this.#lastGuardToken, confirmedCommit, allowCrossOrigin: Boolean(step?.__authorizedCrossOrigin || (listedTarget?.kind === 'link' && listedTarget?.leaves && !gameActive)), interceptCommits }).catch(() => null))?.installed);
+    if (guardInstalled) this.#lastGuardToken = guardToken;
     let mainGuardLive = true;
-    const uninstallGuard = () => (mainGuardLive ? ((mainGuardLive = false), this.runMainFunc(mainWorldActGuard, 'guard_uninstall', { guardToken }).catch(() => null)) : Promise.resolve(null));
+    const uninstallGuard = () => (mainGuardLive ? ((mainGuardLive = false), Promise.race([this.runMainFunc(mainWorldActGuard, 'guard_uninstall', { guardToken }).then((r) => { if (r && this.#lastGuardToken === guardToken) this.#lastGuardToken = ''; return r; }, () => null), new Promise((r) => setTimeout(r, 400, null))])) : Promise.resolve(null));
     const onAbort = () => { void this.releaseHeldInputs(); };
     sig?.addEventListener?.('abort', onAbort, { once: true });
     try {
@@ -335,6 +336,7 @@ export class Website extends Mv3Tab {
 
   close() {
     this.#closed = true;
+    if (this.#lastGuardToken) { const tok = this.#lastGuardToken; this.runMainFunc(mainWorldActGuard, 'guard_uninstall', { guardToken: tok }).then((r) => { if (r && this.#lastGuardToken === tok) this.#lastGuardToken = ''; }, () => null); }
     this.#captureThrottle.reset();
     this.releaseHeldInputs().catch(() => {});
     this.clearListeners();

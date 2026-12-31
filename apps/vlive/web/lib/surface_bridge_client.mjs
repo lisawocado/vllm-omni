@@ -10,19 +10,26 @@ function checkToken(token) {
     throw new TypeError('A bearer token of at least 16 visible ASCII characters is required');
 }
 function isSecret(v) {
-  const s = String(v ?? '').trim(), star = s.lastIndexOf('****');
+  const s = String(v ?? ''), dig = c => c >= '0' && c <= '9', alnum = c => dig(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z';
   if (s.length < 4) return false;
   if ([...s].filter(ch => '•●⚫∗✱'.includes(ch)).length >= 4) return true;
-  if (star >= 0) {
-    const tail = [...s.slice(star + 4)], td = tail.filter(ch => ch >= '0' && ch <= '9').length;
-    if (td >= 2 && td <= 4 && tail.every(ch => (ch >= '0' && ch <= '9') || ch === ' ' || ch === '-')) return true;
+  for (let at = s.indexOf('****'); at >= 0; at = s.indexOf('****', at + 1)) {
+    let j = at + 4, td = 0;
+    while (j < s.length && (s[j] === ' ' || s[j] === '-')) j++;
+    while (j < s.length && dig(s[j]) && td <= 5) { td++; j++; }
+    if (td >= 2 && td <= 4 && !dig(s[j] ?? '')) return true;
   }
-  if (![...s].every(ch => (ch >= '0' && ch <= '9') || ch === ' ' || ch === '-')) return false;
-  const d = [...s].filter(ch => ch >= '0' && ch <= '9');
-  if (d.length < 13 || d.length > 19 || d.every(x => x === d[0])) return false;
-  let sum = 0, dbl = false;
-  for (let i = d.length - 1; i >= 0; i--) { let n = d[i].charCodeAt(0) - 48; if (dbl && (n *= 2) > 9) n -= 9; sum += n; dbl = !dbl; }
-  return sum % 10 === 0;
+  for (let i = 0; i < s.length; i++) {
+    if (!dig(s[i]) || alnum(s[i - 1] ?? '')) continue;
+    let d = '', j = i;
+    while (j < s.length && (dig(s[j]) || (s[j] === ' ' || s[j] === '-') && dig(s[j + 1] ?? ''))) { if (dig(s[j]) && d.length <= 20) d += s[j]; j++; }
+    if (d.length > 19) { i = j - 1; continue; }
+    if (d.length < 13 || alnum(s[j] ?? '') || [...d].every(x => x === d[0])) continue;
+    let sum = 0, dbl = false;
+    for (let k = d.length - 1; k >= 0; k--) { let n = d.charCodeAt(k) - 48; if (dbl && (n *= 2) > 9) n -= 9; sum += n; dbl = !dbl; }
+    if (sum % 10 === 0) return true;
+  }
+  return false;
 }
 export function validateBridgeOrigin(bridgeOrigin, { allowRemoteHost = false, authToken } = {}) {
   if (authToken !== undefined) checkToken(authToken);
@@ -134,13 +141,10 @@ export async function connectHttpSurfaceBridge({
         body: body && JSON.stringify(body), redirect: 'error', credentials: 'omit', cache: 'no-store', signal: controller.signal });
       let data;
       try { data = await res.json(); } catch { throw fault('invalid_bridge_response', res.status); }
-      if (!res.ok || !data || data.ok === false) throw Object.assign(fault(data?.reason || data?.code || data?.error || 'bridge_error', res.status),
-        { preInputRefused: data?.preInputRefused === true });
+      if (!res.ok || !data || data.ok === false) throw Object.assign(fault(data?.reason || data?.code || data?.error || 'bridge_error', res.status), { preInputRefused: data?.preInputRefused === true });
       return data;
     }
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => { reject(fault('bridge_timeout')); controller.abort(); }, timeoutMs);
-    });
+    const timeout = new Promise((_, reject) => { timer = setTimeout(() => { reject(fault('bridge_timeout')); controller.abort(); }, timeoutMs); });
     try { return await Promise.race([send(), timeout]); } finally { clearTimeout(timer); }
   }
   const info = await request('capabilities'), meta = info.capabilities ?? info;
@@ -154,8 +158,7 @@ export async function connectHttpSurfaceBridge({
       origin: Object.freeze([...(s.origin ?? [0, 0])]), units: s.units ?? 'px', scale: s.scale ?? 1 };
     const accessDenied = r.accessDenied === true || r.privacyBlackout === true || r.excludedApp === true;
     const raw = accessDenied ? {} : { width: meta.width, height: meta.height, ...r }, src = raw.pictureDataUrl;
-    const picture = typeof src === 'string' && ['bmp', 'png', 'jpeg', 'webp'].some(
-      kind => src.startsWith('data:image/' + kind + ';base64,')) ? src : '';
+    const picture = typeof src === 'string' && ['bmp', 'png', 'jpeg', 'webp'].some(kind => src.startsWith('data:image/' + kind + ';base64,')) ? src : '';
     const rgba = await pixels(raw, picture);
     const view = rgba && project(rgba, meta);
     const url = view ? encodeRgbaToBmpDataUrl(view) : picture.startsWith(bmp) ? '' : picture;
@@ -164,10 +167,7 @@ export async function connectHttpSurfaceBridge({
     const ownPersonal = c => !!(c && (c.isPersonal || c.personal || c.secure || c.redacted || c.isPassword ||
       c.kind === 'password field' || c.controlType === 'password' || [c.value, c.name, c.placeholder].some(isSecret)));
     const byId = new Map(rawList.filter(c => c?.elementId != null).map(c => [c.elementId, c]));
-    const hasPrivOwner = c => {
-      for (let cur = c, hop = 0; cur && hop < 16; hop++) { if (ownPersonal(cur)) return true; cur = byId.get(cur.parentId ?? cur.ownerId); }
-      return false;
-    };
+    const hasPrivOwner = c => { for (let cur = c, hop = 0; cur && hop < 16; hop++) { if (ownPersonal(cur)) return true; cur = byId.get(cur.parentId ?? cur.ownerId); } return false; };
     const controls = rawList.map((c, i) => {
       const box = Array.isArray(c.box) && c.box.length === 4 && c.box.every(Number.isFinite) ? Object.freeze(c.box.slice()) : null;
       const isPersonal = hasPrivOwner(c), focused = !!(c.focused || c.isFocused);

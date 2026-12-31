@@ -1248,8 +1248,9 @@ test('7. Audit remediation: manifest permissions, bridge isFocused/isPersonal/of
         controls: [
           { elementId: 'pw1', n: 1, tag: 'A', kind: 'password field', name: 'SecretPw', value: 'hunter2', of: 'Vault secret', focused: pwFocused, box: [20, 20, 120, 28] },
           { elementId: 'pw_child', parentId: 'pw1', n: 2, tag: 'B', kind: 'text', name: 'hunter2', value: 'hunter2', ownerContext: 'Vault secret', box: [22, 22, 100, 20] },
-          { elementId: 'pan1', n: 3, tag: 'C', kind: 'text field', name: 'Card', value: '4532 0151 1283 0366', of: 'Card 4532 0151 1283 0366', box: [20, 60, 160, 28] },
+          { elementId: 'pan1', n: 3, tag: 'C', kind: 'text field', name: 'Card', value: 'Card: 4111-1111-1111-1111', of: 'chosen: **** 1234; options: **** 1234, Add card', box: [20, 60, 160, 28] },
           { elementId: 'ok1', n: 4, tag: 'D', kind: 'button', risk: 'safe_ui', name: 'Continue', of: 'Checkout', box: [20, 110, 120, 30] },
+          { elementId: 'saved_dd', n: 5, tag: 'E', kind: 'dropdown', name: 'Method', value: 'chosen: **** 1234; options: **** 1234, Add card', of: 'Payment', box: [20, 150, 160, 28] },
         ],
       };
     },
@@ -1275,7 +1276,10 @@ test('7. Audit remediation: manifest permissions, bridge isFocused/isPersonal/of
   });
   surface = new RemoteSurface(bridge);
   const remoteLook = await surface.open();
-  const [, cPw, cChild, cPan, cOk] = remoteLook.controls;
+  const [, cPw, cChild, cPan, cOk, cSavedDd] = remoteLook.controls;
+  assert.equal(cSavedDd.isPersonal, true, 'embedded **** 1234 in dropdown value must set isPersonal on surface_bridge_client');
+  assert.equal(cSavedDd.value, '');
+  assert.equal(cSavedDd.of, '');
   assert.equal(cPw.isPersonal, true);
   assert.equal(cPw.focused, true);
   assert.equal(cPw.isFocused, true, 'surface_bridge_client must set isFocused alongside focused');
@@ -1400,6 +1404,86 @@ test('7. Audit remediation: manifest permissions, bridge isFocused/isPersonal/of
     await screen.dictate('hi', freshCtrl.signal);
     await screen.unsay(freshCtrl.signal);
     assert.equal(seenCalls, 2, 'fresh signal on dictate/unsay must not be poisoned by stale aborted screen.turnSignal');
+
+    // 7e. Website.#lastGuardToken / prevToken recovery when a prior guard_uninstall fails + close() teardown (#1025 #1)
+    let postedOrders = 0;
+    const guardVm = vm.createContext({
+      fetch: async () => { postedOrders += 1; return { status: 200 }; },
+      open: () => null,
+      document: { querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+      location: { href: 'http://localhost:9/pay', origin: 'http://localhost:9' },
+      URL, Promise, Object, Reflect, Error, String, Number, Boolean, Math,
+    });
+    guardVm.globalThis = guardVm;
+    const runRealMainGuard = (...a) => vm.runInContext(`(${mainWorldActGuard.toString()})`, guardVm)(...a);
+    let dropNextUninstall = true;
+    let seenPrevToken = '';
+    const uninstallTokens = [];
+    globalThis.chrome.scripting.executeScript = async ({ world, args = [] }) => {
+      if (world === 'MAIN') {
+        const [phase, opts] = args;
+        if (phase === 'guard_install' && opts?.prevToken) seenPrevToken = opts.prevToken;
+        if (phase === 'guard_uninstall') {
+          uninstallTokens.push(opts?.guardToken ?? '');
+          if (dropNextUninstall) { dropNextUninstall = false; throw new Error('simulated_uninstall_drop'); }
+        }
+        return [{ result: runRealMainGuard(phase, opts) }];
+      }
+      if (args[0] === 'act') return [{ result: { page: 1, first: '', on: 1, dy: 0 } }];
+      if (args[0] === 'outcome') return [{ result: { status: 'ok', code: 'OK' } }];
+      if (args[0] === 'result') return [{ result: 'the page changed' }];
+      return [{}];
+    };
+    const tokenSite = new Website(29, () => {});
+    await tokenSite.open(['letters', 'asks']);
+    tokenSite.controls = [{ n: 0, kind: 'page', name: 'Pay' }, { n: 1, tag: 'A', kind: 'button', name: 'Buy', asks: true }];
+    await tokenSite.act({ do: 'click', on: 1 }); // step 1: guard_uninstall fails -> T1 still installed & blocking
+    const firstToken = uninstallTokens[0];
+    assert.equal(Boolean(firstToken), true);
+    dropNextUninstall = true; // also drop step 2's uninstall so close() exercises #lastGuardToken teardown
+    globalThis.chrome.scripting.executeScript = async ({ world, args = [] }) => {
+      if (world === 'MAIN') {
+        const [phase, opts] = args;
+        if (phase === 'guard_install' && opts?.prevToken) seenPrevToken = opts.prevToken;
+        if (phase === 'guard_uninstall') {
+          uninstallTokens.push(opts?.guardToken ?? '');
+          if (dropNextUninstall) { dropNextUninstall = false; throw new Error('simulated_uninstall_drop_2'); }
+        }
+        return [{ result: runRealMainGuard(phase, opts) }];
+      }
+      if (args[0] === 'act') {
+        await guardVm.fetch('http://localhost:9/pay', { method: 'POST' });
+        return [{ result: { page: 1, first: '', on: 1, dy: 0 } }];
+      }
+      if (args[0] === 'outcome') return [{ result: { status: 'ok', code: 'OK' } }];
+      if (args[0] === 'result') return [{ result: 'the page changed' }];
+      return [{}];
+    };
+    await tokenSite.act({ do: 'click', on: 1, approvedCommit: true }); // step 2 passes prevToken: T1 -> tears down T1 so confirmed POST succeeds!
+    assert.equal(seenPrevToken, firstToken, 'Step 2 guard_install must pass prevToken = T1 after failed uninstall');
+    assert.equal(postedOrders, 1, 'Confirmed POST fetch must not wedge behind stale T1 blocking wrapper');
+    await tokenSite.close();
+    assert.equal(typeof guardVm.__vliveMainGuard, 'undefined', 'Website.close() must uninstall lingering #lastGuardToken guard');
+
+    // 7f. Embedded !isAsciiAlnum-bounded Luhn PAN + embedded **** + 2..4 digits redaction (#1027 / #1033)
+    for (const secretSample of [
+      'Card: 4111-1111-1111-1111',
+      'Visa 4532 0151 1283 0366',
+      '4532 0151 1283 0366 (Visa)',
+      'chosen: 4111-1111-1111-1111; options: 4111-1111-1111-1111, Add card',
+      'chosen: **** 1234; options: **** 1234, Add card',
+    ]) {
+      assert.equal(isPanOrMaskedSecret(secretSample), true, `canvas.mjs must detect embedded secret: ${secretSample}`);
+      assert.equal(dom.vlive.isPanOrMaskedSecret(secretSample), true, `page_reader.js must detect embedded secret: ${secretSample}`);
+    }
+    for (const benignSample of [
+      '550e8400-e29b-41d4-a716-446655440000',
+      'Order 1234 5678 9012 3456 7890 1234',
+      'Card: 4111-1111-1111-1112',
+    ]) {
+      assert.equal(isPanOrMaskedSecret(benignSample), false, `canvas.mjs must not match benign string: ${benignSample}`);
+      assert.equal(dom.vlive.isPanOrMaskedSecret(benignSample), false, `page_reader.js must not match benign string: ${benignSample}`);
+    }
   } finally {
     globalThis.tabCall = prevTabCall;
     globalThis.chrome = origChrome;

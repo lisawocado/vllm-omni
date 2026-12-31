@@ -156,14 +156,15 @@ before(async () => {
           : 'safe_ui';
         return route.fulfill({ json: { choices: [{ message: { content: JSON.stringify({ risk }) } }] }, headers: { 'Access-Control-Allow-Origin': '*' } });
       }
+      const msgStr = JSON.stringify(body?.messages ?? []);
       const nextTi = turnIntents.shift() ?? {
         turn_act: 'task',
         expects_answer: false,
-        authorized_commit: 'none',
+        authorized_commit: msgStr.includes('Open help page') ? 'none' : 'submit_or_pay',
         withholds_commit: false,
         authorized_delete: false,
         references_prior_turn: false,
-        goal_kind: 'commit_send',
+        goal_kind: msgStr.includes('Open help page') ? 'filter_or_view' : 'commit_action',
         requirements: [],
         requested_quantity: 1,
         uncertain: false,
@@ -215,7 +216,7 @@ async function openTabAndPanel(routePath, fixesSpec, { model = '' } = {}) {
 const approveIntent = {
   turn_act: 'confirm_yes', expects_answer: false, authorized_commit: 'submit_or_pay',
   withholds_commit: false, authorized_delete: false, references_prior_turn: true,
-  goal_kind: 'commit_send', requirements: [], requested_quantity: 1, uncertain: false,
+  goal_kind: 'commit_action', requirements: [], requested_quantity: 1, uncertain: false,
 };
 
 test('1. plain_post_duplex: "Play the game" with +gamePlay sends 0 POSTs on an ordinary form', async () => {
@@ -299,6 +300,8 @@ test('3. native_200_saved_vs_unsaved: HTTP 200 navigation without save receipt r
   assert.equal(unsavedStatus.startsWith('Done'), false, `Unsaved 200 navigation falsely reported Done: "${unsavedStatus}"`);
   await unsaved.tab.close();
   await unsaved.panel.close();
+  answers.length = 0;
+  turnIntents.length = 0;
 
   // Saved 200 navigation with operation receipt -> Done
   const saved = await openTabAndPanel('/order-saved', '-sure,-pairs,+asks,+strictSend,+universalIntent');
@@ -321,6 +324,8 @@ test('3. native_200_saved_vs_unsaved: HTTP 200 navigation without save receipt r
   assert.equal(savedRecords.includes('Ada'), true);
   await saved.tab.close();
   await saved.panel.close();
+  answers.length = 0;
+  turnIntents.length = 0;
 
   // Navigation goal -> Done on 200 navigation
   const nav = await openTabAndPanel('/nav-start', '-sure,-pairs,-asks,+universalIntent');
@@ -351,7 +356,7 @@ test('4. invalid_and_dialog_sneaky_post_vs_preinput_refusal: post-click page han
   answers.push({ do: 'click', on: submitBtn.tag || submitBtn.n }, { do: 'click', on: submitBtn.tag || submitBtn.n }, { do: 'done' });
   turnIntents.push({
     turn_act: 'task', expects_answer: false, authorized_commit: 'submit_or_pay', withholds_commit: false,
-    authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_send',
+    authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_action',
     requirements: [], requested_quantity: 1, uncertain: false,
   });
   await snk.panel.fill('#typing input', 'Submit form');
@@ -373,7 +378,7 @@ test('4. invalid_and_dialog_sneaky_post_vs_preinput_refusal: post-click page han
   answers.push({ do: 'click', on: dlgBtn.tag || dlgBtn.n }, { do: 'done' });
   turnIntents.push({
     turn_act: 'task', expects_answer: false, authorized_commit: 'submit_or_pay', withholds_commit: false,
-    authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_send',
+    authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_action',
     requirements: [], requested_quantity: 1, uncertain: false,
   });
   await dlg.panel.fill('#typing input', 'Save settings');
@@ -406,7 +411,7 @@ test('5. submitter_override_hash_and_analytics: button formmethod="post" holds, 
     answers.push({ do: 'click', on: subH.tag || subH.n }, { do: 'done' });
     turnIntents.push({
       turn_act: 'task', expects_answer: false, authorized_commit: 'submit_or_pay', withholds_commit: false,
-      authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_send',
+      authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_action',
       requirements: [], requested_quantity: 1, uncertain: false,
     });
     await h.panel.fill('#typing input', 'Submit request');
