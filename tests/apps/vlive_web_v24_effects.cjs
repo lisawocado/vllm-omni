@@ -280,7 +280,7 @@ test('3. native_200_saved_vs_unsaved: HTTP 200 navigation without save receipt r
   const btnU = lookU.controls.find((c) => c.name?.includes('Submit order'));
   answers.push({ do: 'click', on: btnU.tag || btnU.n }, { do: 'click', on: btnU.tag || btnU.n }, { do: 'done' });
   turnIntents.push(
-    { turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_send', requirements: [], requested_quantity: 1, uncertain: false },
+    { turn_act: 'task', expects_answer: false, authorized_commit: 'submit_or_pay', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_action', requirements: [], requested_quantity: 1, uncertain: false },
     approveIntent,
   );
   await unsaved.panel.fill('#typing input', 'Submit order');
@@ -305,7 +305,7 @@ test('3. native_200_saved_vs_unsaved: HTTP 200 navigation without save receipt r
   const btnS = lookS.controls.find((c) => c.name?.includes('Submit order'));
   answers.push({ do: 'click', on: btnS.tag || btnS.n }, { do: 'click', on: btnS.tag || btnS.n }, { do: 'done' });
   turnIntents.push(
-    { turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_send', requirements: [], requested_quantity: 1, uncertain: false },
+    { turn_act: 'task', expects_answer: false, authorized_commit: 'submit_or_pay', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'commit_action', requirements: [], requested_quantity: 1, uncertain: false },
     approveIntent,
   );
   await saved.panel.fill('#typing input', 'Submit order');

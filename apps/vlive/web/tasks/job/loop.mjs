@@ -59,7 +59,7 @@ export class Agent extends Listening {
   stop() {
     this.#prefetched = null; this.#frameStore.clear();
     if (this.#job?.gameplay) void this.#job.gameplay.stop(() => this.screen?.releaseHeldInputs?.());
-    else void this.screen?.releaseHeldInputs?.();
+    else if (this.task.fixes?.gamePlay || this.#job?.executionGraph?.dispatches?.()?.length) void this.screen?.releaseHeldInputs?.();
     if (this.#job) this.#job.authoritySource = 'none';
     super.stop();
   }

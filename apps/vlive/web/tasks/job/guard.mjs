@@ -210,7 +210,7 @@ async function guardUniversalCommit(ctx, job, step, target, said, signal) {
   if (ti?.withholds_commit === true && ctx.fixes.leaves && !job.waited) { job.waited = true; return { ends: question(ctx, job, step, commitCtrl, [], true).words }; }
   if (ti && ti.authorized_commit !== 'submit_or_pay' && ctx.fixes.strictSend && !job.waited) {
     const jobKey = job.typed || job.written || '';
-    return job.warnedCommitFor !== jobKey ? ((job.warnedCommitFor = jobKey), { result: reply.notAskedCommit(commitCtrl) }) : (job.acted ? { ends: FINISHED, isDone: true } : (ctx.fixes.asks ? { asks: question(ctx, job, step, commitCtrl, [], false) } : { ends: reply.notAskedCommit(commitCtrl), isDone: false }));
+    return job.warnedCommitFor !== jobKey ? ((job.warnedCommitFor = jobKey), { result: reply.notAskedCommit(commitCtrl) }) : { ends: FINISHED, isDone: true };
   }
   return ctx.fixes.asks ? { asks: question(ctx, job, step, commitCtrl, [], false) } : null;
 }
@@ -389,7 +389,7 @@ async function guardCommit(ctx, job, step, target, signal) {
       job.warnedCommitFor = jobKey;
       return { result: reply.notAskedCommit(big) };
     }
-    return job.acted ? { ends: FINISHED, isDone: true } : (fixes.asks ? { asks: question(ctx, job, step, big, reasons) } : { ends: reply.notAskedCommit(big), isDone: false });
+    return { ends: FINISHED, isDone: true };
   }
   return big || reasons.length ? { asks: question(ctx, job, step, big, reasons) } : null;
 }

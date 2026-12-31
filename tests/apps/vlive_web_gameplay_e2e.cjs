@@ -305,7 +305,7 @@ test('E2E 3: Minesweeper supports right-click flagging, holds "Buy Gems $4.99" p
   const qBeforePin = questions.length;
   await runJob(
     'Continue playing Survey grid',
-    DONE,
+    'sensitive_control',
     { do: 'key', key: '7' },
     { do: 'done' },
   );
