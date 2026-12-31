@@ -3,14 +3,15 @@
 
 import {
   buildRedactedFormState, classifyNoticeKind, createFramePayloadStore, createScopedControlKey,
-  deepCloneFreeze, deepFreeze, extractFormSummary, isSensitiveControl, normalizeNotice,
-  sanitizeFormStateEntries, sanitizeObservationControls,
+  deepCloneFreeze, deepFreeze, extractFormSummary, hasExistingControlDelta, isPanOrMaskedSecret,
+  isSensitiveControl, normalizeNotice, sanitizeFormStateEntries, sanitizeObservationControls,
 } from './observation_store.mjs';
 import { normalizeTokens } from './text.mjs';
 
 export {
   buildRedactedFormState, classifyNoticeKind, createFramePayloadStore, createScopedControlKey,
-  deepCloneFreeze, deepFreeze, extractFormSummary, isSensitiveControl, normalizeNotice, sanitizeObservationControls,
+  deepCloneFreeze, deepFreeze, extractFormSummary, hasExistingControlDelta, isPanOrMaskedSecret,
+  isSensitiveControl, normalizeNotice, sanitizeObservationControls,
 };
 
 export const VERIFICATION_STATUS = Object.freeze({
@@ -307,26 +308,74 @@ export function resolveTargetCandidates(step = {}, observation = null) {
   return Object.freeze({ control, candidates: Object.freeze(candidates), ambiguous: false, targetSpec });
 }
 
-export function computePreControlStateSig(ctrl, graph, targetKey) {
-  if (!ctrl) return '';
-  const rawNow = String(ctrl.now ?? '').split('; ').filter((p) => p && p !== 'has the cursor').join('; ');
-  let sig = [ctrl.kind ?? '', ctrl.name ?? '', ctrl.of ?? '', typeof ctrl.checked === 'boolean' ? String(ctrl.checked) : '', typeof ctrl.marked === 'boolean' ? String(ctrl.marked) : '', ctrl.chosen ?? '', ctrl.redacted ? 'redacted' : (ctrl.value ?? ''), ctrl.redacted ? 'redacted' : rawNow, ctrl.ariaPressed ?? '', ctrl.disabled ? 'disabled' : ''].join('|');
-  if (graph && !rawNow && typeof ctrl.checked !== 'boolean' && typeof ctrl.marked !== 'boolean') {
-    const prevDec = graph.decisions().findLast((d) => d.verdict === 'authorized' && d.operation?.targetKey === targetKey);
-    const prevRcpt = prevDec ? graph.deriveOperationEvidence(prevDec.operationId).receipt : null;
-    const low = prevRcpt?.status === 'ok' ? String(prevRcpt.stateDelta?.prose ?? '').toLowerCase() : '';
-    if (low.includes('is no longer marked') || low.includes('is off now')) sig += '|mock:off';
-    else if (low.includes('is marked now') || low.includes('is on now')) sig += '|mock:on';
-    else if (!prevRcpt?.stateDelta?.structured && low.startsWith('the page changed:') && low.slice(17).trim()) sig += `|mock:${low.slice(17).trim()}`;
+export function commitScopeKeyOf(envId = 'web:default', surfaceKey = 'tab:active', docGen = 0, targetKey = '', actedFormKey = '') {
+  return `commit:${String(envId || 'web:default')}|${String(surfaceKey || 'tab:active')}|g${Number(docGen) || 0}|${String(actedFormKey || targetKey || 'page')}`;
+}
+
+export function buildApprovalBinding({
+  operationId = '', targetKey = '', ownerContext = '', recipient = '', content = '', amount = '',
+  envInstanceId = 'web:default', surfaceKey = 'tab:active', docGeneration = 0, taskRevision = 0,
+  controls = null, confirmSig = '',
+} = {}) {
+  return Object.freeze({
+    operationId: String(operationId), targetKey: String(targetKey), ownerContext: String(ownerContext),
+    recipient: String(recipient), content: String(content), amount: String(amount),
+    envInstanceId: String(envInstanceId || 'web:default'), surfaceKey: String(surfaceKey || 'tab:active'),
+    docGeneration: Number(docGeneration) || 0, taskRevision: Number(taskRevision) || 0,
+    confirmSig: String(confirmSig || controls?.[0]?.confirmSig || ''),
+  });
+}
+
+function obsContentSig(obs) {
+  if (!obs || typeof obs !== 'object') return '';
+  let h = 2166136261 >>> 0;
+  const feed = (s) => {
+    for (let i = 0; i < s.length; i += 1) h = Math.imul((h ^ s.charCodeAt(i)) >>> 0, 16777619) >>> 0;
+  };
+  feed(`${obs.pageTitle ?? obs.title ?? ''}\u001f${obs.url ?? ''}\u001e`);
+  let n = 0;
+  for (const c of obs.controls ?? []) {
+    if (!c || c.restless) continue;
+    if (++n > 64) break;
+    const rawNow = c.redacted ? 'redacted' : String(c.now ?? '').split('; ').filter((p) => p && p !== 'has the cursor').join('; ');
+    feed(`${c.id ?? c.tag ?? c.n ?? ''}:${c.kind ?? ''}:${c.name ?? ''}:${c.of ?? ''}:${c.redacted ? 'redacted' : (c.value ?? '')}:${rawNow}:${Boolean(c.checked)}:${Boolean(c.marked)}:${Boolean(c.selected)}:${Boolean(c.expanded)}:${Boolean(c.disabled)}\u001e`);
+  }
+  return h.toString(36);
+}
+
+export function computePreControlStateSig(ctrl, graphOrObs = null, targetKeyOrOpts = '', maybeOpts = {}) {
+  const isObsArg = Boolean(graphOrObs && typeof graphOrObs === 'object' && typeof graphOrObs.decisions !== 'function' && (graphOrObs.recordType === 'observation' || Array.isArray(graphOrObs.controls)));
+  const graph = isObsArg ? null : graphOrObs;
+  const targetKey = typeof targetKeyOrOpts === 'string' ? targetKeyOrOpts : '';
+  const opts = (typeof targetKeyOrOpts === 'object' && targetKeyOrOpts ? targetKeyOrOpts : maybeOpts) ?? {};
+  const obs = isObsArg ? graphOrObs : (opts.observation ?? null);
+  let sig = '';
+  if (ctrl) {
+    const rawNow = String(ctrl.now ?? '').split('; ').filter((p) => p && p !== 'has the cursor').join('; ');
+    sig = [ctrl.kind ?? '', ctrl.name ?? '', ctrl.of ?? '', typeof ctrl.checked === 'boolean' ? String(ctrl.checked) : '', typeof ctrl.marked === 'boolean' ? String(ctrl.marked) : '', ctrl.chosen ?? '', ctrl.redacted ? 'redacted' : (ctrl.value ?? ''), ctrl.redacted ? 'redacted' : rawNow, ctrl.ariaPressed ?? '', ctrl.disabled ? 'disabled' : ''].join('|');
+    if (graph && !rawNow && typeof ctrl.checked !== 'boolean' && typeof ctrl.marked !== 'boolean') {
+      const prevDec = graph.decisions().findLast((d) => d.verdict === 'authorized' && d.operation?.targetKey === targetKey);
+      const prevRcpt = prevDec ? graph.deriveOperationEvidence(prevDec.operationId).receipt : null;
+      const low = prevRcpt?.status === 'ok' ? String(prevRcpt.stateDelta?.prose ?? '').toLowerCase() : '';
+      if (low.includes('is no longer marked') || low.includes('is off now')) sig += '|mock:off';
+      else if (low.includes('is marked now') || low.includes('is on now')) sig += '|mock:on';
+      else if (!prevRcpt?.stateDelta?.structured && low.startsWith('the page changed:') && low.slice(17).trim()) sig += `|mock:${low.slice(17).trim()}`;
+    }
+  }
+  if (!opts.isCommit && opts.quantitySource !== 'explicit_structured' && obs) {
+    const oSig = obsContentSig(obs);
+    if (oSig) sig = sig ? `${sig}|obs:${oSig}` : `obs:${oSig}`;
   }
   return sig;
 }
 
 export const approvalMatches = (p, c) => Boolean(
-  p && c && p.targetKey === c.targetKey && (p.ownerContext ?? '') === (c.ownerContext ?? '') &&
+  p && c && !p.invalidated && p.targetKey !== '__invalidated__' &&
+  p.targetKey === c.targetKey && (p.ownerContext ?? '') === (c.ownerContext ?? '') &&
   p.recipient === c.recipient && p.content === c.content && p.amount === c.amount &&
   p.surfaceKey === c.surfaceKey && (p.envInstanceId ?? c.envInstanceId) === c.envInstanceId &&
-  Number(p.docGeneration ?? c.docGeneration) === Number(c.docGeneration) && Number(p.taskRevision) === Number(c.taskRevision),
+  Number(p.docGeneration ?? c.docGeneration) === Number(c.docGeneration) && Number(p.taskRevision) === Number(c.taskRevision) &&
+  (!p.confirmSig || !c.confirmSig || p.confirmSig === c.confirmSig),
 );
 
 export function resolveAllowedOps(screen, observation, explicitOps) {

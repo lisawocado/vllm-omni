@@ -35,6 +35,7 @@ function describe(sample, controls) {
   const luma = pixels(sample), digest = lumaDigest(luma);
   return { board, hud, luma, digest, stateSig: `${boardOf(sample)}|${digest}|${hud.join('|')}` };
 }
+export const gameStateSigOf = (sample, controls = []) => describe(sample, controls).stateSig;
 
 function parseStep(call) {
   const args = typeof call?.argsJson === 'string' ? JSON.parse(call.argsJson) : (call?.arguments ?? call);

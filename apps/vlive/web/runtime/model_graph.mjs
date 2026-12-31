@@ -3,10 +3,11 @@
 
 // Recursive N×M×K model graph: `(ir, ctx) => Promise<ir>` combinators (`leaf`, `route`, `parallel`, `pipe`, `iterate`)
 // with capability-driven role/media/environment routing across all roles (`listener`, `planner`, `grounder`, `verifier`, `speaker`, `fallback`).
+import { collectNonLoopbackTopologyServers } from '../lib/endpoint.mjs';
 import { isCommitControl, isSensitiveControl, syncPermissionEpoch } from '../lib/observation_store.mjs';
 import { SAMPLE_RATE } from '../lib/protocol.mjs';
 import { adapterCapabilities, asObservation, canUsePixelGrounding, classifyRawRole, decodeRole, deriveRoutingContext, encodeRole, evalTypedPredicate, extractLegacyJobText, hydrateObservation, inferAdapterForModel, intentToWireText, isConfirmPhase, isOpSupported, leadsOf, listModels, modelFor, negotiateRoleMedia, normalizeAdapterCapabilities, parseRequest, planToJobStep, planToWireText, question, rankCouncilPlans, reduceListeners, refinePlanWithPoint, requestQuestion, resolveEnvironmentCapabilities, ROUTE_PRED_KEYS, scheduleStrategistHint, VERIFICATION_STATUS, verifyRoleOutput } from '../models/index.mjs';
-import { Questions } from './transport.mjs';
+import { Questions, replyText } from './transport.mjs';
 export { deriveRoutingContext, reduceListeners };
 
 const GRAPH_TIMEOUT_MS = 30_000;
@@ -34,14 +35,6 @@ const supportsModalities = (spec, { wantsAudioIn = false, wantsAudioOut = false 
   return !(wantsAudioOut && !caps.mediaOut.includes('audio')) && !(wantsAudioIn && !caps.mediaIn.includes('audio') && !caps.audioTranscription);
 };
 const carriesAudio = (body) => Boolean(body?.transcribeWav || (Array.isArray(body?.messages) && body.messages.some((m) => Array.isArray(m?.content) && m.content.some((c) => c?.type === 'input_audio'))));
-function replyTextOf(message) {
-  if (message?.content) return message.content;
-  const fn = message?.tool_calls?.[0]?.function;
-  if (!fn) return message?.content ?? '';
-  let args = fn.arguments;
-  if (typeof args === 'string') try { args = JSON.parse(args); } catch {}
-  return JSON.stringify({ name: fn.name, arguments: args });
-}
 
 function buildRawBody(input, model, adapter = '', caps = null) {
   if (!input || typeof input !== 'object') return input;
@@ -49,17 +42,14 @@ function buildRawBody(input, model, adapter = '', caps = null) {
   const effCaps = caps ?? normalizeAdapterCapabilities(adapterCapabilities(adapter));
   let srcInput = input;
   if (Array.isArray(input.videoFrames) && input.videoFrames.length && effCaps.mediaIn.includes('image')) {
-    const [after, revVid] = [input.after ?? [], [...input.videoFrames].reverse()];
-    const imgs = [...new Set([...after.filter((p) => p?.type === 'image_url').map((p) => p.image_url?.url), ...revVid].filter(Boolean))];
+    const [after, imgs] = [input.after ?? [], [...new Set([...(input.after ?? []).filter((p) => p?.type === 'image_url').map((p) => p.image_url?.url), ...[...input.videoFrames].reverse()].filter(Boolean))]];
     srcInput = { ...input, videoFrames: [], after: [...imgs.map((url) => ({ type: 'image_url', image_url: { url } })), ...after.filter((p) => p?.type !== 'image_url')] };
   }
-  const maxTokens = srcInput.max_tokens ?? srcInput.maxTokens ?? 120;
-  const full = adapter ? listModels().find((m) => m.id === adapter) : null;
+  const [maxTokens, full] = [srcInput.max_tokens ?? srcInput.maxTokens ?? 120, adapter ? listModels().find((m) => m.id === adapter) : null];
   const noContinue = Boolean(srcInput.begins && adapter && (full ? full.capabilities?.continueFinalMessage === false : adapterCapabilities(adapter)?.continueFinalMessage !== true));
   const normParts = noContinue ? { ...srcInput, begins: '', after: [...(srcInput.after ?? []), { type: 'text', text: `Begin your answer with: ${srcInput.begins}` }], maxTokens } : { ...srcInput, maxTokens };
-  const build = full ? modelFor(adapter).question : question;
   const allowAud = !normParts.silent && (effCaps.mediaIn.includes('audio') || effCaps.audioTranscription);
-  const built = build(model, normParts, allowAud ? (srcInput.sound ?? []) : [], SAMPLE_RATE);
+  const built = (full ? modelFor(adapter).question : question)(model, normParts, allowAud ? (srcInput.sound ?? []) : [], SAMPLE_RATE);
   return srcInput.temperature !== undefined ? { ...built, temperature: srcInput.temperature } : built;
 }
 
@@ -95,7 +85,7 @@ export function leaf(targetIn = {}) {
     }
     const transport = ctx.transport || 'http', mediaOpts = { transport };
     const negotiated = role === 'listener' && !explicitSilent ? negotiateRoleMedia(ir, { ...caps, mediaIn: [...caps.mediaIn, 'audio'] }, role, mediaOpts) : negotiateRoleMedia(silent && ir?.sound?.length ? { ...ir, sound: [] } : ir, caps, role, mediaOpts);
-    const callSpec = (sp, b, sig = ctx.signal) => (spendBudget(ctx.budget, sig), spec.ask && sp === spec ? spec.ask(b, sig, sp) : (ctx.askTransport ? ctx.askTransport(sp, b, sig, spec.timeoutMs) : askEndpoint(FALLBACK_CLIENTS, ctx, sp, b, sig, spec.timeoutMs)));
+    const callSpec = (sp, b, sig = ctx.signal) => (spendBudget(ctx.budget, sig), sp.ask ? sp.ask(b, sig, sp) : (ctx.askTransport ? ctx.askTransport(sp, b, sig, spec.timeoutMs) : askEndpoint(FALLBACK_CLIENTS, ctx, sp, b, sig, spec.timeoutMs)));
     const body = encodeRole(effAdapter, role, negotiated, { ...ctx, transport, role, silent, model: spec.model || ctx.defaultModel, maxTokens: spec.maxTokens });
     if (role === 'listener' && !explicitSilent && ir?.sound?.length && !carriesAudio(body)) {
       throw new Error(`Listener adapter "${effAdapter || 'default'}" cannot accept audio input and no audio-capable fallback is configured`);
@@ -103,7 +93,8 @@ export function leaf(targetIn = {}) {
     const [t0, raw] = [performance.now(), await callSpec(spec, body)];
     checkAbort(ctx.signal);
     ctx.trace?.({ role, node: spec.name || 'leaf', adapter: effAdapter || 'default', model: body.model || '', ms: Math.round(performance.now() - t0) });
-    const clsSpec = { server: spec.classifierServer || ctx.classifierServer || ctx.defaultServer || spec.server, model: spec.classifierModel || ctx.classifierModel || ctx.defaultModel || spec.model };
+    const clsSrv = spec.classifierServer || ctx.classifierServer || ctx.defaultServer || spec.server;
+    const clsSpec = { ...(!clsSrv && spec.ask && { ask: spec.ask }), server: clsSrv, model: spec.classifierModel || ctx.classifierModel || ctx.defaultModel || spec.model };
     const canClassify = !ctx.budget || ctx.budget.calls < ctx.budget.maxCalls;
     const out = await decodeRole(effAdapter, role, raw, negotiated, { ...ctx, transport, role, askClassifier: canClassify ? (b, sig) => callSpec(clsSpec, b, sig) : undefined, classifierModel: clsSpec.model });
     return out?.irKind === 'plan' && out.pixelGrounder === undefined ? { ...out, pixelGrounder: Boolean(caps.pixelGrounder) } : out;
@@ -220,7 +211,9 @@ export function parseTopologySpec(raw) {
 
 export function resolveTopology(explicit) {
   if (explicit !== undefined) return parseTopologySpec(explicit);
-  const v = new URLSearchParams(globalThis.location?.search ?? '').get('topology') || globalThis.TOPOLOGY_OVERRIDE || globalThis.document?.getElementById?.('topology-spec')?.value?.trim() || '';
+  let urlTopo = new URLSearchParams(globalThis.location?.search ?? '').get('topology')?.trim() || '';
+  if (urlTopo && globalThis.location?.protocol !== 'chrome-extension:') { try { if (collectNonLoopbackTopologyServers(parseTopologySpec(urlTopo)).length) urlTopo = ''; } catch { urlTopo = ''; } }
+  const v = urlTopo || globalThis.TOPOLOGY_OVERRIDE || globalThis.document?.getElementById?.('topology-spec')?.value?.trim() || '';
   try { return parseTopologySpec(v || globalThis.localStorage?.getItem?.('vlive.topology') || ''); } catch { return v ? parseTopologySpec(v) : null; }
 }
 
@@ -229,11 +222,8 @@ export function createModelGraph(topologyIn = null, env = {}) {
   const askTransport = (spec, body, signal, timeoutMs) => askEndpoint(clients, env, spec, body, signal, timeoutMs);
   for (const [role, desc] of Object.entries(topo.roles ?? {})) baseNodes.set(role, compileDesc(desc));
   if (topo.escalateGrounder || (topo.roles?.grounder && !topo.roles?.planner?.stages)) {
-    baseNodes.set('planner', pipe(baseNodes.get('planner') ?? baseNodes.get('default'), {
-      role: 'grounder',
-      when: (_cur, ctx) => Boolean(_cur?.needsGrounding) && ctx?.observation?.coverage !== 'empty_loading' && ctx?.observation?.coverage !== 'access_denied',
-      node: (ir, ctx) => run('grounder', ir, ctx),
-    }));
+    const gWhen = (_c, ctx) => Boolean(_c?.needsGrounding && !_c.unreadable && _c.op !== 'wait' && _c.op !== 'invalid' && String(_c.targetLabel ?? '').trim()) && ctx?.observation?.coverage !== 'empty_loading' && ctx?.observation?.coverage !== 'access_denied';
+    baseNodes.set('planner', pipe(baseNodes.get('planner') ?? baseNodes.get('default'), { role: 'grounder', when: gWhen, node: (ir, ctx) => run('grounder', ir, ctx) }));
   }
   const under = (r, root) => r === root || (Boolean(r && r !== 'default' && r !== 'speaker' && r !== 'fallback') && under(reg.custom.get(r)?.parent ?? PARENTS[r], root));
   const hasRole = (root) => Object.keys(topo.roles ?? {}).some((k) => under(k, root)) || [...reg.custom.values()].some((r) => r.enabled && under(r.parent, root));
@@ -325,8 +315,11 @@ export function createModelGraph(topologyIn = null, env = {}) {
         }
       }
     }
-    if (!wantsTranscribe && !spec.ask && !spec.customNode && adapterCapabilities(spec.adapter).audioTranscription) {
-      spec = { ...spec, server: spec.classifierServer || env.defaultServer || spec.server, model: spec.classifierModel || env.defaultModel || spec.model };
+    if (!wantsTranscribe && !spec.customNode && adapterCapabilities(spec.adapter).audioTranscription) {
+      const clsSrv = spec.classifierServer || env.defaultServer;
+      if (clsSrv || (!spec.ask && spec.server) || typeof opts.fallback === 'function') {
+        spec = { ...spec, adapter: '', ask: clsSrv ? undefined : (typeof opts.fallback === 'function' ? undefined : spec.ask), server: clsSrv || (typeof opts.fallback === 'function' ? '' : spec.server), model: spec.classifierModel || env.defaultModel || spec.model };
+      }
     }
     const resolvedModel = spec.model || (Array.isArray(bodyOrParts?.messages) ? bodyOrParts.model : '') || env.defaultModel || '';
     const effAdapter = effAdapterOf(spec, resolvedModel);
@@ -342,7 +335,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
       const raw = await askFn(reqBody, signal, spec);
       if (mode === 'answer') {
         const choice = typeof raw === 'object' && raw ? (raw.choices?.[0] ?? (raw.message ? raw : { message: { content: String(raw.text ?? '') } })) : { message: { content: String(raw ?? '') } };
-        out = { ...(opts.parse ?? ((t) => parseRequest(q, t)))(replyTextOf(choice.message)), ...(q?.leads && { leads: leadsOf(q, choice.logprobs) }) };
+        out = { ...(opts.parse ?? ((t) => parseRequest(q, t)))(replyText(choice.message)), ...(q?.leads && { leads: leadsOf(q, choice.logprobs) }) };
       } else if (mode === 'complete') {
         const choices = Array.isArray(raw?.choices) ? raw.choices : null, msgs = choices ? choices.map((c) => c.message).filter(Boolean) : [];
         out = typeof raw === 'object' && raw && ('text' in raw || 'sound' in raw) ? { cut: Boolean(raw.cut), text: String(raw.text ?? ''), sound: raw.sound }
@@ -364,6 +357,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
   function guardEmptyOrNoAxSurface(obs, rCtx) {
     const epochBad = obs.capturePermissionEpoch !== undefined && rCtx?.screen && obs.capturePermissionEpoch !== syncPermissionEpoch(rCtx.screen);
     if (epochBad || obs.coverage === 'access_denied' || (obs.coverage === 'empty_loading' && !(obs.controls ?? []).length)) return { do: 'wait', noMutationRequired: true, verificationStatus: VERIFICATION_STATUS.UNKNOWN, blockedReason: `nothing was done: coverage_${epochBad ? 'access_denied' : obs.coverage}`, why: '' };
+    if (!String(obs.jobText ?? '').trim() && (rCtx?.silent || !obs.sound?.length)) return { do: 'wait', noMutationRequired: true, verificationStatus: VERIFICATION_STATUS.UNKNOWN, blockedReason: 'nothing was done: empty_job_text', why: '' };
     if (!rCtx.envCaps.hasAccessibilityTree) {
       const gRole = hasOwnRole('grounder') ? 'grounder' : 'planner';
       const check = canUsePixelGrounding(obs, rCtx.envCaps, leafCapsOf(resolveNodeSpec(reg.compiled.get(gRole) ?? reg.compiled.get('default'), obs, { ...rCtx, role: gRole })));
@@ -403,7 +397,12 @@ export function createModelGraph(topologyIn = null, env = {}) {
       const [lObs, lCtx] = [asObservation({ sound: parts.sound, jobText: txts, turnPhase: phase }), { signal, midJob: mid, turnPhase: phase, awaitingConfirm: phase === 'confirm', isTurn1: !mid, parts }];
       if (Boolean(topo.roles?.listener || topo.roles?.default) || matchesCustomListener(lObs, lCtx)) {
         const intent = await run('listener', lObs, lCtx);
-        return (Array.isArray(parts.sound) && Object.defineProperty(parts.sound, '__mgAction', { value: intent?.action || '', configurable: true }), intentToWireText(intent, parts));
+        if (Array.isArray(parts.sound)) Object.defineProperties(parts.sound, { __mgAction: { value: intent?.action || '', configurable: true }, __mgTurnIntent: { value: intent?.turnIntent || null, configurable: true } });
+        const [lSpec, tr] = [resolveNodeSpec(reg.compiled.get('listener') ?? reg.compiled.get('default'), lObs, { ...lCtx, role: 'listener' }, { wantsTranscribe: true }), String(intent?.transcript ?? '').trim()];
+        if (beg.startsWith('The job is now') && tr && (leafCapsOf(lSpec, env.defaultModel).audioTranscription || intent?.turnIntent !== undefined)) {
+          return askRaw({ ...parts, silent: true, sound: [], before: [{ type: 'text', text: `${txts} "${tr}"` }], after: [] }, signal, { screen, fallback: fallback && ((p, sig) => fallback(p, sig)), ...extraOpts });
+        }
+        return intentToWireText(intent, parts);
       }
     }
     if (parts?.ir && (parts.graphRole === 'planner' || !parts.graphRole)) {

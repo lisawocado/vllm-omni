@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Zero-regex structured DOM OutcomeIR builders, causal ReceiptRecord & lost-ack reconciliation, drag endpoint checks, live watch, and progress lease.
+import { hasDeliveryProof } from '../../lib/observation_store.mjs';
 import { createReceiptRecord, LOST_ACK_MESSAGE, normalizeNotice, registerGraphHook, VERIFICATION_STATUS } from '../../lib/records.mjs';
-import { extractNumbers, normalizeTokens, numericValuesEqual } from '../../lib/text.mjs';
+import { normalizeTokens, numericValuesEqual } from '../../lib/text.mjs';
 
 export const OUTCOME_CODES = Object.freeze({
   OK: 'OK', NO_CHANGE: 'NO_CHANGE', NAVIGATED: 'NAVIGATED', PENDING_NAVIGATION: 'PENDING_NAVIGATION', SCROLLED: 'SCROLLED', SCROLL_AT_BOUND: 'SCROLL_AT_BOUND',
@@ -16,10 +17,7 @@ const VALID_CODES = new Set(Object.values(OUTCOME_CODES));
 const REFUSED_CODES = new Set([OUTCOME_CODES.REFUSED, OUTCOME_CODES.HUMAN_CHALLENGE_DEFERRED, OUTCOME_CODES.SELECT_NEEDS_VALUE, OUTCOME_CODES.UNREACHABLE]);
 const NOOP_CODES = new Set([OUTCOME_CODES.NO_CHANGE, OUTCOME_CODES.ALREADY_SET, OUTCOME_CODES.SCROLL_AT_BOUND, OUTCOME_CODES.PENDING_NAVIGATION]);
 const OK_CODES = new Set([OUTCOME_CODES.OK, OUTCOME_CODES.NAVIGATED, OUTCOME_CODES.SCROLLED, OUTCOME_CODES.MODIFIER_SELECT_ALL]);
-const NEG_NOTICE_WORDS = new Set(['not', 'no', 'never', 'failed', 'failure', 'cannot', 'unable', 'error', 'invalid']);
 const HTTP_ERR_NUMS = new Set(['400', '401', '403', '404', '408', '409', '422', '429', '500', '502', '503', '504']);
-const HTTP_ERR_WORDS = new Set(['http', 'error', 'status', 'failed', 'unavailable', 'forbidden', 'not', 'gateway', 'internal']);
-const ERROR_TITLE_SEQS = [['internal', 'server', 'error'], ['bad', 'gateway'], ['service', 'unavailable'], ['gateway', 'timeout'], ['server', 'error'], ['application', 'error']];
 
 export function createStateDelta(raw = {}) {
   const d = raw && typeof raw === 'object' ? raw : {};
@@ -41,8 +39,7 @@ export function isErrorPageState(src = {}) {
   if (!titleText) return false;
   const toks = normalizeTokens(titleText);
   if (!toks.length) return false;
-  if (toks.some((t) => HTTP_ERR_NUMS.has(t)) && (toks.length === 1 || toks.some((t) => HTTP_ERR_WORDS.has(t)))) return true;
-  return ERROR_TITLE_SEQS.some((seq) => seq.every((w) => toks.includes(w)));
+  return toks.some((t) => HTTP_ERR_NUMS.has(t)) && (toks.length === 1 || toks.includes('http'));
 }
 
 function normalizeOutcomeNotice(raw, idx = 0, now = Date.now()) {
@@ -58,7 +55,10 @@ export function buildOutcomeIR(detail = {}, fallbackProse = '') {
   const prose = typeof src.prose === 'string' && src.prose ? src.prose : String(fallbackProse ?? '');
   const rawNotices = Array.isArray(raw.notices) ? raw.notices : (Array.isArray(drv?.notices) ? drv.notices : []);
   const notices = rawNotices.map((n, i) => normalizeOutcomeNotice(n, i));
-  const errNotice = notices.find((n) => n.kind === 'error' && n.timing === 'during_act') ?? notices.find((n) => n.kind === 'error') ?? null;
+  const submitAttempted = Boolean(src.formSubmitted || src.submitCancelled || src.browserPath?.submitAttempted);
+  const existingChanged = Boolean(src.targetChanged || src.valueChanged || (Array.isArray(src.changedControlIds) && src.changedControlIds.length > 0));
+  const scopedErr = (n) => n.kind === 'error' && (n.inActedForm !== false || submitAttempted || !existingChanged);
+  const errNotice = notices.find((n) => scopedErr(n) && n.timing === 'during_act') ?? notices.find(scopedErr) ?? null;
   const submitCancelled = Boolean(src.submitCancelled);
   const invalidCount = Math.max(Number(src.invalidCount ?? 0) || 0, Array.isArray(src.invalidControls) ? src.invalidControls.length : 0);
   const isHttpErr = isErrorPageState(src);
@@ -152,7 +152,7 @@ export function reconcileBeforeRetry({ graph, operationId, observation = null, f
     return Object.freeze({ status: 'confirmed_not_applied', verificationStatus: VERIFICATION_STATUS.CONFIRMED_FAILURE, canRetry, reconciledReceipt: rcpt, message: errNotice?.text || 'Reconciled failure.' });
   }
   const recipTok = normalizeTokens(ev.decision?.approvalBinding?.recipient ?? '')[0] ?? '';
-  const isPositiveAck = (n) => (n.kind === 'ack' || n.kind === 'delivery') && !normalizeTokens(n.text).some((t) => NEG_NOTICE_WORDS.has(t));
+  const isPositiveAck = (n) => (n.kind === 'ack' || n.kind === 'delivery') && n.inActedForm !== false;
   const hasAck = obsNotices.some((n) => isPositiveAck(n) && (!recipTok || normalizeTokens(n.text).includes(recipTok)));
   const [step, targetKey] = [ev.decision?.operation?.step ?? {}, ev.decision?.operation?.targetKey ?? ''];
   const hasTypedVal = (step.do === 'type' || step.do === 'dictate') && step.text && ev.controlStateIn(targetObs, targetKey) === String(step.text);
@@ -173,16 +173,6 @@ function latestReceiptsByAttempt(receipts = []) {
   return [...byAttempt.values(), ...unkeyed];
 }
 
-function obsHasDelivery(obs, recipHint = '') {
-  if (!obs) return false;
-  const want = recipHint ? (normalizeTokens(recipHint)[0] ?? '') : '';
-  const items = [...(obs.notices ?? []).filter((n) => n.kind !== 'background'), ...(obs.controls ?? []).map((c) => ({ kind: 'info', text: `${c.name ?? ''} ${c.value ?? ''} ${c.now ?? ''}` }))];
-  return items.some(({ kind, text }) => {
-    const toks = normalizeTokens(text);
-    return (!want || toks.includes(want)) && (kind === 'delivery' || toks.includes('delivered') || (toks.includes('read') && (toks.includes('receipt') || extractNumbers(text).length > 0)) || (toks.includes('received') && toks.includes('by')));
-  });
-}
-
 registerGraphHook('verifyGoal', ({ intent, graph, latestObs }) => {
   if (!graph || !intent) return null;
   const verdict = (status, sat, unsat, unv, message) => ({ status, satisfiedConstraints: sat, unsatisfiedConstraints: unsat, unverifiedAttempts: unv, message });
@@ -193,12 +183,8 @@ registerGraphHook('verifyGoal', ({ intent, graph, latestObs }) => {
   const rawRcpts = graph.receipts().filter((r) => attIds.has(r.attemptId) || opIds.has(r.operationId));
   const effRcpts = latestReceiptsByAttempt(rawRcpts);
 
-  if (rawRcpts.some((r) => r.status === 'unknown')) {
-    if (effRcpts.some((r) => r.status === 'unknown')) return null;
-    if (effRcpts.some((r) => r.code === 'RECONCILED_ERROR' || r.status === 'refused')) return verdict(VERIFICATION_STATUS.CONFIRMED_FAILURE, [], cIds, [], effRcpts.find((r) => r.error)?.error || 'Reconciled failure.');
-    if (effRcpts.every((r) => r.status === 'ok')) return verdict(VERIFICATION_STATUS.CONFIRMED_SUCCESS, cIds, [], [], 'Reconciled confirmation.');
-    return verdict(VERIFICATION_STATUS.UNKNOWN, [], cIds, [], 'Reconciled without confirmed effect.');
-  }
+  const recErr = rawRcpts.some((r) => r.status === 'unknown') && !effRcpts.some((r) => r.status === 'unknown') ? effRcpts.find((r) => r.code === 'RECONCILED_ERROR') : null;
+  if (recErr) return verdict(VERIFICATION_STATUS.CONFIRMED_FAILURE, [], cIds, [], recErr.error || 'Reconciled failure.');
   for (const d of allDecs) {
     const ev = graph.deriveOperationEvidence(d.operationId);
     if (ev.causalNotices.some((n) => n.kind === 'error') || ev.receipt?.code === 'VALIDATION_ERROR' || ev.receipt?.code === 'HTTP_ERROR') return null;
@@ -216,7 +202,7 @@ registerGraphHook('verifyGoal', ({ intent, graph, latestObs }) => {
     const scopedObs = graph.latestObservation?.(activeSurface) ?? null;
     if (intent.goalKind === 'delivery_check') {
       const recip = intent.references.find((r) => r.kind === 'recipient')?.hint ?? '';
-      return obsHasDelivery(scopedObs, recip) ? verdict(VERIFICATION_STATUS.CONFIRMED_SUCCESS, ['c_delivery'], [], [], 'Delivery confirmed.') : verdict(VERIFICATION_STATUS.UNKNOWN, [], ['c_delivery'], [], 'Delivery not confirmed on target surface.');
+      return hasDeliveryProof(scopedObs, recip) ? verdict(VERIFICATION_STATUS.CONFIRMED_SUCCESS, ['c_delivery'], [], [], 'Delivery confirmed.') : verdict(VERIFICATION_STATUS.UNKNOWN, [], ['c_delivery'], [], 'Delivery not confirmed on target surface.');
     }
     if (intent.goalKind === 'state_value') {
       const eq = intent.constraints.find((c) => c.operator === 'eq');
