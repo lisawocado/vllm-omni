@@ -267,8 +267,10 @@ export class RemoteSurface {
       const after = await this.#capture();
       if (cancelled()) return refuse('aborted');
       if (after.denied) return refuse('protected_window_blocked');
-      if (!sameSource(frame.look.source, after.look.source, false)) return refuse('host_scope_changed');
-      changed = diffCanvasLuma(frame.sample.luma16x16, after.sample.luma16x16).mutated;
+      if (!sameSource(frame.look.source, after.look.source, false)) {
+        if (after.look.source.envInstanceId !== frame.look.source.envInstanceId) return refuse('host_scope_changed');
+        this.#published = after; changed = true;
+      } else changed = diffCanvasLuma(frame.sample.luma16x16, after.sample.luma16x16).mutated;
     }
     return outcome(id, '', changed, reply?.mappedPoint, sent);
   }
@@ -316,9 +318,9 @@ export class RemoteSurface {
 export function attachRemoteSurface(surface, target = globalThis) {
   const previous = Object.getOwnPropertyDescriptor(target, 'tabCall');
   const methods = ['open', 'look', 'sampleGameSurface', 'act', 'releaseHeldInputs', 'close'];
-  function tabCall(method, arg) {
+  function tabCall(method, arg, sig) {
     if (!methods.includes(method)) throw new TypeError('Unsupported remote surface method');
-    return surface[method](arg);
+    return method === 'act' && sig && arg && typeof arg === 'object' ? surface.act({ ...arg, signal: arg.signal ?? sig }) : surface[method](arg);
   }
   tabCall.interrupt = () => surface.interrupt();
   target.tabCall = tabCall;

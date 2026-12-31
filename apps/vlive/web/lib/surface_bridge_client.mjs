@@ -155,10 +155,11 @@ export async function connectHttpSurfaceBridge({
       const pos = box && { x: Number.isFinite(c.x) ? Math.round(c.x) : Math.round(box[0] + box[2] / 2),
         y: Number.isFinite(c.y) ? Math.round(c.y) : Math.round(box[1] + box[3] / 2),
         w: Math.round(box[2]), h: Math.round(box[3]) };
-      const asks = [c.asks, c.requiresConfirmation, c.isPurchase, c.isPrivilegeEscalation, c.isDestructive].includes(true) ||
+      const hold = [c.asks, c.requiresConfirmation, c.isPurchase, c.isPrivilegeEscalation, c.isDestructive].includes(true) ||
         c.priceAmount != null || ['irreversible_commit', 'destructive_delete', 'security_bypass'].includes(c.risk);
-      return Object.freeze({ n: c.n ?? i + 1, tag: c.tag, kind: c.kind, elementId: c.elementId, ...pos,
-        box: box && Object.freeze(box.map(Math.round)), of: c.of ?? c.ownerContext ?? '', risk: c.risk ?? 'safe_ui',
+      const asks = hold ? true : c.asks === false || ['safe_ui', 'cart_or_draft'].includes(c.risk) ? false : undefined;
+      return Object.freeze({ n: c.n ?? i + 1, tag: c.tag, kind: c.kind, controlType: c.controlType, elementId: c.elementId, ...pos,
+        box: box && Object.freeze(box.map(Math.round)), of: c.of ?? c.ownerContext ?? '', risk: c.risk,
         isPersonal, isEditable: !!c.isEditable, asks, focused: !!(c.focused || c.isFocused),
         ...(!isPersonal && ['number', 'string'].includes(typeof c.priceAmount) && { priceAmount: c.priceAmount }),
         name: isPersonal ? 'Private field' : c.name, value: isPersonal ? '' : c.value });

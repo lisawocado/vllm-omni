@@ -31,6 +31,7 @@ globalThis.vlive.act ??= (() => {
     isScrolled,
     isOff,
     isPersonal,
+    isPanOrMaskedSecret,
   } = globalThis.vlive;
   const MOST_OF_VIEW = 0.875;
   const SETTLES_MS = 100;
@@ -130,24 +131,25 @@ globalThis.vlive.act ??= (() => {
     if (!parts.length) return { ok: false, reason: 'missing_key' };
     const baseTok = parts.at(-1);
     if (baseTok === 'f5' || baseTok === 'f11' || baseTok === 'f12') return { ok: false, reason: 'disallowed_shortcut_chord' };
-    const modifiers = [];
+    const modSet = new Set();
     let cdpModifiers = 0;
     for (let i = 0; i < parts.length - 1; i += 1) {
       const m = MOD_MAP[parts[i]];
       if (!m) return { ok: false, reason: 'disallowed_shortcut_chord' };
-      if (!modifiers.includes(m[0])) modifiers.push(m[0]);
+      modSet.add(m[0]);
       cdpModifiers |= m[1];
     }
+    const modifiers = [...modSet];
     const meta = GAME_KEY_TABLE[baseTok];
     if (!meta) return { ok: false, reason: 'unsupported_key' };
-    const isUndoRedo = gameActive && modifiers.length === 1 && modifiers[0] === 'Control' && (baseTok === 'z' || baseTok === 'y');
+    const isUndoRedo = gameActive && modifiers.length === 1 && modSet.has('Control') && (baseTok === 'z' || baseTok === 'y');
     if (!gameActive) {
       if (modifiers.length > 0) return { ok: false, reason: 'disallowed_shortcut_chord' };
       if (!meta.isBaseKey) return { ok: false, reason: 'unsupported_key' };
-    } else if (modifiers.length > 0 && !(modifiers.length === 1 && modifiers[0] === 'Shift') && !isUndoRedo) {
+    } else if (modifiers.length > 0 && !(modifiers.length === 1 && modSet.has('Shift')) && !isUndoRedo) {
       return { ok: false, reason: 'disallowed_shortcut_chord' };
     }
-    const shiftLetter = modifiers.includes('Shift') && meta.key.length === 1 && isAsciiAlpha(meta.key);
+    const shiftLetter = modSet.has('Shift') && meta.key.length === 1 && isAsciiAlpha(meta.key);
     return {
       ok: true,
       key: shiftLetter ? meta.key.toUpperCase() : meta.key,
@@ -157,10 +159,10 @@ globalThis.vlive.act ??= (() => {
       cdpModifiers,
       printable: meta.printable,
       isBaseKey: meta.isBaseKey,
-      shiftKey: modifiers.includes('Shift'),
-      ctrlKey: modifiers.includes('Control') || modifiers.includes('ControlOrMeta'),
-      altKey: modifiers.includes('Alt'),
-      metaKey: modifiers.includes('Meta'),
+      shiftKey: modSet.has('Shift'),
+      ctrlKey: modSet.has('Control') || modSet.has('ControlOrMeta'),
+      altKey: modSet.has('Alt'),
+      metaKey: modSet.has('Meta'),
     };
   }
 
@@ -227,20 +229,9 @@ globalThis.vlive.act ??= (() => {
     if (cur) out.push(cur);
     return out;
   }
-  function isChallengeLabel(raw) {
-    const low = String(raw ?? '').toLowerCase();
-    if (!low) return false;
-    if (low.includes('captcha') || low.includes('not a robot')) return true;
-    const toks = splitAsciiTokens(low);
-    for (let i = 0; i < toks.length; i += 1) {
-      const [w, n1, n2] = [toks[i], toks[i + 1] ?? '', toks[i + 2] ?? ''];
-      if ((w === 'are' || w === 'am') && (n1 === 'human' || (n1 === 'a' && n2 === 'human'))) return true;
-      if (w === 'characters' && ((n1 === 'you' && n2 === 'see') || n1 === 'seen' || n1 === 'shown' || (n1 === 'in' && n2 === 'the'))) return true;
-    }
-    return false;
-  }
   function isChallengeElement(el) {
     const rawAttr = (node, k) => (node?.nodeType === 1 && typeof Element !== 'undefined' && Element.prototype.getAttribute ? Element.prototype.getAttribute.call(node, k) : node?.getAttribute?.(k));
+    if (el?.querySelector?.('altcha-widget, [data-sitekey]')) return true;
     for (let cur = el; cur && cur.nodeType === 1; cur = parentOf(cur)) {
       if (cur.tagName === 'ALTCHA-WIDGET' || rawAttr(cur, 'data-sitekey') !== null) return true;
       const fields = [rawAttr(cur, 'id') ?? cur.id, rawAttr(cur, 'name'), rawAttr(cur, 'class') ?? cur.className];
@@ -503,15 +494,39 @@ globalThis.vlive.act ??= (() => {
     return { target };
   }
 
-  async function withCanvasPurchaseGuard(enabled, run) {
-    if (!enabled) return run();
+  async function withCanvasPurchaseGuard(enabled, run, opts = {}) {
+    if (!enabled || globalThis.__vliveMainGuard) return run();
     let blockedReason = '';
+    let interceptedCommit = false;
+    const interceptCommits = Boolean(opts?.interceptCommits);
     const origOpen = globalThis.open;
-    const PayReq = globalThis.PaymentRequest;
-    const origPayShow = PayReq?.prototype?.show;
+    const OrigPayReq = globalThis.PaymentRequest;
     const AnchorProto = globalThis.HTMLAnchorElement?.prototype;
     const origAnchorClick = AnchorProto?.click;
+    const FormProto = globalThis.HTMLFormElement?.prototype;
+    const origFormSubmit = FormProto?.submit;
+    const origFormReqSubmit = FormProto?.requestSubmit;
+    const origFetch = globalThis.fetch;
+    const XhrProto = globalThis.XMLHttpRequest?.prototype;
+    const origXhrOpen = XhrProto?.open;
+    const origXhrSend = XhrProto?.send;
+    const origBeacon = typeof globalThis.navigator?.sendBeacon === 'function' ? globalThis.navigator.sendBeacon : null;
     const curOrigin = typeof location !== 'undefined' ? location.origin : '';
+    const snapshots = [];
+    if (interceptCommits && typeof document?.querySelectorAll === 'function') {
+      for (const el of document.querySelectorAll('input, select, textarea')) {
+        if (snapshots.length >= 256) break;
+        snapshots.push({ el, value: el.value, checked: el.checked, selectedIndex: el.selectedIndex });
+      }
+    }
+    const restoreInputs = () => {
+      for (const s of snapshots) {
+        if (typeof s.checked === 'boolean' && s.el.checked !== s.checked) s.el.checked = s.checked;
+        if (typeof s.selectedIndex === 'number' && s.el.tagName === 'SELECT' && s.el.selectedIndex !== s.selectedIndex) s.el.selectedIndex = s.selectedIndex;
+        if (typeof s.value === 'string' && s.el.tagName !== 'SELECT' && s.el.value !== s.value) writeNativeValue(s.el, s.value);
+      }
+    };
+    const isReadMethod = (m) => ['GET', 'HEAD', 'OPTIONS'].includes(String(m || 'GET').trim().toUpperCase());
     const isExternalHref = (rawHref) => {
       const h = String(rawHref ?? '').trim();
       if (!h || h.startsWith('#')) return false;
@@ -536,13 +551,26 @@ globalThis.vlive.act ??= (() => {
         blockedReason ||= 'popup_window_blocked';
         return null;
       };
-      if (PayReq?.prototype && typeof origPayShow === 'function') {
-        PayReq.prototype.show = function blockedPaymentShow() {
-          blockedReason ||= 'payment_request_blocked';
-          const p = Promise.reject(new DOMException('Unconfirmed payment blocked', 'NotAllowedError'));
-          p.catch(() => {});
-          return p;
+      if (typeof OrigPayReq === 'function') {
+        const GuardedPR = function (...a) {
+          const inst = Reflect.construct(OrigPayReq, a, new.target || OrigPayReq);
+          Object.defineProperty(inst, 'show', {
+            configurable: false,
+            writable: false,
+            enumerable: false,
+            value: () => {
+              blockedReason ||= 'payment_request_blocked';
+              const ErrCtor = typeof DOMException === 'function' ? DOMException : Error;
+              const p = Promise.reject(new ErrCtor('Unconfirmed payment blocked', 'NotAllowedError'));
+              p.catch(() => {});
+              return p;
+            },
+          });
+          return inst;
         };
+        GuardedPR.prototype = OrigPayReq.prototype;
+        Object.setPrototypeOf(GuardedPR, OrigPayReq);
+        globalThis.PaymentRequest = GuardedPR;
       }
       if (AnchorProto && typeof origAnchorClick === 'function') {
         AnchorProto.click = function guardedAnchorClick(...a) {
@@ -553,16 +581,83 @@ globalThis.vlive.act ??= (() => {
           return origAnchorClick.apply(this, a);
         };
       }
+      if (interceptCommits) {
+        if (typeof origFetch === 'function') {
+          globalThis.fetch = function (input, init) {
+            const m = init?.method || (typeof input === 'object' && input ? input.method : '') || 'GET';
+            if (!isReadMethod(m)) {
+              blockedReason = 'unconfirmed_commit_blocked';
+              interceptedCommit = true;
+              restoreInputs();
+              return new Promise(() => {});
+            }
+            return origFetch.apply(this, arguments);
+          };
+        }
+        if (XhrProto && typeof origXhrOpen === 'function' && typeof origXhrSend === 'function') {
+          XhrProto.open = function (m, ...rest) { this.__vliveMethod = m; return origXhrOpen.call(this, m, ...rest); };
+          XhrProto.send = function (...a) {
+            if (!isReadMethod(this.__vliveMethod)) {
+              blockedReason = 'unconfirmed_commit_blocked';
+              interceptedCommit = true;
+              restoreInputs();
+              return undefined;
+            }
+            return origXhrSend.apply(this, a);
+          };
+        }
+        if (origBeacon) {
+          try {
+            globalThis.navigator.sendBeacon = () => {
+              blockedReason = 'unconfirmed_commit_blocked';
+              interceptedCommit = true;
+              restoreInputs();
+              return false;
+            };
+          } catch {}
+        }
+        if (FormProto && typeof origFormSubmit === 'function') {
+          FormProto.submit = function (...a) {
+            if (String(this?.getAttribute?.('method') || this?.method || 'get').toLowerCase() !== 'dialog') {
+              blockedReason = 'unconfirmed_commit_blocked';
+              interceptedCommit = true;
+              restoreInputs();
+              return undefined;
+            }
+            return origFormSubmit.apply(this, a);
+          };
+        }
+        if (FormProto && typeof origFormReqSubmit === 'function') {
+          FormProto.requestSubmit = function (...a) {
+            if (String(this?.getAttribute?.('method') || this?.method || 'get').toLowerCase() !== 'dialog') {
+              blockedReason = 'unconfirmed_commit_blocked';
+              interceptedCommit = true;
+              restoreInputs();
+              return undefined;
+            }
+            return origFormReqSubmit.apply(this, a);
+          };
+        }
+      }
       globalThis.addEventListener?.('click', onCaptureClick, true);
       const out = await run();
       await Promise.resolve();
+      if (interceptedCommit) return { ...refuseDrag('awaiting confirmation', 'INTERCEPTED_COMMIT'), interceptedCommit: true, dispatchedToPage: false };
       if (blockedReason) return refuseDrag(`unconfirmed purchase, popup, or external navigation blocked (${blockedReason})`, 'REFUSED', 'drawing');
       return out;
     } finally {
       globalThis.removeEventListener?.('click', onCaptureClick, true);
       globalThis.open = origOpen;
-      if (PayReq?.prototype && typeof origPayShow === 'function') PayReq.prototype.show = origPayShow;
+      if (OrigPayReq !== undefined) globalThis.PaymentRequest = OrigPayReq;
       if (AnchorProto && typeof origAnchorClick === 'function') AnchorProto.click = origAnchorClick;
+      if (origFetch) globalThis.fetch = origFetch;
+      if (XhrProto && origXhrOpen) XhrProto.open = origXhrOpen;
+      if (XhrProto && origXhrSend) XhrProto.send = origXhrSend;
+      if (origBeacon) {
+        try { globalThis.navigator.sendBeacon = origBeacon; } catch {}
+      }
+      if (FormProto && origFormSubmit) FormProto.submit = origFormSubmit;
+      if (FormProto && origFormReqSubmit) FormProto.requestSubmit = origFormReqSubmit;
     }
   }
 
@@ -599,12 +694,13 @@ globalThis.vlive.act ??= (() => {
     if (!MODIFIER_SELECT_ALL_SET.has(norm)) return null;
     const element = focused() ?? document.body;
     if (isPersonal(element)) return refuseDrag(ONLY_A_PERSON, 'REFUSED', 'password field');
-    const usesMeta = norm.startsWith('meta') || norm.startsWith('cmd') || norm.startsWith('command');
+    const mod = norm.split('+')[0];
+    const usesMeta = mod === 'meta' || mod === 'cmd' || mod === 'command';
     const init = {
       key: 'a',
       code: 'KeyA',
       ctrlKey: !usesMeta,
-      metaKey: usesMeta || norm.startsWith('controlormeta'),
+      metaKey: usesMeta || mod === 'controlormeta',
       bubbles: true,
       cancelable: true,
       composed: true,
@@ -1198,7 +1294,7 @@ globalThis.vlive.act ??= (() => {
     const href = String(element.getAttribute?.('href') ?? '').toLowerCase();
     const id = String(element.getAttribute?.('id') ?? element.id ?? '').toLowerCase();
     const cls = String(element.getAttribute?.('class') ?? element.className ?? '').toLowerCase();
-    return splitAsciiTokens(`${href} ${id} ${cls}`).includes('search');
+    return splitAsciiTokens(`${href} ${id} ${cls}`).some((t) => t === 'search');
   }
   function noField({ element, kind, opens }) {
     if (opens) return 'it has to be pressed first, then it shows what can be chosen';
@@ -1341,7 +1437,7 @@ globalThis.vlive.act ??= (() => {
         if (SELECT_KINDS.has(one.kind)) return refused(`a click doesn't choose anything in a ${one.kind}. Use "type" with the option as the text`);
         if (one.kind === 'slider') return refused(ONLY_A_NUMBER);
         if (!one.isBack) {
-          const guardCanvas = isActiveGameMode() && (one.isCanvas || one.element?.tagName === 'CANVAS') && step.__confirmedCommit !== true;
+          const guardCanvas = (isActiveGameMode() || one.isCanvas || one.element?.tagName === 'CANVAS') && step.__confirmedCommit !== true && step.approvedCommit !== true;
           return withCanvasPurchaseGuard(guardCanvas, () => click(shownBy(one.element), one, useCdp, clickOpts));
         }
         history.back();
@@ -1390,8 +1486,7 @@ globalThis.vlive.act ??= (() => {
   }
 
   const NOTICE_SELECTOR = '[role=status], [role=alert], [aria-live], dialog[open], output';
-  const NOTICE_ERR_TOKENS = new Set(['error', 'invalid', 'failed', 'failure', 'denied', 'rejected', 'pudo', 'fallo', 'erreur', 'echec', 'fehler']);
-  const NOTICE_ERR_CJK = ['失败', '未送达', '未能', '不能', '错误', 'エラー', 'できません', '실패'];
+  const ASYNC_INITIATORS = new Set(['fetch', 'xmlhttprequest', 'beacon', 'ping']);
   function noticeElementsFrom(node, out) {
     if (!node) return;
     const el = node.nodeType === 1 ? node : parentOf(node);
@@ -1405,10 +1500,7 @@ globalThis.vlive.act ??= (() => {
   }
   function getAsyncEntries() {
     const entries = typeof performance?.getEntriesByType === 'function' ? performance.getEntriesByType('resource') : [];
-    return (entries ?? []).filter((e) => {
-      const t = String(e?.initiatorType ?? '').toLowerCase();
-      return t === 'fetch' || t === 'xmlhttprequest';
-    });
+    return (entries ?? []).filter((e) => ASYNC_INITIATORS.has(String(e?.initiatorType ?? '').toLowerCase()));
   }
   function pathnameOfUrl(u) {
     if (!u) return '';
@@ -1428,11 +1520,7 @@ globalThis.vlive.act ??= (() => {
     const role = rawRole || (el.tagName === 'DIALOG' ? 'dialog' : el.tagName === 'OUTPUT' ? 'status' : 'live');
     const scope = el.closest?.('form') ? 'form' : el.closest?.('dialog, [role=dialog]') ? 'dialog' : 'page';
     const inActedForm = isNodeInForm(actedForm, el);
-    const toks = splitAsciiTokens(text);
-    const hasErr =
-      role === 'alert' ||
-      toks.some((t) => NOTICE_ERR_TOKENS.has(t)) ||
-      NOTICE_ERR_CJK.some((c) => text.includes(c));
+    const hasErr = role === 'alert' || String(el.getAttribute?.('aria-invalid') ?? '').toLowerCase() === 'true';
     const kind = hasErr ? 'error' : 'info';
     return { scope, role, kind, text, inActedForm, timing: 'during_act', observedAt: now };
   }
@@ -1586,11 +1674,20 @@ globalThis.vlive.act ??= (() => {
       if (notices.length >= 6) break;
     }
     const newAsync = getAsyncEntries().slice(preResourceLen);
+    const errAsync = newAsync.filter((e) => Number(e?.responseStatus) >= 400);
     const okAsync = newAsync.filter((e) => !(Number(e?.responseStatus) >= 400));
     const asyncRequestCount = okAsync.length;
-    const asyncHttpErrorCount = newAsync.length - okAsync.length;
+    const asyncHttpErrorCount = errAsync.length;
+    const asyncHttpErrorStatus = errAsync.length ? Number(errAsync[0]?.responseStatus) || 500 : 0;
+    const beaconCount = newAsync.filter((e) => {
+      const t = String(e?.initiatorType ?? '').toLowerCase();
+      return t === 'beacon' || t === 'ping';
+    }).length;
     const targetPath = submitCtx.hasExplicitAction ? pathnameOfUrl(submitCtx.formAction) : '';
     const matchingActionRequestCount = targetPath ? okAsync.filter((e) => pathnameOfUrl(e?.name) === targetPath).length : asyncRequestCount;
+    const actedFormKey = actedForm
+      ? String(actedForm.getAttribute?.('id') || actedForm.id || actedForm.getAttribute?.('name') || submitCtx.formAction || actedForm.tagName || '')
+      : '';
     const isDialogForm = submitCtx.formMethod === 'dialog';
     const nativeSubmitted = submitEvents.some((ev) => !ev.defaultPrevented);
     const submitAttempted = Boolean(actedForm && (submitEvents.length > 0 || submitCtx.isSubmitTrigger || invalidTargets.size > 0));
@@ -1616,8 +1713,21 @@ globalThis.vlive.act ??= (() => {
     const submitCancelled = Boolean(submitAttempted && !nativeSubmitted && (submitEventCancelled || clickCancelled || keyEnterCancelled));
     const validationBlockedDefault = Boolean(submitAttempted && !nativeSubmitted && invalidCount > 0);
     const formSubmitted = Boolean(nativeSubmitted && !isDialogForm && invalidCount === 0);
-    const trustedOperationReceipt = Boolean([...touched].some((el) => el?.hasAttribute?.('data-vlive-operation-receipt') || el?.querySelector?.('[data-vlive-operation-receipt]')));
     const subVals = Array.isArray(submitCtx.submittedValues) ? submitCtx.submittedValues : [];
+    const hasValidReceiptNode = (root) => {
+      const cands = [
+        ...(root?.hasAttribute?.('data-vlive-operation-receipt') ? [root] : []),
+        ...(root?.querySelectorAll?.('[data-vlive-operation-receipt]') ?? []),
+      ];
+      return cands.some((el) => {
+        const val = String(el?.getAttribute?.('data-vlive-operation-receipt') ?? '').trim();
+        if (!val) return false;
+        if (!subVals.length) return true;
+        const txt = splitWhitespace(el?.innerText ?? el?.textContent ?? '').join(' ').toLowerCase();
+        return Boolean(txt && subVals.some((v) => txt.includes(String(v).toLowerCase())));
+      });
+    };
+    const trustedOperationReceipt = Boolean(asyncHttpErrorCount === 0 && [...touched].some(hasValidReceiptNode));
     const targetValueBound = Boolean(subVals.length > 0 && notices.some((n) => n.inActedForm && n.kind !== 'error' && subVals.some((v) => n.text.toLowerCase().includes(v.toLowerCase()))));
     globalThis.vlive.lastActNotices = notices;
     return {
@@ -1625,9 +1735,12 @@ globalThis.vlive.act ??= (() => {
       notices,
       telemetry: {
         actedFormId,
+        actedFormKey,
         asyncRequestCount,
+        beaconCount,
         matchingActionRequestCount,
         asyncHttpErrorCount,
+        asyncHttpErrorStatus,
         submitAttempted,
         submitEventUncancelled: nativeSubmitted,
         formMethod: submitCtx.formMethod || '',
@@ -1644,104 +1757,22 @@ globalThis.vlive.act ??= (() => {
       },
     };
   }
-  globalThis.vlive.takeActNotices = () => [...(globalThis.vlive.lastActNotices ?? [])];
-
-  function canRelaxGameKeyCursor(step) {
-    const sample = getActiveGameSample();
-    if (!sample?.active || (sample.dialogCount ?? 0) > 0) return false;
-    const cur = focused() ?? document.body;
-    if (isEditableFocusEl(cur) || isPersonal(cur) || isActivatableControlEl(cur) || cur?.closest?.('form')) return false;
-    const spec = parseGameKeySpec(step?.key, true);
-    if (!spec.ok) return false;
-    return spec.code !== 'Space' && spec.code !== 'Enter' && spec.code !== 'NumpadEnter';
-  }
-
-  return async (step) => {
-    const gameActive = isActiveGameMode();
-    const holdBudget = gameActive ? clampHoldMs(step?.holdMs) : 0;
-    // A busy page gets to a step only later, and by then the person may have said stop.
-    if (Date.now() > (step.until ?? Infinity) + holdBudget) return refused('the page was busy');
-    const useCdp = step.__cdp === true;
-    const one = thing(step.on);
-    const isPress = step.do === 'click' || step.do === 'type';
-    const [fx, fy] = Array.isArray(step.point) && !Number.isFinite(step.x) ? step.point : [step.x, step.y];
-    const isFreePoint = step.do === 'click' && !one && !step.on && Number.isFinite(fx) && Number.isFinite(fy) && (isPoint?.() || isMapped?.() || gameActive);
-    if (!one && step.on) return refused('that is not on the page now');
-    if (!one && isPress && !isFreePoint) return refused('a step on a website needs a thing from the list');
-    if (isFreePoint) {
-      if (fx < 0 || fy < 0 || fx > innerWidth || fy > innerHeight) return refused('that place is outside the window');
-      const target = topAt(fx, fy);
-      if (target && isPersonal(target)) return refused(ONLY_A_PERSON);
-      const guardCanvas = (gameActive || target?.tagName === 'CANVAS') && step.__confirmedCommit !== true;
-      before();
-      const { res: freeOut, notices, telemetry } = await withActNoticeObserver(
-        () => withCanvasPurchaseGuard(guardCanvas, () => clickAt(fx, fy, undefined, 1, useCdp, { button: step.button, holdMs: step.holdMs })),
-        resolveSubmitContext(step, null, target),
-      );
-      if (freeOut?.refused) return freeOut;
-      const { cdp } = freeOut ?? {};
-      return {
-        page: performance.timeOrigin,
-        first: '',
-        on: target && idOf(target),
-        dy: 0,
-        isSearch: false,
-        dispatchedToPage: true,
-        ...(notices.length ? { notices } : {}),
-        ...(telemetry.actedFormId ? { actedFormId: telemetry.actedFormId } : {}),
-        ...(telemetry.asyncRequestCount > 0 ? { asyncRequestCount: telemetry.asyncRequestCount } : {}),
-        ...(telemetry.trustedOperationReceipt ? { trustedOperationReceipt: true } : {}),
-        ...(telemetry.targetValueBound ? { targetValueBound: true } : {}),
-        ...(telemetry.submittedValues?.length ? { submittedValues: telemetry.submittedValues } : {}),
-        ...(telemetry.submitAttempted
-          ? {
-              submitAttempted: true,
-              submitEventUncancelled: telemetry.submitEventUncancelled,
-              formMethod: telemetry.formMethod,
-              isDialogForm: telemetry.isDialogForm,
-              validationBlockedDefault: telemetry.validationBlockedDefault,
-              formSubmitted: telemetry.formSubmitted,
-              submitCancelled: telemetry.submitCancelled,
-              invalidCount: telemetry.invalidCount,
-            }
-          : telemetry.invalidCount > 0
-            ? { invalidCount: telemetry.invalidCount }
-            : {}),
-        ...(useCdp ? (cdp ? { cdp } : { cdpHandled: true }) : {}),
-      };
-    }
-    if (one?.kind === 'scroll area' && isPress) return refused('a scroll area can only be scrolled');
-    if (isPress && isOff(one.element)) return refused('it is switched off');
-    if (isPress && one.kind !== 'link' && (isChallengeLabel(one.name) || (!isPersonal(one.element) && isChallengeElement(one.element)))) {
-      return refused('this checks whether a person is there, so only the person can answer it', 'HUMAN_CHALLENGE_DEFERRED');
-    }
-    let first = '';
-    if (one?.out && isPress) {
-      one.element.scrollIntoView({ block: 'center', behavior: 'instant' });
-      first = `scrolled ${one.out === 'below' ? 'down' : 'up'} to it, then `;
-    }
-    if (isPress && !one.element.isConnected) return refused('it is no longer on the page');
-    if (one ? isPress && !isAsListed(one) : step.do === 'key' && !isCursorThere() && !canRelaxGameKeyCursor(step)) {
-      return refused('the page has changed since you looked');
-    }
-    if (isPress && !one.isBack && one.kind !== 'cell' && one.kind !== 'drawing' && placeOf(shownBy(one.element))?.out !== '') return refused('something else lies over it now');
-    before();
-    const { res: actOut, notices, telemetry } = await withActNoticeObserver(
-      () => carryOut(step, one),
-      resolveSubmitContext(step, one),
-    );
-    if (actOut?.refused) return actOut;
-    const { cdp } = actOut ?? {};
+  function packTelemetry(telemetry, notices) {
     return {
-      page: performance.timeOrigin,
-      first,
-      on: one && idOf(one.element),
-      dy: step.do === 'scroll' ? step.dy : 0,
-      isSearch: step.do === 'type' && one.enter === 'shows',
-      dispatchedToPage: true,
       ...(notices.length ? { notices } : {}),
       ...(telemetry.actedFormId ? { actedFormId: telemetry.actedFormId } : {}),
+      ...(telemetry.actedFormKey ? { actedFormKey: telemetry.actedFormKey } : {}),
       ...(telemetry.asyncRequestCount > 0 ? { asyncRequestCount: telemetry.asyncRequestCount } : {}),
+      ...(telemetry.beaconCount > 0 ? { beaconCount: telemetry.beaconCount } : {}),
+      ...(telemetry.hasExplicitAction
+        ? { hasExplicitAction: true, matchingActionRequestCount: telemetry.matchingActionRequestCount }
+        : telemetry.matchingActionRequestCount > 0
+          ? { matchingActionRequestCount: telemetry.matchingActionRequestCount }
+          : {}),
+      ...(telemetry.asyncHttpErrorCount > 0
+        ? { asyncHttpErrorCount: telemetry.asyncHttpErrorCount, asyncHttpErrorStatus: telemetry.asyncHttpErrorStatus }
+        : {}),
+      ...(telemetry.formAction ? { formAction: telemetry.formAction } : {}),
       ...(telemetry.trustedOperationReceipt ? { trustedOperationReceipt: true } : {}),
       ...(telemetry.targetValueBound ? { targetValueBound: true } : {}),
       ...(telemetry.submittedValues?.length ? { submittedValues: telemetry.submittedValues } : {}),
@@ -1759,6 +1790,105 @@ globalThis.vlive.act ??= (() => {
         : telemetry.invalidCount > 0
           ? { invalidCount: telemetry.invalidCount }
           : {}),
+    };
+  }
+  globalThis.vlive.takeActNotices = () => [...(globalThis.vlive.lastActNotices ?? [])];
+
+  function canRelaxGameKeyCursor(step) {
+    const sample = getActiveGameSample();
+    if (!sample?.active || (sample.dialogCount ?? 0) > 0) return false;
+    const cur = focused() ?? document.body;
+    if (isEditableFocusEl(cur) || isPersonal(cur) || isActivatableControlEl(cur) || cur?.closest?.('form')) return false;
+    const spec = parseGameKeySpec(step?.key, true);
+    if (!spec.ok) return false;
+    return spec.code !== 'Space' && spec.code !== 'Enter' && spec.code !== 'NumpadEnter';
+  }
+
+  return async (step) => {
+    const gameActive = Boolean(step?.__gameActive || isActiveGameMode());
+    const holdBudget = gameActive ? clampHoldMs(step?.holdMs) : 0;
+    // A busy page gets to a step only later, and by then the person may have said stop.
+    if (Date.now() > (step.until ?? Infinity) + holdBudget) return refused('the page was busy');
+    if ((step.do === 'type' || step.do === 'dictate') && isPanOrMaskedSecret?.(step.text)) {
+      return refused(ONLY_A_PERSON);
+    }
+    const useCdp = step.__cdp === true;
+    const one = thing(step.on);
+    const isPress = step.do === 'click' || step.do === 'type';
+    const [fx, fy] = Array.isArray(step.point) && !Number.isFinite(step.x) ? step.point : [step.x, step.y];
+    const isFreePoint = step.do === 'click' && !one && !step.on && Number.isFinite(fx) && Number.isFinite(fy) && (isPoint?.() || isMapped?.() || gameActive);
+    if (!one && step.on) return refused('that is not on the page now');
+    if (!one && isPress && !isFreePoint) return refused('a step on a website needs a thing from the list');
+    if (isFreePoint) {
+      if (fx < 0 || fy < 0 || fx > innerWidth || fy > innerHeight) return refused('that place is outside the window');
+      const target = topAt(fx, fy);
+      const isSliderEl = (el) => Boolean(el && (el.type === 'range' || el.getAttribute?.('role') === 'slider' || fits(el, 'input[type=range], [role=slider]')));
+      let onDrawingOrSlider = false;
+      for (let cur = target; cur; cur = parentOf(cur)) {
+        const linked = cur.control || (cur.tagName === 'LABEL' && cur.htmlFor ? (cur.getRootNode?.()?.getElementById?.(cur.htmlFor) ?? document.getElementById?.(cur.htmlFor)) : null);
+        if (isPersonal(cur) || (linked && isPersonal(linked))) return refused(ONLY_A_PERSON);
+        const tag = String(cur.tagName ?? '').toUpperCase();
+        if (tag === 'CANVAS' || tag === 'SVG' || (typeof SVGElement !== 'undefined' && cur instanceof SVGElement) || isSliderEl(cur)) onDrawingOrSlider = true;
+        if (!isSliderEl(cur) && !isSliderEl(linked) && (fits(cur, USED) || (linked && fits(linked, USED)))) {
+          return refused('use the letter of that button from the list so it can be checked');
+        }
+      }
+      if (!gameActive && target && !onDrawingOrSlider) return refused('a step on a website needs a thing from the list');
+      if (step.__expectedConfirmSig && globalThis.vlive?.confirmSig && globalThis.vlive.confirmSig(0) !== step.__expectedConfirmSig) {
+        return { ...refused('the page has changed since you looked'), approvalStale: true };
+      }
+      const guardCanvas = (gameActive || target?.tagName === 'CANVAS') && step.__confirmedCommit !== true && step.approvedCommit !== true;
+      before();
+      const { res: freeOut, notices, telemetry } = await withActNoticeObserver(
+        () => withCanvasPurchaseGuard(guardCanvas, () => clickAt(fx, fy, undefined, 1, useCdp, { button: step.button, holdMs: step.holdMs })),
+        resolveSubmitContext(step, null, target),
+      );
+      if (freeOut?.refused) return freeOut;
+      const { cdp } = freeOut ?? {};
+      return {
+        page: performance.timeOrigin,
+        first: '',
+        on: target && idOf(target),
+        dy: 0,
+        isSearch: false,
+        dispatchedToPage: true,
+        ...packTelemetry(telemetry, notices),
+        ...(useCdp ? (cdp ? { cdp } : { cdpHandled: true }) : {}),
+      };
+    }
+    if (one?.kind === 'scroll area' && isPress) return refused('a scroll area can only be scrolled');
+    if (isPress && isOff(one.element)) return refused('it is switched off');
+    if (isPress && one.kind !== 'link' && !isPersonal(one.element) && isChallengeElement(one.element)) {
+      return refused('this checks whether a person is there, so only the person can answer it', 'HUMAN_CHALLENGE_DEFERRED');
+    }
+    let first = '';
+    if (one?.out && isPress) {
+      one.element.scrollIntoView({ block: 'center', behavior: 'instant' });
+      first = `scrolled ${one.out === 'below' ? 'down' : 'up'} to it, then `;
+    }
+    if (isPress && !one.element.isConnected) return refused('it is no longer on the page');
+    if (one ? isPress && !isAsListed(one) : step.do === 'key' && !isCursorThere() && !canRelaxGameKeyCursor(step)) {
+      return refused('the page has changed since you looked');
+    }
+    if (isPress && !one.isBack && one.kind !== 'cell' && one.kind !== 'drawing' && placeOf(shownBy(one.element))?.out !== '') return refused('something else lies over it now');
+    if (step.__expectedConfirmSig && globalThis.vlive?.confirmSig && globalThis.vlive.confirmSig(0) !== step.__expectedConfirmSig) {
+      return { ...refused('the page has changed since you looked'), approvalStale: true };
+    }
+    before();
+    const { res: actOut, notices, telemetry } = await withActNoticeObserver(
+      () => carryOut(step, one),
+      resolveSubmitContext(step, one),
+    );
+    if (actOut?.refused) return actOut;
+    const { cdp } = actOut ?? {};
+    return {
+      page: performance.timeOrigin,
+      first,
+      on: one && idOf(one.element),
+      dy: step.do === 'scroll' ? step.dy : 0,
+      isSearch: step.do === 'type' && one.enter === 'shows',
+      dispatchedToPage: true,
+      ...packTelemetry(telemetry, notices),
       ...(useCdp ? (cdp ? { cdp } : { cdpHandled: true }) : {}),
     };
   };

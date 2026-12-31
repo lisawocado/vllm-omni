@@ -41,7 +41,12 @@ export class Mv3Tab {
   }
 
   async runFunc(func, ...args) {
-    const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: this.id }, func, args });
+    const [{ result } = {}] = await chrome.scripting.executeScript({ target: { tabId: this.id }, func, args });
+    return result;
+  }
+
+  async runMainFunc(func, ...args) {
+    const [{ result } = {}] = await chrome.scripting.executeScript({ target: { tabId: this.id }, world: 'MAIN', func, args });
     return result;
   }
 }

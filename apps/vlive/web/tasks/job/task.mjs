@@ -58,7 +58,8 @@ export class JobScreen {
   supportedOps(fixes = this.#activeFixes) {
     const taskOps = (this.#task ?? job).supportedOps(fixes, this.controls);
     const envOps = this.envCaps?.supportedOps ?? this.environment?.supportedOps ?? null;
-    return Array.isArray(envOps) ? taskOps.filter((op) => envOps.includes(op) || (op === 'key' && envOps.includes('hotkey')) || op === 'done') : taskOps;
+    const envSet = Array.isArray(envOps) ? new Set(envOps) : null;
+    return envSet ? taskOps.filter((op) => envSet.has(op) || (op === 'key' && envSet.has('hotkey')) || op === 'done') : taskOps;
   }
   shownDimensions() {
     if (this.#view && this.#activeFixes?.large && this.#view.size < 1) {
@@ -137,10 +138,15 @@ export class JobScreen {
   }
 
   // Carries out one step serially so concurrent calls never interleave focus or cursor state.
+  call(method, arg, sig) { return sig !== undefined ? call(method, arg, sig) : call(method, arg); }
   take(rawArg) {
     const run = async () => {
       const { why, goal, spot, signal, ...step } = rawArg ?? {};
-      if (signal?.aborted) return { result: 'nothing was done: aborted', over: false };
+      const sig = signal ?? this.turnSignal;
+      if (sig?.aborted) {
+        const driverReceipt = { status: 'refused', code: 'ABORTED', error: 'Stopped', changed: false, targetChanged: false, issuedInput: { dispatchedToPage: false, preInputRefused: true } };
+        return { result: 'Stopped', over: false, status: 'refused', code: 'ABORTED', error: 'Stopped', receipt: driverReceipt, driverReceipt };
+      }
       const fx = this.#activeFixes, ops = this.supportedOps(fx);
       const waitOk = isWaitStep(step) && (ops.includes('wait') || ops.includes('scroll'));
       if (step.unsupported || (step.do !== 'dictate' && step.do !== 'unsay' && !waitOk && !ops.includes(step.do))) {
@@ -150,11 +156,12 @@ export class JobScreen {
         if (step.liveWatch || fx?.liveWatch) {
           return pollLiveWatch({ screen: this, beforeControls: [...this.controls, ...this.cells], readControls: async () => (await call('look'))?.controls ?? [], structuredIO: Boolean(fx?.structuredIO), delayMs: step.watchDelayMs });
         }
-        return call('act', scaleStepToPage({ ...step, do: 'scroll', dy: step.dy ?? 0.1 }, this.#view));
+        return this.call('act', scaleStepToPage({ ...step, do: 'scroll', dy: step.dy ?? 0.1 }, this.#view), sig);
       }
       resetLiveWatch(this);
-      const res = await call('act', scaleStepToPage(step, this.#view));
-      if (res?.outcome?.code === 'NAVIGATED' || res?.driverReceipt?.code === 'NAVIGATED' || (['navigate', 'back', 'forward'].includes(step.do) && !String(res?.result ?? '').startsWith('nothing'))) this.docGeneration += 1;
+      const res = await this.call('act', scaleStepToPage(step, this.#view), sig);
+      const navStepOk = ['navigate', 'back', 'forward'].includes(step.do) && res?.status !== 'refused' && res?.driverReceipt?.status !== 'refused' && res?.outcome?.status !== 'refused' && !res?.refused;
+      if (res?.outcome?.code === 'NAVIGATED' || res?.driverReceipt?.code === 'NAVIGATED' || navStepOk) this.docGeneration += 1;
       return res;
     };
     const next = this.#takeChain.then(run, run);
@@ -178,9 +185,11 @@ export class JobScreen {
   }
 
   // After a stop the tab is left alone.
-  async #written({ result, outcome }) {
+  async #written({ result, outcome, driverReceipt, status } = {}) {
     if (this.#isOpen) await this.look();
-    const refused = outcome?.refusedReason || (typeof result === 'string' && result.startsWith('nothing was done: ') ? result.slice(18) : '');
+    const [colon, hasStruct] = [typeof result === 'string' ? result.indexOf(': ') : -1, Boolean(outcome || driverReceipt || status)];
+    const isRefused = hasStruct ? (outcome?.status === 'refused' || driverReceipt?.status === 'refused' || status === 'refused') : colon >= 0;
+    const refused = outcome?.refusedReason || (isRefused ? (colon >= 0 ? result.slice(colon + 2) : String(result ?? 'refused')) : '');
     return refused ? { refused } : { into: this.controls.find(({ isFocused }) => isFocused)?.name || 'the text box' };
   }
 

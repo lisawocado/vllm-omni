@@ -15,5 +15,5 @@ export const TASKS = { squares, form, computer, tab: practiceTask.tab, job };
 // Connects a browser tab in the Chrome extension side panel to `globalThis.tabCall`.
 export function attachTab(tabId, onEnd) {
   const website = createMultiTabWebsite(Website, tabId, onEnd);
-  globalThis.tabCall = (method, arg) => website[method](arg);
+  globalThis.tabCall = (method, arg, sig) => website[method](arg, sig);
 }

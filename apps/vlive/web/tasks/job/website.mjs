@@ -3,6 +3,7 @@
 import { attachStructuredOutcome, guardDragEndpoints } from './structured_io.mjs';
 
 // MV3 tab driver for browser jobs: page_reader.js reads the DOM, page_user.js dispatches input, and Website handles capture & navigation.
+import { isPanOrMaskedSecret, mainWorldActGuard, pointClickGuard } from '../../lib/canvas.mjs';
 import { extractLuma16x16, isUniformLuma } from '../../lib/luma.mjs';
 import { Mv3Tab, NOT_IN_FRONT } from '../../lib/mv3_tab.mjs';
 import { buildGameCdpPlan, clampHoldMs, createCaptureThrottle, createCdpInputTracker } from './game_input_cdp.mjs';
@@ -24,70 +25,61 @@ function mergeDriverNotices(a = [], b = []) {
 }
 
 function buildDriverReceipt(prose = '', did = null, detail = null) {
-  const low = String(prose ?? '').trim().toLowerCase();
-  const notices = mergeDriverNotices(did?.notices, detail?.notices);
-  const errNotice = notices.find((n) => n.kind === 'error') ?? null;
+  const [low, notices, d] = [String(prose ?? '').trim().toLowerCase(), mergeDriverNotices(did?.notices, detail?.notices), detail?.stateDelta];
+  const changedControlIds = Array.isArray(detail?.changedControlIds) ? [...detail.changedControlIds] : [];
+  const existingStateChanged = Boolean(d ? (d.valueChanged || changedControlIds.length > 0 || d.disappeared?.length > 0) : false);
   const invalidCount = Math.max(Number(did?.invalidCount) || 0, Number(detail?.invalidCount) || 0);
-  const navigationOccurred = Boolean(detail?.navigationOccurred || detail?.code === 'NAVIGATED' && !did?.submitCancelled);
-  const nonFragmentUrlChanged = Boolean(detail?.nonFragmentUrlChanged ?? (detail?.stateDelta?.nonFragmentUrlChanged ?? detail?.stateDelta?.urlChanged));
-  const urlChanged = Boolean(nonFragmentUrlChanged || (!did?.submitCancelled && detail?.stateDelta?.urlChanged));
+  const navigationOccurred = Boolean(detail?.navigationOccurred || (detail?.code === 'NAVIGATED' || detail?.code === 'HTTP_ERROR') && !did?.submitCancelled);
+  const nonFragmentUrlChanged = Boolean(detail?.nonFragmentUrlChanged ?? (d?.nonFragmentUrlChanged ?? d?.urlChanged));
+  const urlChanged = Boolean(nonFragmentUrlChanged || (!did?.submitCancelled && d?.urlChanged));
   const actedFormCleared = Boolean(detail?.actedFormCleared ?? detail?.formCleared ?? did?.actedFormCleared);
   const candidateRequests = Math.max(Number(did?.asyncRequestCount) || 0, Number(detail?.asyncRequestCount) || 0);
   const matchingRequests = did?.hasExplicitAction ? Number(did?.matchingActionRequestCount ?? 0) : candidateRequests;
-  const httpErrorCount = Number(did?.asyncHttpErrorCount ?? detail?.asyncHttpErrorCount ?? 0);
-  const formMethod = String(did?.formMethod ?? '').toLowerCase();
-  const formAction = String(did?.formAction ?? '');
+  const [inFlightCount, beaconCount] = [Number(did?.inFlightRequestCount ?? detail?.inFlightRequestCount ?? 0), Number(did?.beaconCount ?? detail?.beaconCount ?? 0)];
+  const httpStatus = Number(detail?.httpStatus || did?.httpStatus || did?.asyncHttpErrorStatus || detail?.asyncHttpErrorStatus || 0);
+  const httpErrorCount = Number(did?.asyncHttpErrorCount ?? detail?.asyncHttpErrorCount ?? 0) + (httpStatus >= 400 ? 1 : 0);
+  const [formMethod, formAction] = [String(did?.formMethod ?? '').toLowerCase(), String(did?.formAction ?? '')];
   const isDialogForm = Boolean(did?.isDialogForm || formMethod === 'dialog');
   const submitEventUncancelled = Boolean(did?.submitEventUncancelled ?? did?.formSubmitted);
-  const rawSubmitted = Boolean(!isDialogForm && (did?.formSubmitted || detail?.formSubmitted));
-  const rawCancelled = Boolean(did?.submitCancelled || detail?.submitCancelled);
+  const [rawSubmitted, rawCancelled] = [Boolean(!isDialogForm && (did?.formSubmitted || detail?.formSubmitted)), Boolean(did?.submitCancelled || detail?.submitCancelled)];
   const submitAttempted = Boolean(did?.submitAttempted || detail?.submitAttempted || rawSubmitted || rawCancelled || isDialogForm);
+  const errNotice = notices.find((n) => n.kind === 'error' && (n.inActedForm !== false || submitAttempted || !existingStateChanged)) ?? null;
   const validationBlockedDefault = Boolean(did?.validationBlockedDefault || (submitAttempted && !submitEventUncancelled && invalidCount > 0));
-  const preInputRefused = Boolean(did?.refused || detail?.status === 'refused' || low.startsWith('nothing was done') || low.startsWith('refused'));
+  const preInputRefused = Boolean(did?.refused || did?.preInputRefused || (detail?.status === 'refused' && detail?.code !== 'HTTP_ERROR'));
   const dispatchedToPage = Boolean(!preInputRefused && did?.dispatchedToPage !== false);
-  const possibleBackgroundWrite = Boolean(dispatchedToPage && (candidateRequests > 0 || httpErrorCount > 0 || (navigationOccurred && formMethod === 'post')));
-  const trustedOperationReceipt = Boolean(did?.trustedOperationReceipt || detail?.trustedOperationReceipt);
-  const targetValueBound = Boolean(did?.targetValueBound || detail?.targetValueBound);
+  const possibleBackgroundWrite = Boolean(dispatchedToPage && (candidateRequests > 0 || inFlightCount > 0 || beaconCount > 0 || httpErrorCount > 0 || (navigationOccurred && formMethod === 'post')));
+  const [trustedOperationReceipt, targetValueBound] = [Boolean(did?.trustedOperationReceipt || detail?.trustedOperationReceipt), Boolean(did?.targetValueBound || detail?.targetValueBound)];
   const unverifiedPostNav = Boolean(submitAttempted && formMethod === 'post' && navigationOccurred && !trustedOperationReceipt && !targetValueBound);
-  const asyncConfirmed = !isDialogForm && !unverifiedPostNav && httpErrorCount === 0 && (trustedOperationReceipt || (nonFragmentUrlChanged && (!rawCancelled || formMethod !== 'post' || targetValueBound)) || (matchingRequests > 0 && targetValueBound));
-  const formSubmitted = Boolean(invalidCount === 0 && !errNotice && !isDialogForm && !unverifiedPostNav && (rawSubmitted || (submitAttempted && asyncConfirmed)));
+  const clearedConfirmed = Boolean(actedFormCleared && did?.hasExplicitAction && matchingRequests > 0 && inFlightCount === 0 && invalidCount === 0 && !errNotice);
+  const asyncConfirmed = !isDialogForm && !unverifiedPostNav && httpErrorCount === 0 && (trustedOperationReceipt || clearedConfirmed || (nonFragmentUrlChanged && (!rawCancelled || formMethod !== 'post' || targetValueBound)) || (matchingRequests > 0 && targetValueBound));
+  const formSubmitted = Boolean(invalidCount === 0 && !errNotice && !isDialogForm && !unverifiedPostNav && httpErrorCount === 0 && (rawSubmitted || (submitAttempted && asyncConfirmed)));
   const submitCancelled = Boolean(submitAttempted && !formSubmitted && rawCancelled);
-  const changedControlIds = Array.isArray(detail?.changedControlIds) ? [...detail.changedControlIds] : [];
   const issuedInput = { dispatchedToPage, preInputRefused };
-  const browserPath = { submitAttempted, submitEventUncancelled, formMethod, ...(formAction && { formAction }), isDialogForm, validationBlockedDefault, navigationOccurred, nonFragmentUrlChanged, possibleBackgroundWrite, candidateRequests };
+  const browserPath = { submitAttempted, submitEventUncancelled, formMethod, ...(formAction && { formAction }), isDialogForm, validationBlockedDefault, navigationOccurred, nonFragmentUrlChanged, possibleBackgroundWrite, candidateRequests, ...(inFlightCount > 0 && { inFlightRequestCount: inFlightCount }) };
+  const extra = { ...(did?.actedFormKey && { actedFormKey: String(did.actedFormKey) }), ...((did?.approvalStale || detail?.approvalStale) && { approvalStale: true }), ...((did?.interceptedCommit || detail?.interceptedCommit) && { interceptedCommit: true }), ...(inFlightCount > 0 && { inFlightRequestCount: inFlightCount }) };
   const makeMeta = (targetStateChanged, isSub = false, isCan = submitCancelled) => ({
     formSubmitted: isSub, submitCancelled: isCan, actedFormCleared, asyncRequestCount: candidateRequests, invalidCount, notices, changedControlIds,
-    issuedInput, browserPath, targetEffect: { trustedOperationReceipt, targetValueBound, actedFormCleared, targetStateChanged },
+    issuedInput, browserPath, targetEffect: { trustedOperationReceipt, targetValueBound, actedFormCleared, targetStateChanged, existingStateChanged }, ...extra,
   });
-  if (preInputRefused) {
-    const code = did?.code || (detail?.code && detail.code !== 'OK' && detail.code !== 'NO_CHANGE' ? detail.code : 'REFUSED');
-    return { status: 'refused', code, changed: false, targetChanged: false, ...makeMeta(false) };
-  }
-  if (invalidCount > 0 || errNotice || detail?.code === 'VALIDATION_ERROR') {
-    return { status: possibleBackgroundWrite ? 'unknown' : 'noop', code: 'VALIDATION_ERROR', changed: false, targetChanged: false, ...makeMeta(false) };
-  }
-  if (isDialogForm && possibleBackgroundWrite && !trustedOperationReceipt) {
-    return { status: 'unknown', code: 'UNVERIFIED_DIALOG_WRITE', changed: false, targetChanged: false, ...makeMeta(false) };
-  }
-  if (unverifiedPostNav) {
-    return { status: 'unknown', code: 'UNVERIFIED_POST_NAVIGATION', changed: false, targetChanged: false, ...makeMeta(false) };
-  }
-  if (submitAttempted && !formSubmitted) {
-    if (possibleBackgroundWrite) return { status: 'unknown', code: 'UNVERIFIED_ASYNC_SUBMIT', changed: false, targetChanged: false, ...makeMeta(false) };
-    return { status: 'noop', code: submitCancelled ? 'SUBMIT_CANCELLED' : 'NO_CHANGE', changed: false, targetChanged: false, ...makeMeta(false) };
-  }
-  if (formSubmitted) {
-    return { status: 'ok', code: urlChanged ? 'NAVIGATED' : 'OK', changed: true, targetChanged: true, ...makeMeta(true, true, false), invalidCount: 0 };
-  }
-  const status = detail?.status ?? (!low || low === 'nothing changed' || low.startsWith('nothing changed:') ? 'noop' : 'ok');
-  const code = detail?.code ?? (status === 'ok' ? 'OK' : 'NO_CHANGE');
-  const changed = status === 'ok', d = detail?.stateDelta;
-  const targetChanged = Boolean(changed && (d ? (d.valueChanged || urlChanged || d.scrollChanged || code === 'MODIFIER_SELECT_ALL' || d.appeared?.length || d.disappeared?.length || !did?.on || changedControlIds.includes(did.on)) : true));
-  return { status, code, changed, targetChanged, ...makeMeta(targetChanged, false, false) };
+  const fail = (status, code, more = {}) => ({ status, code, changed: false, targetChanged: false, ...makeMeta(false), ...more });
+  if (preInputRefused) return fail('refused', did?.code || (detail?.code && detail.code !== 'OK' && detail.code !== 'NO_CHANGE' ? detail.code : 'REFUSED'), did?.error ? { error: did.error } : {});
+  if ((httpStatus >= 400 || httpErrorCount > 0) && inFlightCount === 0) return fail('refused', 'HTTP_ERROR', { httpStatus: httpStatus || 500, error: `HTTP ${httpStatus || 'error'}` });
+  if (invalidCount > 0 || errNotice || detail?.code === 'VALIDATION_ERROR') return fail(possibleBackgroundWrite ? 'unknown' : 'noop', possibleBackgroundWrite ? 'UNVERIFIED_ASYNC_WRITE' : 'VALIDATION_ERROR');
+  if (isDialogForm && possibleBackgroundWrite && !trustedOperationReceipt) return fail('unknown', 'UNVERIFIED_DIALOG_WRITE');
+  if (unverifiedPostNav) return fail('unknown', 'UNVERIFIED_POST_NAVIGATION');
+  if (submitAttempted && !formSubmitted) return possibleBackgroundWrite ? fail('unknown', inFlightCount > 0 || beaconCount > 0 ? 'UNVERIFIED_ASYNC_WRITE' : 'UNVERIFIED_ASYNC_SUBMIT') : fail('noop', submitCancelled ? 'SUBMIT_CANCELLED' : 'NO_CHANGE');
+  if (formSubmitted) return { status: 'ok', code: urlChanged ? 'NAVIGATED' : 'OK', changed: true, targetChanged: true, ...makeMeta(true, true, false), invalidCount: 0 };
+  if (possibleBackgroundWrite && !existingStateChanged && !urlChanged) return { status: 'unknown', code: 'UNVERIFIED_ASYNC_WRITE', changed: false, targetChanged: false, ...makeMeta(false, false, false) };
+  const rawStatus = detail?.status ?? (!low || low === 'nothing changed' ? 'noop' : 'ok');
+  const rawCode = detail?.code ?? (rawStatus === 'ok' ? 'OK' : 'NO_CHANGE');
+  const isCommitTarget = Boolean(did?.isCommitTarget);
+  const targetChanged = Boolean(rawStatus === 'ok' && (d ? (existingStateChanged || urlChanged || d.scrollChanged || rawCode === 'MODIFIER_SELECT_ALL' || (!isCommitTarget && (d.appeared?.length || !did?.on))) : true));
+  const status = isCommitTarget && d && !targetChanged ? 'noop' : rawStatus;
+  return { status, code: status === 'noop' && rawCode === 'OK' ? 'NO_CHANGE' : rawCode, changed: status === 'ok', targetChanged, ...makeMeta(targetChanged, false, false) };
 }
 
 export class Website extends Mv3Tab {
-  #fixes = []; #site = ''; #slow = ''; #captureThrottle; #cdpTracker; #decodeLuma; #holdAbort = null;
+  #fixes = []; #fixSet = new Set(); #site = ''; #slow = ''; #captureThrottle; #cdpTracker; #decodeLuma; #holdAbort = null; #closed = false;
 
   constructor(id, onEnd, options = {}) {
     super(id);
@@ -102,11 +94,13 @@ export class Website extends Mv3Tab {
   get captureStats() { return this.#captureThrottle.stats; }
   #isGameSurfaceActive() {
     const p = this.controls?.[0];
-    return Boolean(this.#fixes.includes('gamePlay') && (p?.primaryGameRect || p?.gameHud?.length || this.controls?.some((c) => !c.out && (c.kind === 'board' || (c.kind === 'drawing' && c.isCanvas && c.w >= 120 && c.h >= 120)))));
+    return Boolean(this.#fixSet.has('gamePlay') && (p?.primaryGameRect || p?.gameHud?.length || this.controls?.some((c) => !c.out && (c.kind === 'board' || (c.kind === 'drawing' && c.isCanvas && c.w >= 120 && c.h >= 120)))));
   }
 
   async open(fixes) {
+    this.#closed = false;
     this.#fixes = fixes;
+    this.#fixSet = new Set(Array.isArray(fixes) ? fixes : []);
     this.#captureThrottle.reset();
     const tab = await chrome.tabs.get(this.id);
     this.windowId = tab.windowId;
@@ -117,13 +111,11 @@ export class Website extends Mv3Tab {
 
   async look() {
     await this.#loaded();
-    // Chrome takes it away with every new page.
     await chrome.action.setBadgeText({ tabId: this.id, text: 'ON' });
     const { width, height, controls } = await this.#ask('look', this.#fixes);
     this.controls = controls;
     const image = new Image();
     image.src = await this.#captureThrottle.capture(() => chrome.tabs.captureVisibleTab(this.windowId, { format: 'png' }));
-    // Another tab may have come to the front in the meantime. Its picture is nobody's business.
     await this.#check();
     await image.decode();
     const scale = image.width / width;
@@ -223,25 +215,22 @@ export class Website extends Mv3Tab {
     }
   }
 
-  async act(step) {
-    const activeFixes = this.#fixes.length ? this.#fixes : this.onEnd?.fixes;
+  async act(step, sig = step?.signal) {
+    const activeFixes = this.#fixes.length ? this.#fixes : (this.onEnd?.fixes ?? []);
+    const makeAborted = () => {
+      const driverReceipt = buildDriverReceipt('nothing was done: Stopped', { refused: 'nothing was done: Stopped', code: 'ABORTED', error: 'Stopped' }, { status: 'refused', code: 'ABORTED', prose: 'Stopped' });
+      return attachStructuredOutcome({ result: 'Stopped', over: false, status: 'refused', code: 'ABORTED', error: 'Stopped', receipt: driverReceipt, driverReceipt }, activeFixes, { status: 'refused', code: 'ABORTED', prose: 'Stopped' });
+    };
+    if (sig?.aborted || this.#closed) return makeAborted();
     const listedTarget = this.#findControl(step?.on);
     let blocked = step?.do === 'drag' ? guardDragEndpoints(step, this.controls) : '';
-    if (!blocked && (step?.do === 'type' || step?.do === 'dictate') && isPersonalControl(listedTarget)) {
-      blocked = ONLY_A_PERSON_REFUSAL;
-    }
+    if (!blocked && (step?.do === 'type' || step?.do === 'dictate') && (isPersonalControl(listedTarget) || isPanOrMaskedSecret(step?.text))) blocked = ONLY_A_PERSON_REFUSAL;
     if (!blocked && step?.do === 'drag' && typeof this.id?.executeScript === 'function') {
       const rawPts = [...(step.on === undefined ? [step.from] : []), ...(step.toOn === undefined ? [step.to] : [])].filter(Array.isArray);
       for (const pt of rawPts) {
         const hit = await this.id.executeScript(this.id.tabId, (x, y) => ({ type: document.elementFromPoint(x, y)?.type }), pt);
-        if (hit?.type === 'password' || hit?.personal === true || hit?.isPersonal === true) {
-          blocked = ONLY_A_PERSON_REFUSAL;
-          break;
-        }
-        if (hit?.asks === true || hit?.type === 'submit') {
-          blocked = 'nothing was done: cannot drag a button that submits, pays, or deletes; use click so it can be checked';
-          break;
-        }
+        if (hit?.type === 'password' || hit?.personal === true || hit?.isPersonal === true) { blocked = ONLY_A_PERSON_REFUSAL; break; }
+        if (hit?.asks === true || hit?.type === 'submit') { blocked = 'nothing was done: cannot drag a button that submits, pays, or deletes; use click so it can be checked'; break; }
       }
     }
     if (blocked) {
@@ -251,60 +240,88 @@ export class Website extends Mv3Tab {
     const withOutcome = async (prose, didInfo = null) => {
       const detail = await this.#ask('outcome', prose).catch(() => null);
       const driverReceipt = buildDriverReceipt(prose, didInfo, detail);
-      if (!this.#fixes.includes('structuredIO')) return { result: prose, over: false, driverReceipt };
+      if (!this.#fixSet.has('structuredIO')) return { result: prose, over: false, driverReceipt };
       const mergedDetail = {
         ...(detail && typeof detail === 'object' ? detail : {}),
         status: driverReceipt.status, code: driverReceipt.code, changed: driverReceipt.changed,
         formSubmitted: driverReceipt.formSubmitted, submitCancelled: driverReceipt.submitCancelled,
         actedFormCleared: driverReceipt.actedFormCleared, asyncRequestCount: driverReceipt.asyncRequestCount,
-        invalidCount: driverReceipt.invalidCount,
+        invalidCount: driverReceipt.invalidCount, ...(driverReceipt.approvalStale && { approvalStale: true }),
+        ...(driverReceipt.interceptedCommit && { interceptedCommit: true }),
         ...(driverReceipt.notices.length ? { notices: driverReceipt.notices } : {}),
       };
       return attachStructuredOutcome({ result: prose, over: false, driverReceipt }, this.#fixes, mergedDetail);
     };
+    const gameActive = Boolean(step?.__gameActive || this.#isGameSurfaceActive());
+    const confirmedCommit = Boolean(step?.__confirmedCommit || step?.approvedCommit);
+    const activeSet = new Set(Array.isArray(activeFixes) ? activeFixes : []);
+    const interceptCommits = Boolean(activeSet.has('asks') && !confirmedCommit && !gameActive && !listedTarget?.asks);
     const cdpTransport = await this.#resolveCdpTransport();
-    const stepLimit = STEP_LIMIT_MS + clampHoldMs(step?.holdMs);
-    let did = await this.#ask('act', { ...step, until: Date.now() + stepLimit, ...(cdpTransport ? { __cdp: true } : {}) });
-    if (did.refused) return withOutcome(did.refused, did);
-    if (cdpTransport) {
-      const cdpPlan = this.#normalizeCdpPlan(did.cdp, !did.cdpHandled ? step : null);
-      if (cdpPlan) {
-        const cdpRes = await this.#runCdp(cdpTransport, cdpPlan);
-        if (cdpRes?.fallback) {
-          did = await this.#ask('act', { ...step, until: Date.now() + stepLimit });
-          if (did.refused) return withOutcome(did.refused, did);
-        } else if (cdpRes?.refused) {
-          return withOutcome(cdpRes.refused, cdpRes);
+    if (sig?.aborted || this.#closed) return makeAborted();
+    await this.runMainFunc(mainWorldActGuard, 'guard_install', { confirmedCommit, allowCrossOrigin: Boolean(step?.__authorizedCrossOrigin), interceptCommits }).catch(() => null);
+    let mainGuardLive = true;
+    const uninstallGuard = () => (mainGuardLive ? ((mainGuardLive = false), this.runMainFunc(mainWorldActGuard, 'guard_uninstall').catch(() => null)) : Promise.resolve(null));
+    try {
+      const stepLimit = STEP_LIMIT_MS + clampHoldMs(step?.holdMs);
+      const stepArg = { ...step, ...(gameActive && { __gameActive: true }), until: Date.now() + stepLimit };
+      let did = (await this.#ask('act', cdpTransport ? { ...stepArg, __cdp: true } : stepArg, sig)) ?? {};
+      if (did.aborted) { await uninstallGuard(); return makeAborted(); }
+      if (did.refused) { await uninstallGuard(); return withOutcome(did.refused, did); }
+      if (cdpTransport) {
+        const cdpPlan = this.#normalizeCdpPlan(did.cdp, !did.cdpHandled ? step : null);
+        if (cdpPlan) {
+          if (sig?.aborted || this.#closed) { await uninstallGuard(); return makeAborted(); }
+          const cdpRes = await this.#runCdp(cdpTransport, cdpPlan);
+          if (cdpRes?.fallback) {
+            did = (await this.#ask('act', stepArg, sig)) ?? {};
+            if (did.aborted) { await uninstallGuard(); return makeAborted(); }
+            if (did.refused) { await uninstallGuard(); return withOutcome(did.refused, did); }
+          } else if (cdpRes?.refused) { await uninstallGuard(); return withOutcome(cdpRes.refused, cdpRes); }
         }
       }
+      const settled = await this.runMainFunc(mainWorldActGuard, 'guard_settle').catch(() => null);
+      if (settled?.interceptedCommit || did?.interceptedCommit) {
+        await uninstallGuard();
+        return withOutcome('nothing was done: awaiting confirmation', { refused: 'nothing was done: awaiting confirmation', code: 'INTERCEPTED_COMMIT', interceptedCommit: true, dispatchedToPage: false });
+      }
+      if (settled?.blocked) {
+        await uninstallGuard();
+        const msg = `nothing was done: unconfirmed purchase, popup, or external navigation blocked (${settled.blocked})`;
+        return withOutcome(msg, { refused: msg, code: 'REFUSED' });
+      }
+      const cleanDid = {
+        page: did.page, first: did.first ?? '', on: did.on, dy: did.dy ?? 0, isSearch: Boolean(did.isSearch), dispatchedToPage: did.dispatchedToPage !== false,
+        ...(listedTarget?.asks && { isCommitTarget: true }), ...(Array.isArray(did.notices) && did.notices.length && { notices: did.notices }),
+        ...(Number(did.actedFormId) > 0 && { actedFormId: Number(did.actedFormId) }), ...(did.actedFormKey && { actedFormKey: String(did.actedFormKey) }),
+        ...(Number(did.asyncRequestCount) > 0 && { asyncRequestCount: Number(did.asyncRequestCount) }), ...(Number(did.beaconCount) > 0 && { beaconCount: Number(did.beaconCount) }),
+        ...(did.hasExplicitAction && { hasExplicitAction: true, matchingActionRequestCount: Number(did.matchingActionRequestCount) || 0 }),
+        ...(Number(did.asyncHttpErrorCount) > 0 && { asyncHttpErrorCount: Number(did.asyncHttpErrorCount), ...(did.asyncHttpErrorStatus && { asyncHttpErrorStatus: Number(did.asyncHttpErrorStatus) }) }),
+        ...(did.formMethod && { formMethod: did.formMethod }), ...(did.formAction && { formAction: did.formAction }),
+        ...(did.isDialogForm && { isDialogForm: true }), ...(did.submitEventUncancelled && { submitEventUncancelled: true }),
+        ...(did.validationBlockedDefault && { validationBlockedDefault: true }), ...(did.trustedOperationReceipt && { trustedOperationReceipt: true }),
+        ...(did.targetValueBound && { targetValueBound: true }), ...(Array.isArray(did.submittedValues) && did.submittedValues.length && { submittedValues: did.submittedValues }),
+        ...(did.submitAttempted && { submitAttempted: true }), ...(did.formSubmitted && { formSubmitted: true }),
+        ...(did.submitCancelled && { submitCancelled: true }), ...(Number(did.invalidCount) > 0 && { invalidCount: Number(did.invalidCount) }),
+      };
+      await this.#loaded();
+      let said = await this.#ask('result', cleanDid).catch(() => null);
+      if (!(said && (await chrome.tabs.get(this.id)).status === 'complete')) {
+        await this.#loaded();
+        said = await this.#ask('result', cleanDid);
+      }
+      const netSnap = await uninstallGuard();
+      if (netSnap) {
+        if (Number(netSnap.inFlightRequestCount) > 0) cleanDid.inFlightRequestCount = Number(netSnap.inFlightRequestCount);
+        if (Number(netSnap.beaconCount) > 0) cleanDid.beaconCount = Math.max(Number(cleanDid.beaconCount) || 0, Number(netSnap.beaconCount));
+        if (Number(netSnap.httpErrorCount) > 0) {
+          cleanDid.asyncHttpErrorCount = Math.max(Number(cleanDid.asyncHttpErrorCount) || 0, Number(netSnap.httpErrorCount));
+          cleanDid.asyncHttpErrorStatus = Number(cleanDid.asyncHttpErrorStatus || netSnap.lastErrorStatus || 500);
+        }
+      }
+      return withOutcome(cleanDid.first + said, cleanDid);
+    } finally {
+      await uninstallGuard();
     }
-    const cleanDid = {
-      page: did.page, first: did.first ?? '', on: did.on, dy: did.dy ?? 0, isSearch: Boolean(did.isSearch), dispatchedToPage: did.dispatchedToPage !== false,
-      ...(Array.isArray(did.notices) && did.notices.length ? { notices: did.notices } : {}),
-      ...(Number(did.actedFormId) > 0 ? { actedFormId: Number(did.actedFormId) } : {}),
-      ...(Number(did.asyncRequestCount) > 0 ? { asyncRequestCount: Number(did.asyncRequestCount) } : {}),
-      ...(did.hasExplicitAction ? { hasExplicitAction: true, matchingActionRequestCount: Number(did.matchingActionRequestCount) || 0 } : {}),
-      ...(Number(did.asyncHttpErrorCount) > 0 ? { asyncHttpErrorCount: Number(did.asyncHttpErrorCount) } : {}),
-      ...(did.formMethod ? { formMethod: did.formMethod } : {}),
-      ...(did.formAction ? { formAction: did.formAction } : {}),
-      ...(did.isDialogForm ? { isDialogForm: true } : {}),
-      ...(did.submitEventUncancelled ? { submitEventUncancelled: true } : {}),
-      ...(did.validationBlockedDefault ? { validationBlockedDefault: true } : {}),
-      ...(did.trustedOperationReceipt ? { trustedOperationReceipt: true } : {}),
-      ...(did.targetValueBound ? { targetValueBound: true } : {}),
-      ...(Array.isArray(did.submittedValues) && did.submittedValues.length ? { submittedValues: did.submittedValues } : {}),
-      ...(did.submitAttempted ? { submitAttempted: true } : {}),
-      ...(did.formSubmitted ? { formSubmitted: true } : {}),
-      ...(did.submitCancelled ? { submitCancelled: true } : {}),
-      ...(Number(did.invalidCount) > 0 ? { invalidCount: Number(did.invalidCount) } : {}),
-    };
-    await this.#loaded();
-    // The page that was asked may be on its way out. Then the next one knows.
-    const said = await this.#ask('result', cleanDid).catch(() => null);
-    const isThere = said && (await chrome.tabs.get(this.id)).status === 'complete';
-    if (isThere) return withOutcome(cleanDid.first + said, cleanDid);
-    await this.#loaded();
-    return withOutcome(cleanDid.first + (await this.#ask('result', cleanDid)), cleanDid);
   }
 
   async releaseHeldInputs() {
@@ -315,6 +332,7 @@ export class Website extends Mv3Tab {
   }
 
   close() {
+    this.#closed = true;
     this.#captureThrottle.reset();
     this.releaseHeldInputs().catch(() => {});
     this.clearListeners();
@@ -339,48 +357,35 @@ export class Website extends Mv3Tab {
     this.#slow = tab.status === 'complete' ? '' : tab.url;
   }
 
-  async #guardPoint(arg) {
+  async #guardPoint(arg, sig = null) {
     if (!arg || arg.on || !Number.isFinite(arg.x) || !Number.isFinite(arg.y)) return '';
-    const isHoverOnly = arg.do === 'hover';
+    if (sig?.aborted || this.#closed) return '__ABORTED__';
+    const [isHoverOnly, gameActive] = [arg.do !== 'click', Boolean(arg.__gameActive || this.#isGameSurfaceActive())];
     await chrome.scripting.executeScript({ target: { tabId: this.id }, files: ['page_reader.js', 'page_user.js'] });
-    const [{ result } = {}] = await chrome.scripting.executeScript({
-      target: { tabId: this.id },
-      func: (x, y, hoverOnly) => {
-        const v = globalThis.vlive;
-        for (let cur = v?.topAt?.(x, y); cur; cur = v?.parentOf?.(cur)) {
-          if (v.isPersonal?.(cur)) return 'nothing was done: only the person types a password, a code or the number of a card';
-          if (!hoverOnly && v.fits?.(cur, v.USED) && cur.matches?.('button, a[href], [role="button"], input[type="submit"]')) {
-            return 'nothing was done: use the letter of that button from the list so it can be checked';
-          }
-        }
-        return '';
-      },
-      args: [arg.x, arg.y, isHoverOnly],
-    });
+    if (sig?.aborted || this.#closed) return '__ABORTED__';
+    const [{ result } = {}] = await chrome.scripting.executeScript({ target: { tabId: this.id }, func: pointClickGuard, args: [arg.x, arg.y, isHoverOnly, gameActive] });
     return typeof result === 'string' ? result : '';
   }
 
-  async #ask(method, arg = null) {
+  async #ask(method, arg = null, sig = null) {
     await this.#check();
     let timer;
-    const late = new Promise((_, reject) => {
-      timer = setTimeout(reject, MOST_ANSWER_MS, new Error(NO_ANSWER));
-    });
+    const late = new Promise((_, reject) => { timer = setTimeout(reject, MOST_ANSWER_MS, new Error(NO_ANSWER)); });
     const work = async () => {
-      const refused = method === 'act' ? await this.#guardPoint(arg) : '';
-      return refused ? { refused } : this.#answer(method, arg);
+      const refused = method === 'act' ? await this.#guardPoint(arg, sig) : '';
+      if (refused === '__ABORTED__') return { aborted: true };
+      return refused ? { refused } : this.#answer(method, arg, sig);
     };
     return Promise.race([work(), late]).finally(() => clearTimeout(timer));
   }
 
-  async #answer(method, arg = null) {
-    // Every new page needs them again. On the same page they are there already and nothing happens.
+  async #answer(method, arg = null, sig = null) {
     await chrome.scripting.executeScript({ target: { tabId: this.id }, files: ['page_reader.js', 'page_user.js'] });
+    if (method === 'act' && (sig?.aborted || this.#closed)) return { aborted: true };
     return this.runFunc((name, value) => globalThis.vlive[name](value), method, arg);
   }
 }
 
-// The letters of the list, each beside its thing, where the picture is empty.
 export function withMarks(image, controls, scale) {
   const canvas = Object.assign(document.createElement('canvas'), { width: image.width, height: image.height });
   const context = canvas.getContext('2d', { willReadFrequently: true });
@@ -411,7 +416,6 @@ export function withMarks(image, controls, scale) {
 
 const clamp = (value, most) => Math.round(Math.min(Math.max(value, 0), most));
 
-// Single-readback in-memory contrast score (replaces up to 560 per-box GPU `getImageData` flushes per screenshot).
 function inkAt(frame, stride, [px, py, pw, ph]) {
   if (!frame?.length || stride <= 0 || pw <= 0 || ph <= 0) return 0;
   const rows = Math.floor(frame.length / stride);
@@ -429,7 +433,6 @@ function inkAt(frame, stride, [px, py, pw, ph]) {
   return total ? 1 - maxCount / total : 0;
 }
 
-// How much of a place lies on another one.
 function shared([x, y, w, h], [left, top, width, height]) {
   const across = Math.min(x + w, left + width) - Math.max(x, left);
   const down = Math.min(y + h, top + height) - Math.max(y, top);

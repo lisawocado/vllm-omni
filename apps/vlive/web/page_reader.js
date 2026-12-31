@@ -50,6 +50,8 @@ globalThis.vlive ??= (() => {
   let isFullText = false;
   let isPoint = false;
   let isGamePlayEnabled = false;
+  let lastLookFixes = [];
+  let currentOverlay = undefined;
 
   // Per-scan WeakMap caches avoid O(N^2) layout/style reflows on large pages and clear at `endScan()` so live queries stay fresh.
   let caches = null;
@@ -71,7 +73,6 @@ globalThis.vlive ??= (() => {
   const ZERO_DIGIT_BASES = [0x0030, 0x0660, 0x06f0, 0x0966, 0x09e6, 0x0e50, 0xff10];
   const CHOICE_BOX_KINDS = new Set(['checkbox', 'radio']);
   const SELECT_KINDS = new Set(['dropdown', 'list']);
-  const EXTRA_FIELD_KINDS = new Set(['dropdown', 'list', 'checkbox', 'radio', 'slider']);
   const SUBMIT_INPUT_TYPES = new Set(['submit', 'image']);
   const SILENT_KINDS = new Set(['text', 'picture']);
   const HTTP_PROTOCOLS = new Set(['http:', 'https:']);
@@ -84,10 +85,7 @@ globalThis.vlive ??= (() => {
     'grab', 'grabbing', 'crosshair', 'move', 'all-scroll', 'zoom-in', 'zoom-out',
     '-webkit-grab', '-webkit-grabbing', '-webkit-zoom-in', '-webkit-zoom-out',
   ]);
-  const ARIA_CURRENT_ACTIVE = new Set(['true', 'page', 'step', 'location', 'date', 'time']);
-  const ACTIVE_STATE_TOKENS = new Set(['selected', 'active', 'marked', 'checked', 'current', 'chosen', 'highlighted', 'on']);
-  const ACTIVE_SUFFIX_TOKENS = new Set(['selected', 'active', 'marked', 'checked', 'chosen', 'highlighted']);
-  const NEGATED_STATE_PREFIXES = new Set(['not', 'non', 'un', 'never', 'de', 'in']);
+  const STATE_CLASS_TOKENS = new Set(['selected', 'checked', 'open', 'on']);
 
   const isAsciiAlpha = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
   const isAsciiDigit = (c) => c >= '0' && c <= '9';
@@ -113,16 +111,11 @@ globalThis.vlive ??= (() => {
     }
     return -1;
   }
-  const isUnicodeNumberExtra = (cp) =>
-    cp === 0x00b2 || cp === 0x00b3 || cp === 0x00b9 || (cp >= 0x00bc && cp <= 0x00be) || (cp >= 0x2070 && cp <= 0x2079) || (cp >= 0x2080 && cp <= 0x2089) || (cp >= 0x2150 && cp <= 0x218f);
-  const isModifierSymbolExcluded = (cp) =>
-    (cp >= 0x02c2 && cp <= 0x02c5) || (cp >= 0x02d2 && cp <= 0x02df) || (cp >= 0x02e5 && cp <= 0x02ef);
+  const hasNormalizedAlnum = (ch) => [...String(ch ?? '').normalize('NFKD')].some(isAsciiAlnum);
 
   function isSingleCharWordLike(ch) {
     if (!ch || ch === '_') return false;
-    const cp = ch.codePointAt(0) ?? 0;
-    if (isModifierSymbolExcluded(cp)) return false;
-    if (isUnicodeNumberExtra(cp)) return true;
+    if (hasNormalizedAlnum(ch)) return true;
     for (const sub of WORD_SEG.segment(ch)) {
       if (sub.isWordLike) return true;
     }
@@ -133,8 +126,7 @@ globalThis.vlive ??= (() => {
     const s = String(text ?? '');
     if (!s) return false;
     for (let i = 0; i < s.length; i += 1) {
-      if (isAsciiAlnum(s[i])) return true;
-      if (isUnicodeNumberExtra(s.codePointAt(i) ?? 0)) return true;
+      if (isAsciiAlnum(s[i]) || hasNormalizedAlnum(s[i])) return true;
     }
     for (const seg of WORD_SEG.segment(s)) {
       if (!seg.isWordLike || seg.segment === '_') continue;
@@ -154,8 +146,7 @@ globalThis.vlive ??= (() => {
     for (const seg of WORD_SEG.segment(s)) {
       if (!seg.isWordLike || seg.segment === '_') continue;
       for (const ch of seg.segment) {
-        const cp = ch.codePointAt(0) ?? 0;
-        if (digitValueOf(ch) < 0 && !isUnicodeNumberExtra(cp) && isSingleCharWordLike(ch)) return true;
+        if (digitValueOf(ch) < 0 && ![...ch.normalize('NFKD')].some(isAsciiDigit) && isSingleCharWordLike(ch)) return true;
       }
     }
     return false;
@@ -223,8 +214,8 @@ globalThis.vlive ??= (() => {
   }
   const cut = (text, most) => (text.length > most ? `${text.slice(0, most).trimEnd()}…` : text);
   const nth = (n) => `${n}${n % 100 > 10 && n % 100 < 14 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th')}`;
-  const hasFieldKind = (kind) => typeof kind === 'string' && kind.includes('field');
-  const isField = (kind) => hasFieldKind(kind) || EXTRA_FIELD_KINDS.has(kind);
+  const hasFieldKind = (kind) => typeof kind === 'string' && kind.split(' ').at(-1) === 'field';
+  const isField = (kind) => hasFieldKind(kind) || SELECT_KINDS.has(kind) || CHOICE_BOX_KINDS.has(kind) || kind === 'slider';
   const isClear = (css) => {
     if (!css || css === 'transparent') return true;
     if (!css.startsWith('rgba(') || !css.endsWith(')')) return false;
@@ -279,32 +270,27 @@ globalThis.vlive ??= (() => {
       const list = el?.classList ? [...el.classList] : splitWhitespace(el?.getAttribute?.('class') ?? el?.className?.baseVal ?? el?.className ?? '');
       return list.some((raw) => {
         const lower = raw.toLowerCase();
-        if (ACTIVE_STATE_TOKENS.has(lower) || (lower.startsWith('is') && ACTIVE_STATE_TOKENS.has(lower.slice(2)))) return true;
+        if (STATE_CLASS_TOKENS.has(lower)) return true;
         const parts = lower.split('-').flatMap((p) => p.split('_')).filter(Boolean);
-        if (parts.length < 2) return false;
-        if (parts.length === 2 && parts[0] === 'is' && ACTIVE_STATE_TOKENS.has(parts[1])) return true;
-        return ACTIVE_SUFFIX_TOKENS.has(parts.at(-1)) && !parts.slice(0, -1).some((p) => NEGATED_STATE_PREFIXES.has(p));
+        return parts.length === 2 && parts[0] === 'is' && STATE_CLASS_TOKENS.has(parts[1]);
       });
     },
-    isMarked: (el) =>
-      Boolean(
-        el &&
-          (el.ariaSelected === 'true' ||
-            el.getAttribute?.('aria-selected') === 'true' ||
-            el.ariaPressed === 'true' ||
-            el.getAttribute?.('aria-pressed') === 'true' ||
-            ARIA_CURRENT_ACTIVE.has(String(el.ariaCurrent ?? el.getAttribute?.('aria-current') ?? '').toLowerCase()) ||
-            el.checked === true ||
-            el.selected === true ||
-            ROLE_AND_STATE_READERS.isChosenClass(el)),
-      ),
+    isMarked: (el) => {
+      if (!el) return false;
+      const ariaCur = String(el.ariaCurrent ?? el.getAttribute?.('aria-current') ?? '').trim().toLowerCase();
+      return Boolean(
+        el.ariaSelected === 'true' ||
+        el.getAttribute?.('aria-selected') === 'true' ||
+        el.ariaPressed === 'true' ||
+        el.getAttribute?.('aria-pressed') === 'true' ||
+        (ariaCur && ariaCur !== 'false') ||
+        el.checked === true ||
+        el.selected === true ||
+        ROLE_AND_STATE_READERS.isChosenClass(el),
+      );
+    },
   };
 
-  const isSign = (element) => {
-    if (element.childElementCount !== 0) return false;
-    const family = String(styleOf(element).fontFamily ?? '').toLowerCase();
-    return family.includes('icon') || family.includes('symbol');
-  };
   const wordsInside = (node) => {
     if (node.nodeType === Node.TEXT_NODE) return node.data;
     if (node.tagName === 'STYLE' || node.tagName === 'SCRIPT') return '';
@@ -316,7 +302,6 @@ globalThis.vlive ??= (() => {
     memo('words', element, (el) => {
       let text = el.innerText ?? el.textContent;
       if (!clean(text) && isComponent(el)) text = wordsInside(el);
-      for (const inner of el.querySelectorAll('i, span')) if (isSign(inner)) text = text.replace(inner.innerText || '\0', ' ');
       return clean(text);
     });
   const wordsAround = (element, inner) => clean([...childNodes.call(element)].map((node) => (contains.call(node, inner) ? '' : node.textContent)).join(' '));
@@ -348,76 +333,73 @@ globalThis.vlive ??= (() => {
 
   // Passwords, payment cards, one-time codes, and verification widgets detected structurally via W3C HTML/Autofill/CSS/DOM attributes.
   const passwords = new WeakSet();
-  function tokenizeWordsLower(raw) {
-    const s = String(raw ?? '').toLowerCase();
-    if (!s) return [];
-    const out = [];
-    for (const part of s.split('-')) {
-      for (const piece of part.split("'")) {
-        for (const sub of piece.split('’')) {
-          for (const seg of WORD_SEG.segment(sub)) {
-            if (seg.isWordLike && seg.segment !== '_') out.push(seg.segment);
-          }
-        }
-      }
-    }
-    return out;
-  }
-
   const NON_PERSONAL_INPUTS = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'range', 'color', 'file']);
   const NON_PERSONAL_TAGS = new Set(['BUTTON', 'SELECT', 'A', 'SUMMARY', 'OPTION']);
   const SENSITIVE_AUTOCOMPLETE = new Set(['current-password', 'new-password', 'one-time-code']);
-  const SENSITIVE_FIELD_TOKENS = new Set([
-    'password', 'passwd', 'pwd', 'passcode', 'pin', 'otp', 'totp',
-    'cvc', 'cvv', 'csc', 'iban', 'ssn', 'ccnum', 'cardnumber', 'cardnum',
-    'captcha', 'recaptcha', 'hcaptcha', 'turnstile',
-  ]);
-  const SENSITIVE_SUBSTRINGS = [
-    'passw', 'passcode', 'one-time-code', 'captcha', 'kartennummer',
-    'sicherheitscode', 'bestätigungscode', 'einmalcode', 'contraseña', 'mot de passe',
-    '卡号', '卡號', 'カード番号', '카드번호', '카드 번호',
-    '验证码', '驗證碼', '安全码', '安全碼',
-    '認証コード', '確認コード', 'セキュリティコード',
-    '인증번호', '인증 번호', '인증코드', '인증 코드', '보안코드', '보안 코드',
-    '密码', '密碼', 'パスワード', '비밀번호',
-  ];
-  const CARD_SUBTOKENS = new Set(['number', 'num', 'no', 'csc', 'exp', 'name']);
-  const SENT_CODE_STARTERS = new Set(['we', 'that', 'you', 'have', 'just', 'sent', 'texted', 'emailed']);
-  const SENT_CODE_VERBS = new Set(['sent', 'texted', 'emailed']);
-  const FR_CODE_KINDS = new Set(['sécurité', 'securite', 'vérification', 'verification', 'confirmation']);
-  const ES_CODE_KINDS = new Set(['seguridad', 'verificación', 'verificacion', 'confirmación', 'confirmacion']);
-  function hasSensitiveFieldTokens(raw) {
-    if (!raw) return false;
-    const low = String(raw).toLowerCase();
-    if (SENSITIVE_SUBSTRINGS.some((sub) => low.includes(sub))) return true;
-    const idToks = splitIdentifierTokens(raw);
-    for (let i = 0; i < idToks.length; i += 1) {
-      if (SENSITIVE_FIELD_TOKENS.has(idToks[i])) return true;
-      if ((idToks[i] === 'cc' || idToks[i] === 'card') && (CARD_SUBTOKENS.has(idToks[i + 1] ?? '') || (idToks[i + 1] ?? '').startsWith('num'))) return true;
-      if (idToks[i] === 'security' && (idToks[i + 1] === 'code' || idToks[i + 1] === 'number')) return true;
-      if (idToks[i] === 'one' && idToks[i + 1] === 'time' && idToks[i + 2] === 'code') return true;
-    }
-    const toks = tokenizeWordsLower(low);
-    for (let i = 0; i < toks.length; i += 1) {
-      const [w, n1, n2, n3] = [toks[i], toks[i + 1] ?? '', toks[i + 2] ?? '', toks[i + 3] ?? ''];
-      if (SENSITIVE_FIELD_TOKENS.has(w)) return true;
-      if ((w === 'cc' || w === 'card') && (CARD_SUBTOKENS.has(n1) || n1.startsWith('num'))) return true;
-      if ((w === 'credit' || w === 'debit') && n1 === 'card') return true;
-      if (w === 'security' && (n1 === 'code' || n1 === 'number')) return true;
-      if ((w === 'verification' || w === 'authentication' || w === 'digit') && n1 === 'code') return true;
-      if (w === 'one' && n1 === 'time' && n2 === 'code') return true;
-      if (w === 'characters' && ((n1 === 'you' && n2 === 'see') || n1 === 'seen' || n1 === 'shown' || (n1 === 'in' && n2 === 'the'))) return true;
-      if (w === 'code' && SENT_CODE_STARTERS.has(n1) && toks.slice(i + 1, i + 6).some((t) => SENT_CODE_VERBS.has(t))) return true;
-      if ((w === 'numéro' || w === 'numero') && n1 === 'de' && (n2 === 'carte' || (n2 === 'la' && n3 === 'carte'))) return true;
-      if ((w === 'número' || w === 'numero') && n1 === 'de' && (n2 === 'tarjeta' || (n2 === 'la' && n3 === 'tarjeta'))) return true;
-      if (w === 'code' && n1 === 'de' && FR_CODE_KINDS.has(n2)) return true;
-      if ((w === 'código' || w === 'codigo') && n1 === 'de' && ES_CODE_KINDS.has(n2)) return true;
-    }
-    return false;
+  const MASK_BULLETS = new Set(['•', '●', '⚫', '∗', '✱']);
+  const CARD_MAX_LENS = new Set([15, 16, 17, 18, 19, 22, 23]);
+
+  function fnvSig(raw) {
+    const s = String(raw ?? '');
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i += 1) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+    return `${s.length}:${(h >>> 0).toString(16)}`;
   }
+
+  function isPanOrMaskedSecret(raw) {
+    const s = String(raw ?? '').trim();
+    if (s.length < 4) return false;
+    let bullets = 0;
+    for (const ch of s) {
+      if (MASK_BULLETS.has(ch)) {
+        bullets += 1;
+        if (bullets >= 4) return true;
+      }
+    }
+    const starIdx = s.lastIndexOf('****');
+    if (starIdx !== -1) {
+      let [tailDigits, okTail] = [0, true];
+      for (let i = starIdx + 4; i < s.length; i += 1) {
+        const ch = s[i];
+        if (ch >= '0' && ch <= '9') tailDigits += 1;
+        else if (ch !== ' ' && ch !== '-') { okTail = false; break; }
+      }
+      if (okTail && tailDigits >= 2 && tailDigits <= 4) return true;
+    }
+    let digits = '';
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (ch >= '0' && ch <= '9') digits += ch;
+      else if (ch !== ' ' && ch !== '-') return false;
+    }
+    if (digits.length < 13 || digits.length > 19 || [...digits].every((d) => d === digits[0])) return false;
+    let [sum, doubleIt] = [0, false];
+    for (let i = digits.length - 1; i >= 0; i -= 1) {
+      let d = digits.charCodeAt(i) - 48;
+      if (doubleIt) {
+        d *= 2;
+        if (d > 9) d -= 9;
+      }
+      sum += d;
+      doubleIt = !doubleIt;
+    }
+    return sum % 10 === 0;
+  }
+
+  function resolveLabelControl(labelEl) {
+    if (!labelEl || labelEl.tagName !== 'LABEL') return null;
+    if (labelEl.control) return labelEl.control;
+    const htmlFor = labelEl.htmlFor || (Element.prototype.getAttribute ? Element.prototype.getAttribute.call(labelEl, 'for') : labelEl.getAttribute?.('for'));
+    if (!htmlFor) return null;
+    return labelEl.getRootNode?.()?.getElementById?.(htmlFor) ?? document.getElementById?.(htmlFor) ?? null;
+  }
+
   function isPersonal(element) {
     if (!element) return false;
-    if (element.tagName === 'LABEL') return element.control ? isPersonal(element.control) : false;
+    if (element.tagName === 'LABEL') {
+      const ctl = resolveLabelControl(element);
+      return ctl ? isPersonal(ctl) : false;
+    }
     const rawAttr = (k) => (element.nodeType === 1 && Element.prototype.getAttribute ? Element.prototype.getAttribute.call(element, k) : element.getAttribute?.(k));
     const elType = String(rawAttr('type') ?? element.type ?? '').toLowerCase();
     if (elType === 'password') passwords.add(element);
@@ -425,20 +407,45 @@ globalThis.vlive ??= (() => {
       return false;
     }
     if (passwords.has(element)) return true;
-    const textSec = styleOf(element)?.webkitTextSecurity;
+    const st = styleOf(element);
+    const textSec = st?.webkitTextSecurity || st?.getPropertyValue?.('-webkit-text-security') || '';
     if (textSec && textSec !== 'none') return true;
     const acRaw = String(rawAttr('autocomplete') ?? '');
     for (const tok of splitWhitespace(acRaw.toLowerCase())) {
       if (SENSITIVE_AUTOCOMPLETE.has(tok) || tok.startsWith('cc-') || tok.startsWith('transaction-')) return true;
     }
-    const idVal = rawAttr('id') ?? (typeof element.id === 'string' ? element.id : '');
-    const nameVal = rawAttr('name') ?? (typeof element.name === 'string' ? element.name : '');
-    if (hasSensitiveFieldTokens(acRaw) || hasSensitiveFieldTokens(idVal) || hasSensitiveFieldTokens(nameVal)) return true;
-    return hasSensitiveFieldTokens(nameOf(element, 'text field'));
+    const curVal = element.value ?? '';
+    const phVal = rawAttr('placeholder') ?? element.placeholder ?? '';
+    if (isPanOrMaskedSecret(curVal) || isPanOrMaskedSecret(phVal)) {
+      passwords.add(element);
+      return true;
+    }
+    if (elType !== 'number' && elType !== 'search') {
+      const inputMode = String(rawAttr('inputmode') ?? element.inputMode ?? '').trim().toLowerCase();
+      const rawMax = rawAttr('maxlength');
+      const maxLen = rawMax !== null && rawMax !== undefined && rawMax !== '' ? Number(rawMax) : Number(element.maxLength);
+      if (Number.isFinite(maxLen) && maxLen > 0) {
+        if ((inputMode === 'numeric' || inputMode === 'decimal' || elType === 'tel') && CARD_MAX_LENS.has(maxLen)) return true;
+        if (maxLen === 1) {
+          const scope = ('form' in element && element.form) || closestOf(element, 'form') || parentOf(parentOf(element)) || parentOf(element);
+          let singleBoxes = 0;
+          for (const inp of scope?.querySelectorAll?.('input') ?? []) {
+            const m = Element.prototype.getAttribute ? Element.prototype.getAttribute.call(inp, 'maxlength') : inp.getAttribute?.('maxlength');
+            if (Number(m ?? inp.maxLength) === 1) {
+              singleBoxes += 1;
+              if (singleBoxes >= 4) return true;
+            }
+          }
+        }
+        if (maxLen >= 4 && maxLen <= 8 && (inputMode === 'numeric' || elType === 'tel')) return true;
+      }
+    }
+    return false;
   }
 
   const isEditor = (element) => element.isContentEditable && !element.parentElement?.isContentEditable;
   function kindOf(element) {
+    if (element.tagName === 'SELECT') return element.multiple || getAttrSafe(element, 'multiple') !== null || element.type === 'select-multiple' ? 'list' : 'dropdown';
     if (fits(element, 'input:not([type=checkbox][role=button]), select, textarea')) return ROLE_AND_STATE_READERS.types[element.type] ?? 'text field';
     if (isEditor(element)) return 'text field';
     return ROLE_AND_STATE_READERS.roles[element.getAttribute('role')] ?? ROLE_AND_STATE_READERS.tags[element.tagName] ?? 'item';
@@ -544,10 +551,11 @@ globalThis.vlive ??= (() => {
   function read() {
     const things = [];
     const areas = [];
-    const add = (element, kind, name, spot, more) => {
+    const add = (element, kind, name, spot, more, rawVal = '') => {
       const clipped = cut(name, MOST_NAME);
       const full = isFullText && kind === 'text' && name.length > MOST_NAME ? name.slice(0, MOST_FULL) : undefined;
-      things.push({ element, kind, name: clipped, ...(full && { full }), value: '', now: '', of: '', place: '', hot: false, ...spot, ...more });
+      const textSig = !isPersonal(element) && name.length + rawVal.length > MOST_NAME ? fnvSig(`${name}\u001f${rawVal}`) : undefined;
+      things.push({ element, kind, name: clipped, ...(full && { full }), ...(textSig && { textSig }), value: '', now: '', of: '', place: '', hot: false, ...spot, ...more });
     };
     const visit = (element, owner, isTold) => {
       const { display } = styleOf(element);
@@ -556,9 +564,13 @@ globalThis.vlive ??= (() => {
       if (isUsed(element, owner) && !(owner && wordsOf(owner) === wordsOf(element))) {
         const [kind, spot] = [kindOf(element), placeOf(shownBy(element))];
         if (spot) {
+          const rawName = nameOf(element, kind);
+          const rawVal = isField(kind) && !CHOICE_BOX_KINDS.has(kind) && element.tagName !== 'SELECT' && !isPersonal(element)
+            ? clean(element.value ?? element.innerText ?? '')
+            : '';
           const value = valueOf(element, kind);
           const opens = (element.ariaHasPopup && element.ariaHasPopup !== 'false') || (fits(element, '[role=combobox]') && !isField(kind));
-          add(element, kind, nameOf(element, kind), spot, { hot: true, value, now: stateOf(element, kind, value), opens: Boolean(opens), lines: element.tagName === 'TEXTAREA', isFocused: element === focused(), leaves: isLeaving(element) });
+          add(element, kind, rawName, spot, { hot: true, value, now: stateOf(element, kind, value), opens: Boolean(opens), lines: element.tagName === 'TEXTAREA', isFocused: element === focused(), leaves: isLeaving(element) }, rawVal);
         }
         if (isField(kind)) return;
         owner = element;
@@ -649,7 +661,7 @@ globalThis.vlive ??= (() => {
   function colourOf(element) {
     for (const one of [element, ...childrenOf(element)].slice(0, 4)) {
       const { backgroundColor, fill } = styleOf(one);
-      if (typeof SVGElement !== 'undefined' && one instanceof SVGElement && fits(one, 'rect, circle, ellipse, path, polygon') && fill && !fill.startsWith('none') && !fill.includes('url')) return fill;
+      if (typeof SVGElement !== 'undefined' && one instanceof SVGElement && fits(one, 'rect, circle, ellipse, path, polygon') && fill && fill !== 'none' && !fill.startsWith('url(')) return fill;
       if (!isClear(backgroundColor)) return backgroundColor;
     }
     return '';
@@ -681,14 +693,18 @@ globalThis.vlive ??= (() => {
     }
     return false;
   }
-  const WEEKDAY_LOCALES = ['en', 'de', 'fr', 'es', 'it', 'pt', 'nl', 'ru', 'ja', 'ko', 'zh', 'ar', 'hi', 'th'];
   let weekdayHeaderSet = null;
   function getWeekdayHeaders() {
     if (weekdayHeaderSet) return weekdayHeaderSet;
     weekdayHeaderSet = new Set();
-    const locales = [...new Set([...(globalThis.navigator?.languages ?? []), ...WEEKDAY_LOCALES])];
+    const cands = [...(globalThis.navigator?.languages ?? [])];
+    for (let a = 97; a <= 122; a += 1) {
+      for (let b = 97; b <= 122; b += 1) cands.push(String.fromCharCode(a, b));
+    }
+    let locales = [];
+    try { locales = Intl.DateTimeFormat.supportedLocalesOf(cands, { localeMatcher: 'lookup' }); } catch { locales = globalThis.navigator?.languages ?? []; }
     const refDays = Array.from({ length: 7 }, (_, i) => new Date(Date.UTC(2024, 0, 1 + i)));
-    for (const loc of locales) {
+    for (const loc of new Set(locales)) {
       for (const weekday of ['narrow', 'short', 'long']) {
         try {
           const fmt = new Intl.DateTimeFormat(loc, { weekday, timeZone: 'UTC' });
@@ -793,49 +809,20 @@ globalThis.vlive ??= (() => {
     return { rows, lefts, count: cells.length };
   }
 
-  const GAME_BOARD_TOKENS = new Set([
-    'game', 'board', 'grid', 'puzzle', 'mines', 'mine', 'minesweeper', 'wordle', 'sudoku',
-    'chess', 'checkers', 'solitaire', 'tile', 'tiles', 'arena', 'tictactoe', 'gobang', 'othello',
-  ]);
-  const EXITING_TILE_TOKENS = new Set(['exiting', 'removing', 'removed', 'ghost', 'hidden', 'fade-out', 'tile-merged-old']);
-  const HUD_CUE_TOKENS = new Set([
-    'score', 'best', 'high', 'highscore', 'level', 'lvl', 'lives', 'life', 'hp', 'health', 'turn', 'move', 'moves',
-    'row', 'wave', 'round', 'flags', 'mines', 'streak', 'combo', 'coins', 'gold', 'stage',
-  ]);
-  const HUD_PHRASES = ['game over', 'you win', 'you won', 'victory', 'paused', '分数', '得分', '最高', '关卡', '生命'];
-  const HUD_SENSITIVE_TOKENS = new Set([
-    'password', 'passcode', 'pin', 'cvv', 'cvc', 'otp', 'secret', 'token', 'apikey', 'card', 'ssn', 'iban',
-    '密码', '口令', '验证码', 'パスワード', '暗証番号', '비밀번호', 'contraseña', 'clave',
-  ]);
-
-  function splitIdentTokens(str) {
-    const s = String(str ?? '').toLowerCase();
-    const out = [];
-    let cur = '';
-    for (const ch of s) {
-      if (isAsciiAlnum(ch)) cur += ch;
-      else if (cur) { out.push(cur); cur = ''; }
-    }
-    if (cur) out.push(cur);
-    return out;
-  }
-
   function hasGameBoardCue(el) {
     for (let cur = el, depth = 0; cur && cur !== document.body && depth < 3; cur = parentOf(cur), depth += 1) {
-      const attrs = [cur.id, typeof cur.className === 'string' ? cur.className : '', cur.getAttribute?.('aria-label'), cur.getAttribute?.('data-testid')];
-      if (attrs.some((v) => v && splitIdentTokens(v).some((t) => GAME_BOARD_TOKENS.has(t)))) return true;
+      const role = String(cur.getAttribute?.('role') ?? '').toLowerCase();
+      if (role === 'grid' || role === 'region' || role === 'application') return true;
     }
     return false;
   }
 
   function isExitingOverlayNode(el, stopAt) {
     for (let cur = el; cur && cur !== stopAt && cur !== document.body; cur = parentOf(cur)) {
-      if (!isShown(cur) || cur.getAttribute?.('aria-hidden') === 'true') return true;
+      if (!isShown(cur) || cur.hidden || cur.getAttribute?.('aria-hidden') === 'true') return true;
       const st = styleOf(cur);
       const op = st.opacity === '' ? 1 : Number(st.opacity);
-      if (st.display === 'none' || st.visibility === 'hidden' || (Number.isFinite(op) && op <= 0.02)) return true;
-      const cls = typeof cur.className === 'string' ? cur.className : '';
-      if (cls && splitIdentTokens(cls).some((t) => EXITING_TILE_TOKENS.has(t))) return true;
+      if (st.display === 'none' || st.visibility === 'hidden' || (Number.isFinite(op) && op <= 0.05)) return true;
     }
     return false;
   }
@@ -1440,14 +1427,13 @@ globalThis.vlive ??= (() => {
   let isDragZoomEnabled = false;
   let isStructuredIOEnabled = false;
   const OUTCOME_NOTICE_SELECTOR = '[role=status], [role=alert], [aria-live], dialog[open], output';
-  const OUTCOME_ERR_TOKENS = new Set(['error', 'invalid', 'failed', 'failure', 'denied', 'rejected', 'pudo', 'fallo', 'erreur', 'echec', 'fehler']);
-  const OUTCOME_ERR_CJK = ['失败', '未送达', '未能', '不能', '错误', 'エラー', 'できません', '실패'];
+  const ASYNC_INITIATOR_TYPES = new Set(['fetch', 'xmlhttprequest', 'beacon', 'ping']);
   function countAsyncResources() {
     const entries = typeof performance?.getEntriesByType === 'function' ? performance.getEntriesByType('resource') : [];
     let count = 0;
     for (const e of entries ?? []) {
       const t = String(e?.initiatorType ?? '').toLowerCase();
-      if ((t === 'fetch' || t === 'xmlhttprequest') && !(Number(e?.responseStatus) >= 400)) count += 1;
+      if (ASYNC_INITIATOR_TYPES.has(t) && !(Number(e?.responseStatus) >= 400)) count += 1;
     }
     return count;
   }
@@ -1458,11 +1444,7 @@ globalThis.vlive ??= (() => {
     const role = rawRole || (el.tagName === 'DIALOG' ? 'dialog' : el.tagName === 'OUTPUT' ? 'status' : 'live');
     const scope = closestOf(el, 'form') ? 'form' : closestOf(el, 'dialog, [role=dialog]') ? 'dialog' : 'page';
     const inActedForm = Boolean(actedForm && (el === actedForm || holds(actedForm, el)));
-    const toks = splitIdentifierTokens(text);
-    const hasErr =
-      role === 'alert' ||
-      toks.some((t) => OUTCOME_ERR_TOKENS.has(t)) ||
-      OUTCOME_ERR_CJK.some((c) => text.includes(c));
+    const hasErr = role === 'alert' || String(getAttrSafe(el, 'aria-invalid') ?? '').toLowerCase() === 'true';
     const kind = hasErr ? 'error' : 'info';
     return { scope, role, kind, text, inActedForm, timing: 'during_act', observedAt: now };
   }
@@ -1474,10 +1456,9 @@ globalThis.vlive ??= (() => {
       .map((f) => clean(f.value ?? ''))
       .filter(Boolean);
   }
-  const CHOSEN_CLASS_TOKENS = new Set(['on', 'selected', 'active', 'marked', 'checked', 'current', 'chosen', 'highlighted', 'picked', 'saved', 'open', 'expanded', 'enabled']);
-  const TRANSIENT_CLASS_TOKENS = new Set(['hover', 'hovered', 'focus', 'focused', 'focus-visible', 'focus-within', 'pressing', 'pressed', 'ripple']);
-  const CHOSEN_CLASS_SUFFIXES = ['-on', '-selected', '-active', '-checked', '-marked', '_on', '_selected', '_active', '_checked', '_marked'];
-  const VISUAL_STATE_ATTRS = ['data-state', 'data-selected', 'data-active', 'data-checked', 'data-marked'];
+  const TRANSIENT_CLASS_TOKENS = new Set(['hover', 'focus', 'focus-visible', 'focus-within']);
+  const VISUAL_STATE_ATTRS = ['data-state', 'data-selected', 'data-checked'];
+  const isVisualTrueVal = (v) => v === 'true' || v === '1' || STATE_CLASS_TOKENS.has(v);
   const UNSET_PSEUDO_CONTENT = new Set(['', 'none', 'normal', '""', "''"]);
   let visualBeforeByEl = new Map();
   let visualObserver = null;
@@ -1505,10 +1486,10 @@ globalThis.vlive ??= (() => {
   }
   function isVisualChosen(tokens, dataSig, pseudo) {
     if (pseudo) return true;
-    if (tokens.some((tok) => CHOSEN_CLASS_TOKENS.has(tok) || CHOSEN_CLASS_SUFFIXES.some((suf) => tok.endsWith(suf)))) return true;
+    if (tokens.some((tok) => STATE_CLASS_TOKENS.has(tok) || STATE_CLASS_TOKENS.has(tok.split('-').at(-1)) || STATE_CLASS_TOKENS.has(tok.split('_').at(-1)))) return true;
     for (const part of dataSig.split(';')) {
       const val = part.slice(part.indexOf('=') + 1);
-      if (['true', '1', 'on', 'yes', 'selected', 'active', 'checked', 'marked', 'open'].includes(val)) return true;
+      if (isVisualTrueVal(val)) return true;
     }
     return false;
   }
@@ -1592,7 +1573,7 @@ globalThis.vlive ??= (() => {
       if (cur.sig === prev.sig) continue;
       const dsLabel = el.dataset
         ? Object.entries(el.dataset)
-            .filter(([k, v]) => v && !k.toLowerCase().startsWith('vlive') && !['state', 'selected', 'active', 'checked', 'marked'].includes(k.toLowerCase()) && !['true', 'false', '1', '0', 'on', 'off'].includes(String(v).toLowerCase()))
+            .filter(([k, v]) => v && !STATE_CLASS_TOKENS.has(k.toLowerCase()) && !isVisualTrueVal(String(v).toLowerCase()) && String(v).toLowerCase() !== 'false' && String(v) !== '0')
             .map(([, v]) => clean(String(v)))
             .filter(Boolean)
             .join(' ')
@@ -1663,6 +1644,7 @@ globalThis.vlive ??= (() => {
       ...(lastStepMeta.nonFragmentUrlChanged ? { nonFragmentUrlChanged: true } : {}),
       ...(lastStepMeta.trustedOperationReceipt ? { trustedOperationReceipt: true } : {}),
       ...(lastStepMeta.targetValueBound ? { targetValueBound: true } : {}),
+      ...(lastStepMeta.httpStatus >= 400 ? { httpStatus: lastStepMeta.httpStatus } : {}),
       prose,
     };
   }
@@ -1672,9 +1654,9 @@ globalThis.vlive ??= (() => {
     if (!wanted) return false;
     const rawVal = String(mine.value ?? '');
     if (mine.kind === 'dropdown' || mine.kind === 'list') {
-      const semi = rawVal.indexOf('; options:');
-      const head = semi >= 0 ? rawVal.slice(0, semi) : rawVal;
-      const chosen = head.startsWith('chosen: ') ? head.slice(8) : head;
+      const head = rawVal.split('; ')[0] ?? '';
+      const colon = head.indexOf(': ');
+      const chosen = colon >= 0 ? head.slice(colon + 2) : head;
       return chosen.trim().toLowerCase() === wanted;
     }
     if (rawVal.trim().toLowerCase() === wanted) return true;
@@ -1772,9 +1754,10 @@ globalThis.vlive ??= (() => {
     const rawLook = v.look;
     v.look = (fixes = []) => {
       const list = Array.isArray(fixes) ? fixes : Object.keys(fixes || {}).filter((k) => fixes[k]);
-      isDragZoomEnabled = list.includes('dragZoom');
-      isStructuredIOEnabled = list.includes('structuredIO');
-      isGamePlayEnabled = list.includes('gamePlay');
+      const fixSet = new Set(list);
+      isDragZoomEnabled = fixSet.has('dragZoom');
+      isStructuredIOEnabled = fixSet.has('structuredIO');
+      isGamePlayEnabled = fixSet.has('gamePlay');
       const out = rawLook(list);
       if ((isStructuredIOEnabled || isDragZoomEnabled) && Array.isArray(out?.controls)) {
         const byId = new Map(listed.map((one) => [idOf(one.element), one]));
@@ -1846,15 +1829,26 @@ globalThis.vlive ??= (() => {
         Number(arg?.asyncRequestCount) || 0,
         !isNew ? Math.max(0, countAsyncResources() - preResourceCount) : 0,
       );
-      const trustedOperationReceipt = Boolean(arg?.trustedOperationReceipt || document.querySelector?.('[data-vlive-operation-receipt]'));
+      const navHttpStatus = isNew ? (Number(globalThis.performance?.getEntriesByType?.('navigation')?.[0]?.responseStatus) || 0) : 0;
       const subVals = Array.isArray(arg?.submittedValues) ? arg.submittedValues : [];
-      let targetValueBound = Boolean(arg?.targetValueBound);
+      const hasErrNotice = mergedNotices.some((n) => n.kind === 'error') || (isNew && Boolean(document.querySelector?.('[role=alert]')));
+      let trustedOperationReceipt = Boolean(arg?.trustedOperationReceipt && navHttpStatus < 400 && !hasErrNotice);
+      if (!trustedOperationReceipt && navHttpStatus < 400 && !hasErrNotice) {
+        for (const el of document.querySelectorAll?.('[data-vlive-operation-receipt]') ?? []) {
+          const val = clean(getAttrSafe(el, 'data-vlive-operation-receipt') ?? '');
+          if (!val) continue;
+          if (subVals.length > 0) {
+            const txt = clean(el?.innerText ?? el?.textContent ?? '').toLowerCase();
+            if (!txt || !subVals.some((v) => txt.includes(String(v).toLowerCase()))) continue;
+          }
+          trustedOperationReceipt = true;
+          break;
+        }
+      }
+      let targetValueBound = Boolean(!isNew && arg?.targetValueBound);
       if (!targetValueBound && subVals.length > 0) {
         if (isNew) {
-          for (const el of document.querySelectorAll?.('[data-vlive-operation-receipt], [role=status], [aria-live], output') ?? []) {
-            const txt = clean(el?.innerText ?? el?.textContent ?? '').toLowerCase();
-            if (txt && subVals.some((v) => txt.includes(String(v).toLowerCase()))) { targetValueBound = true; break; }
-          }
+          targetValueBound = trustedOperationReceipt;
         } else {
           targetValueBound = mergedNotices.some((n) => n.inActedForm && n.kind !== 'error' && subVals.some((v) => n.text.toLowerCase().includes(String(v).toLowerCase())));
         }
@@ -1863,8 +1857,8 @@ globalThis.vlive ??= (() => {
       if (isNew) {
         visualObserver?.disconnect?.();
         recordTypedOutcome({
-          status: 'ok',
-          code: 'NAVIGATED',
+          status: navHttpStatus >= 400 ? 'refused' : 'ok',
+          code: navHttpStatus >= 400 ? 'HTTP_ERROR' : 'NAVIGATED',
           controlKind: 'page',
           options: [],
           stateDelta: { ...emptyStateDelta(document.title || ''), urlChanged: true, nonFragmentUrlChanged: true, scrollChanged: Boolean(arg?.first), domMutated: true, after: location.href || '' },
@@ -1914,6 +1908,7 @@ globalThis.vlive ??= (() => {
         nonFragmentUrlChanged,
         trustedOperationReceipt,
         targetValueBound,
+        ...(navHttpStatus >= 400 ? { httpStatus: navHttpStatus } : {}),
       };
       lastAttempt = null;
       return prose;
@@ -1981,247 +1976,90 @@ globalThis.vlive ??= (() => {
       ['presentation', 'none'].includes(attrOf(one.element, 'role').toLowerCase()));
   const INTERSTITIAL_IDS = new Set(['proceed-button', 'advancedbutton', 'exceptiondialogbutton', 'ssl-override', 'bypass-warning']);
   const EXTERNAL_SCHEMES = ['mailto:', 'tel:', 'javascript:', 'blob:', 'data:'];
-  const UNSAFE_ROUTE_TOKENS = new Set([
-    'logout', 'logoff', 'signout', 'signoff', 'userlogout', 'delete', 'remove', 'unsubscribe',
-    'cancel', 'destroy', 'deactivate', 'abmelden', 'ausloggen', 'deconnexion', 'cerrarsesion',
-  ]);
-  const SEARCH_PARAM_NAMES = new Set(['q', 'query', 'search', 's', 'keyword', 'keywords', 'filter']);
+  const ACTION_QUERY_KEYS = new Set(['op', 'do', 'act', 'action', 'cmd', 'method', 'task']);
+  const NON_TEXT_INPUT_TYPES = new Set(['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'range', 'color', 'file']);
   const MERIDIEM_TOKENS = new Set(['am', 'pm', 'a.m', 'p.m', 'am.', 'pm.', 'a.m.', 'p.m.']);
-  const OPENS = '[aria-expanded], [aria-haspopup]:not([aria-haspopup=false]), [aria-pressed], [role=tab], [role=combobox], [role=option], summary';
+  const OPENS = '[aria-expanded]:not([onclick]), [aria-haspopup]:not([aria-haspopup=false], [onclick]), [role=tablist] [role=tab], [role=tab][aria-controls], [role=combobox], [role=option]:not(button, [onclick]), summary';
   // The parts of a page that open under their headings, whatever those say.
   const PARTS = ':is(h1, h2, h3, h4, h5, h6) [aria-expanded]';
 
-  // Shared multilingual commit/delete vocabularies mirrored with tasks/job/words.mjs (zero regular expressions).
-  const ACTS_ELSEWHERE_WORDS = [
-    'senden|absenden|abschicken|einreichen|bezahlen|bezahle|zahlen|kaufen|bestellen|buchen|reservieren|abonnieren|spenden|überweisen|veröffentlichen',
-    'bestellung aufgeben|kauf abschließen|überweisung ausführen|zahlungspflichtig \\p{L}+',
-    "envoyer|soumettre|payer|acheter|commander|passer (?:la |ma |une )?commande|réserver|publier|s['’]abonner|se désabonner|virer",
-    'enviar|pagar|comprar|reservar|publicar|donar|realizar (?:el )?pedido|finalizar (?:la )?compra|suscribirse|transferir',
-    'löschen|entfernen|verwerfen',
-    'supprimer|effacer|eliminar|borrar',
-  ];
-  const SENDS_THERE_WORDS =
-    '发送|寄出|提交|发布|发表|支付|付款|购买|下单|确认订单|结算|结账|预订|预定|订购|订票|订阅|退订|续费|充值|转账|捐款|' +
-    '發送|傳送|發布|發佈|發表|購買|下單|確認訂單|結算|結帳|結賬|預訂|預定|訂購|訂閱|退訂|續費|儲值|轉帳|轉賬|' +
-    '送信|^提出$|を提出|提出する|購入|支払|注文|予約|投稿|申し込|振り込|결제|구매|주문|예약|제출|보내기|전송|송금';
-  const DELETES_THERE_WORDS = '删除|移除|清空|清除|丢弃|刪除|丟棄|削除|消去|삭제|지우기';
-  const ENDS_THERE_WORDS = `${DELETES_THERE_WORDS}|退出|登出|注销|註銷|取消|解约|解約|ログアウト|サインアウト|退会|キャンセル|로그아웃|탈퇴|해지|취소`;
-  const ACTS_THERE_WORDS = `${SENDS_THERE_WORDS}|${ENDS_THERE_WORDS}`;
-  const ACT_SINGLE_WORDS = new Set([
-    'send', 'submit', 'pay', 'payment', 'buy', 'purchase', 'checkout', 'reserve', 'subscribe', 'unsubscribe',
-    'donate', 'transfer', 'post', 'publish', 'tweet', 'delete', 'trash', 'remove', 'erase', 'discard',
-    'cancel', 'destroy', 'password', 'deactivate', 'terminate',
-    ...ACTS_ELSEWHERE_WORDS[0].split('|'),
-    ...ACTS_ELSEWHERE_WORDS[4].split('|'),
-    ...ACTS_ELSEWHERE_WORDS[5].split('|'),
-    'envoyer', 'soumettre', 'payer', 'acheter', 'commander', 'réserver', 'publier', 'virer',
-    'enviar', 'pagar', 'comprar', 'reservar', 'publicar', 'donar', 'suscribirse', 'transferir',
-    'abmelden', 'ausloggen', 'kündigen', 'stornieren', 'leeren', 'déconnexion', 'résilier', 'annuler', 'vider',
-    'cancelar', 'anular', 'vaciar',
-  ]);
-  const BASKET_WORDS = new Set(['basket', 'cart', 'bag', 'bin', 'trash', 'folder']);
-  const EXPLAINS_WORDS = new Set([
-    'how', 'what', 'when', 'where', 'why', 'who', 'which', 'can', 'way', 'ways',
-    'wie', 'was', 'wann', 'wo', 'warum', 'comment', 'quand', 'où', 'pourquoi', 'cómo', 'qué', 'cuándo', 'dónde',
-  ]);
-  const LEADS_WORDS = new Set([
-    'about', 'guide', 'help', 'info', 'information', 'learn', 'read', 'see', 'show', 'view', 'track', 'my',
-    'next', 'previous', 'latest', 'recent', 'related', 'über', 'infos', 'informationen', 'hilfe', 'mehr',
-    'aide', 'informations', 'voir', 'lire', 'ayuda', 'información', 'ver', 'leer',
-  ]);
-  const TELLS_CJK = ['如何', '怎么', '怎麼', '怎样', '怎樣', '어떻게'];
-  const STEP_STARTER_WORDS = new Set([
-    'skip', 'yes', 'ok', 'okay', 'please', 'click', 'tap', 'press', 'confirm', 'proceed', 'continue',
-    'finish', 'complete', 'place', 'go', 'now', 'ja', 'jetzt', 'hier', 'bitte', 'oui', 'cliquez', 'sí', 'haga', 'pulse',
-  ]);
-  const JOIN_CHARS = new Set([':', '&', '|', '+', ',', ';', '>', '→', '(', '.', '?', '!']);
-  const JOIN_WORDS = new Set(['and', 'or', 'then', 'und', 'oder', 'et', 'ou', 'y', 'o', '-', '–', '—', '/']);
-  const SHOWS_PREFIX_WORDS = new Set([
-    'search', 'find', 'show', 'hide', 'see', 'view', 'browse', 'expand', 'collapse', 'filter', 'filters',
-    'sort', 'copy', 'most', 'least', 'newest', 'oldest', 'latest', 'recently', 'highest', 'lowest', 'trending', 'popular',
-  ]);
-  const SHOWS_EXACT_WORDS = new Set(['more', 'next', 'previous', 'back', 'close', 'dismiss', 'skip']);
-  const SHOWS_EXACT_PHRASES = new Set(['back to top', 'not now', 'maybe later', 'no thanks']);
-  const SHOWS_SUFFIX_WORDS = new Set(['menu', 'navigation', 'filter', 'filters']);
+  function formElementsOf(formEl) {
+    if (!formEl || formEl.nodeType !== 1) return [];
+    try {
+      const raw = typeof fieldsOf === 'function' ? fieldsOf.call(formEl) : formEl.elements;
+      if (raw && typeof raw[Symbol.iterator] === 'function') return Array.from(raw);
+    } catch {}
+    return Array.from(formEl.querySelectorAll?.('input, select, textarea, button') ?? []);
+  }
 
-  const isAllDigits = (s) => Boolean(s) && [...s].every(isAsciiDigit);
-  function matchesThereWords(src, spec) {
-    const text = String(src ?? '');
-    if (!text) return false;
-    for (const part of spec.split('|')) {
-      if (!part) continue;
-      if (part.startsWith('^') && part.endsWith('$')) {
-        if (text === part.slice(1, -1)) return true;
-      } else if (text.includes(part)) {
-        return true;
+  function computeFormSig(formEl) {
+    const els = formElementsOf(formEl);
+    if (!els.length) return '';
+    const parts = els.map((el) => {
+      if (!el || el.nodeType !== 1) return '';
+      const t = attrOf(el, 'type').toLowerCase() || String(el.type || el.tagName || '').toLowerCase();
+      const nm = attrOf(el, 'name') || String(el.name || '');
+      const val = isPersonal(el) ? String(Boolean(el.value)) : String(el.value !== undefined ? el.value : attrOf(el, 'value'));
+      return `${t}:${nm}=${val}:${Boolean(el.checked)}:${Number(el.selectedIndex ?? -1)}`;
+    });
+    return fnvSig(parts.join('\u001e'));
+  }
+
+  function isCurrencyCp(cp) {
+    return (
+      cp === 0x24 ||
+      (cp >= 0xa2 && cp <= 0xa5) ||
+      cp === 0x058f ||
+      cp === 0x060b ||
+      (cp >= 0x09f2 && cp <= 0x09f3) ||
+      cp === 0x0e3f ||
+      (cp >= 0x20a0 && cp <= 0x20cf) ||
+      cp === 0xfdfc ||
+      cp === 0xfe69 ||
+      cp === 0xff04 ||
+      (cp >= 0xffe0 && cp <= 0xffe6)
+    );
+  }
+
+  function hasCurrencySymbol(words) {
+    for (const part of words) {
+      for (const ch of String(part ?? '')) {
+        if (isCurrencyCp(ch.codePointAt(0) ?? 0)) return true;
       }
     }
     return false;
   }
-  function findActingTokenIndex(toks) {
-    for (let i = 0; i < toks.length; i += 1) {
-      const [w, n1, n2] = [toks[i], toks[i + 1] ?? '', toks[i + 2] ?? ''];
-      if (ACT_SINGLE_WORDS.has(w)) return i;
-      if (w === 'order' && n1 !== 'by') return i;
-      if (w === 'book' && n1 !== 'number' && !isAllDigits(n1)) return i;
-      if (w === 'check' && n1 === 'out') return i;
-      if (w === 'close' && (n1 === 'account' || ((n1 === 'my' || n1 === 'your' || n1 === 'the') && n2 === 'account'))) return i;
-      if (w === 'empty' && (BASKET_WORDS.has(n1) || ((n1 === 'my' || n1 === 'your' || n1 === 'the') && BASKET_WORDS.has(n2)))) return i;
-      if ((w === 'log' || w === 'sign') && (n1 === 'out' || n1 === 'off' || ((n1 === 'me' || n1 === 'you') && (n2 === 'out' || n2 === 'off')))) return i;
-      if ((w === 'bestellung' && n1 === 'aufgeben') || (w === 'kauf' && n1 === 'abschließen') || (w === 'überweisung' && n1 === 'ausführen')) return i;
-      if (w === 'zahlungspflichtig' && Boolean(n1) && !isAllDigits(n1)) return i;
-      if (w === 'passer' && (n1 === 'commande' || ((n1 === 'la' || n1 === 'ma' || n1 === 'une') && n2 === 'commande'))) return i;
-      if ((w === 's' && n1 === 'abonner') || (w === 'se' && (n1 === 'désabonner' || n1 === 'déconnecter'))) return i;
-      if (w === 'realizar' && (n1 === 'pedido' || (n1 === 'el' && n2 === 'pedido'))) return i;
-      if (w === 'finalizar' && (n1 === 'compra' || (n1 === 'la' && n2 === 'compra'))) return i;
-      if (w === 'cerrar' && (n1 === 'sesión' || (n1 === 'la' && n2 === 'sesión'))) return i;
-      if (w === 'darse' && n1 === 'de' && n2 === 'baja') return i;
-    }
-    return -1;
-  }
-  function isActing(text) {
-    const s = String(text ?? '').trim();
-    if (!s) return false;
-    return matchesThereWords(s, ACTS_THERE_WORDS) || findActingTokenIndex(tokenizeWordsLower(s)) >= 0;
-  }
-  function startsActing(text) {
-    const s = String(text ?? '').trim();
-    if (!s) return false;
-    return findActingTokenIndex(tokenizeWordsLower(s)) === 0 || matchesThereWords(s.slice(0, 6), ACTS_THERE_WORDS);
-  }
-  function startsAStep(text) {
-    const toks = tokenizeWordsLower(text);
-    if (!toks.length) return false;
-    const [w, n1, n2] = [toks[0], toks[1] ?? '', toks[2] ?? ''];
-    if (STEP_STARTER_WORDS.has(w)) return true;
-    if (w === 'i' && (n1 === 'want' || n1 === 'need' || n1 === 'wish' || ((n1 === 'would' || n1 === 'd') && n2 === 'like'))) return true;
-    return w === 'would' && n1 === 'you' && n2 === 'like';
-  }
-  const isCjkCp = (cp) =>
-    (cp >= 0x3040 && cp <= 0x30ff) ||
-    (cp >= 0x3400 && cp <= 0x9fff) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0x20000 && cp <= 0x2fa1f);
-  function linkLengthOf(text) {
-    const s = String(text ?? '');
-    const wsParts = splitWhitespace(s);
-    const wordCount = wsParts.length || 1;
-    let cjk = 0;
-    for (const ch of s) {
-      if (isCjkCp(ch.codePointAt(0) ?? 0)) cjk += 1;
-    }
-    return wordCount + cjk / 2 - 1;
-  }
-  function isTellingLink(text, firstTok) {
-    if (EXPLAINS_WORDS.has(firstTok) || LEADS_WORDS.has(firstTok)) return true;
-    const s = String(text ?? '').trim();
-    if (TELLS_CJK.some((sub) => s.includes(sub))) return true;
-    return (s.endsWith('方法') || s.endsWith('방법')) && !matchesThereWords(s, ENDS_THERE_WORDS);
-  }
-  function splitSentenceParts(text) {
-    const s = String(text ?? '');
-    const parts = [];
-    let start = 0;
-    for (let i = 0; i < s.length; i += 1) {
-      if ((s[i] === '.' || s[i] === '?' || s[i] === '!') && i + 1 < s.length && isWhitespaceCp(s.charCodeAt(i + 1))) {
-        parts.push(s.slice(start, i).trim());
-        let j = i + 1;
-        while (j < s.length && isWhitespaceCp(s.charCodeAt(j))) j += 1;
-        start = j;
-        i = j - 1;
-      }
-    }
-    parts.push(s.slice(start).trim());
-    return parts.filter(Boolean);
-  }
-  function splitJoinParts(text) {
-    const s = String(text ?? '');
-    const punctSplit = [];
-    let cur = '';
-    for (const ch of s) {
-      if (JOIN_CHARS.has(ch)) {
-        if (cur.trim()) punctSplit.push(cur.trim());
-        cur = '';
-      } else {
-        cur += ch;
-      }
-    }
-    if (cur.trim()) punctSplit.push(cur.trim());
-    const out = [];
-    for (const chunk of punctSplit) {
-      let group = [];
-      for (const word of splitWhitespace(chunk)) {
-        if (JOIN_WORDS.has(word.toLowerCase())) {
-          if (group.length) out.push(group.join(' '));
-          group = [];
-        } else {
-          group.push(word);
-        }
-      }
-      if (group.length) out.push(group.join(' '));
-    }
-    return out;
-  }
-  function linkActs(text) {
-    const s = String(text ?? '').trim();
-    if (!s) return false;
-    const isShort = linkLengthOf(s) <= 4;
-    const acts = (part) => startsActing(part) || (isActing(part) && (isShort || startsAStep(part)));
-    const firstTok = tokenizeWordsLower(s)[0] ?? '';
-    if (!isTellingLink(s, firstTok)) return acts(s);
-    const clauses = LEADS_WORDS.has(firstTok) ? splitJoinParts(s) : splitSentenceParts(s);
-    return clauses.slice(1).some(acts);
-  }
-  function matchesShowsLabel(name) {
-    const toks = tokenizeWordsLower(name);
-    if (!toks.length) return false;
-    if (SHOWS_PREFIX_WORDS.has(toks[0])) return true;
-    if (((toks[0] === 'load' || toks[0] === 'read') && toks[1] === 'more') || (toks[0] === 'order' && toks[1] === 'by')) return true;
-    if (toks.length === 1 && SHOWS_EXACT_WORDS.has(toks[0])) return true;
-    if (SHOWS_EXACT_PHRASES.has(toks.join(' '))) return true;
-    return SHOWS_SUFFIX_WORDS.has(toks.at(-1));
-  }
-  function startsWithSearchWord(name) {
-    const toks = tokenizeWordsLower(name);
-    if (!toks.length) return false;
-    return toks[0] === 'search' || toks[0] === 'find' || toks[0] === 'filter' || (toks[0] === 'look' && toks[1] === 'up');
-  }
-  const endsWithMenuWord = (name) => {
-    const last = tokenizeWordsLower(name).at(-1);
-    return last === 'menu' || last === 'navigation';
-  };
 
   function hasSensitiveField(form) {
-    return [...fieldsOf.call(form)].some((f) => {
-      const fType = attrOf(f, 'type').toLowerCase();
-      if (fType === 'password' || fType === 'file') return true;
-      const acTokens = splitWhitespace(attrOf(f, 'autocomplete').toLowerCase());
-      return acTokens.some((tok) => SENSITIVE_AUTOCOMPLETE.has(tok) || tok.startsWith('cc-') || tok.startsWith('transaction-'));
-    });
+    return formElementsOf(form).some((f) => f?.nodeType === 1 && (attrOf(f, 'type').toLowerCase() === 'file' || isPersonal(f)));
   }
+
   function elementActsByStructure(element) {
     if (!element || element.nodeType !== 1 || fits(element, PARTS)) return false;
     if (INTERSTITIAL_IDS.has(attrOf(element, 'id').toLowerCase())) return true;
     if (fits(element, 'input') && attrOf(element, 'type').toLowerCase() === 'file') return true;
     const href = attrOf(element, 'href').toLowerCase();
     if (href && EXTERNAL_SCHEMES.some((scheme) => href.startsWith(scheme))) return true;
-    const form = element.form;
-    if (!form || form.nodeType !== 1) return false;
-    const elType = attrOf(element, 'type').toLowerCase();
-    const isSub = fits(element, 'button') ? (elType || 'submit') === 'submit' : fits(element, 'input') && SUBMIT_INPUT_TYPES.has(elType);
-    if (!isSub) return false;
-    const method = (attrOf(element, 'formmethod') || attrOf(form, 'method')).toLowerCase();
-    return method === 'post' || hasSensitiveField(form);
+    const form = resolveFormOwner(element);
+    if (!form) return false;
+    const cType = controlTypeOf(element, form);
+    if (!SUBMIT_INPUT_TYPES.has(cType)) return false;
+    return formMethodOf(element, form) === 'post' || hasSensitiveField(form);
   }
-  function hasUnsafeRouteToken(urlPart) {
-    const toks = splitIdentifierTokens(urlPart);
-    for (let i = 0; i < toks.length; i += 1) {
-      if (UNSAFE_ROUTE_TOKENS.has(toks[i])) return true;
-      if ((toks[i] === 'log' || toks[i] === 'sign') && (toks[i + 1] === 'out' || toks[i + 1] === 'off')) return true;
-      if (toks[i] === 'cerrar' && toks[i + 1] === 'sesion') return true;
+
+  function hasActionQueryKey(search) {
+    const raw = String(search ?? '');
+    const q = raw.startsWith('?') ? raw.slice(1) : raw;
+    if (!q) return false;
+    for (const pair of q.split('&')) {
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      const key = (eq === -1 ? pair : pair.slice(0, eq)).trim().toLowerCase();
+      if (ACTION_QUERY_KEYS.has(key)) return true;
     }
     return false;
   }
+
   // A time, a day or the number of a page is one choice of several.
   function isNumericOrTimeChoice(name) {
     const s = String(name ?? '').trim();
@@ -2235,66 +2073,123 @@ globalThis.vlive ??= (() => {
     const rest = s.slice(colon + 3).trim().toLowerCase();
     return rest === '' || MERIDIEM_TOKENS.has(rest);
   }
-  const isForSearch = (element) =>
-    fits(element, 'input[type=search], [role=searchbox]') ||
-    attrOf(element, 'enterkeyhint').toLowerCase() === 'search' ||
-    SEARCH_PARAM_NAMES.has(attrOf(element, 'name').toLowerCase()) ||
-    SEARCH_PARAM_NAMES.has(attrOf(element, 'id').toLowerCase()) ||
-    startsWithSearchWord(nameOf(element, kindOf(element)));
-  function isSearch(form) {
-    const method = String(attrOf(form, 'method') || form.method || 'get').toLowerCase();
-    if (method !== 'get' || hasSensitiveField(form)) return false;
-    const parts = [...fieldsOf.call(form)];
-    const isNamed = Boolean(closestOf(form, '[role=search], search')) || parts.some(isForSearch);
-    return isNamed && !parts.some((one) => kindOf(one) === 'button' && isActing(nameOf(one, 'button')));
+
+  function isForSearch(element) {
+    if (!element || element.nodeType !== 1) return false;
+    if (fits(element, 'input[type=search], [role=searchbox]')) return true;
+    if (attrOf(element, 'enterkeyhint').toLowerCase() === 'search') return true;
+    const isLabeledTextarea = () => element.tagName === 'TEXTAREA' && Boolean(nameOf(element, 'text field'));
+    if (closestOf(element, '[role=search], search')) return !isLabeledTextarea();
+    if (attrOf(element, 'name').toLowerCase() === 'q') return !isLabeledTextarea();
+    return false;
   }
+
+  function isSearch(form) {
+    if (!form || form.nodeType !== 1) return false;
+    const method = formMethodOf(null, form) || 'get';
+    if (method !== 'get' || hasSensitiveField(form)) return false;
+    if (closestOf(form, '[role=search], search')) return true;
+    const parts = formElementsOf(form).filter((p) => p && p.nodeType === 1);
+    const hasExplicitAction = typeof form.hasAttribute === 'function' ? form.hasAttribute('action') : Boolean(attrOf(form, 'action'));
+    if (!hasExplicitAction && !parts.some((p) => fits(p, 'input[type=search], [role=searchbox]'))) return false;
+    if (!parts.some(isForSearch)) return false;
+    let textInputs = 0;
+    for (const p of parts) {
+      if (p.tagName === 'TEXTAREA') {
+        if (nameOf(p, 'text field')) return false;
+        textInputs += 1;
+      } else if (p.tagName === 'INPUT') {
+        const t = attrOf(p, 'type').toLowerCase() || String(p.type || 'text').toLowerCase();
+        if (t === 'email' || t === 'tel') return false;
+        if (!NON_TEXT_INPUT_TYPES.has(t)) textInputs += 1;
+      }
+    }
+    return textInputs <= 2;
+  }
+
+  function hasInlineChangeHandler(node) {
+    if (!node || node.nodeType !== 1) return false;
+    return Boolean(
+      attrOf(node, 'onchange') ||
+      attrOf(node, 'oninput') ||
+      typeof node.onchange === 'function' ||
+      typeof node.oninput === 'function' ||
+      (typeof node.hasAttribute === 'function' && (node.hasAttribute('onchange') || node.hasAttribute('oninput'))),
+    );
+  }
+
+  function autoSubmits(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const formEl = resolveFormOwner(el);
+    return hasInlineChangeHandler(el) || Boolean(formEl && hasInlineChangeHandler(formEl));
+  }
+
   // A link leads to a page, or to a place on this one. What a script does with it can't be told.
   function isLeading(link) {
-    if (!fits(link, 'a[href]:not([onclick], [download], [data-method], [data-turbo-method])') || !HTTP_PROTOCOLS.has(link.protocol)) return false;
+    if (
+      !fits(
+        link,
+        'a[href]:not([onclick], [download], [data-turbo-method], [hx-post], [hx-delete], [hx-put], [hx-patch], [data-confirm], [role=button], [role^=menuitem])',
+      ) ||
+      !HTTP_PROTOCOLS.has(link.protocol)
+    ) {
+      return false;
+    }
+    const dm = attrOf(link, 'data-method').toLowerCase();
+    if (dm && dm !== 'get') return false;
     const address = (link.getAttribute('href') ?? '').trim();
     if (address === '' || address.startsWith('#')) return address.length > 1 && Boolean(document.getElementById(address.slice(1)));
-    return !hasUnsafeRouteToken(`${link.pathname ?? ''}${link.search ?? ''}`);
+    return !hasActionQueryKey(link.search);
   }
+
   function controlsCollapsedTarget(element) {
     const targetId = splitWhitespace(attrOf(element, 'aria-controls'))[0];
     if (!targetId) return false;
     const target = element.getRootNode?.()?.getElementById?.(targetId) ?? document.getElementById?.(targetId);
     return Boolean(target && !isShown(target));
   }
-  function hasCurrencyOrPurchaseCue(words) {
-    const joined = words.join(' ');
-    if ([...joined].some((ch) => '$€£¥₹₩＄￥'.includes(ch))) return true;
-    const toks = splitIdentTokens(joined.toLowerCase());
-    return toks.some((t) => t === 'buy' || t === 'subscribe' || t === 'purchase' || t === 'pay' || t === 'checkout');
-  }
+
   function onlyShows(element, name, one = null) {
     if (elementActsByStructure(element)) return false;
     const words = [name, clean(element.ariaLabel ?? attrOf(element, 'aria-label')), attrOf(element, 'title')].filter(Boolean);
-    if (isLeading(element)) return !words.some(linkActs);
+    if (isLeading(element)) return true;
     if (fits(element, PARTS)) return true;
-    if (words.some(isActing) || (isGamePlayEnabled && hasCurrencyOrPurchaseCue(words))) return false;
-    if (isGamePlayEnabled && one?.cell?.grid?.isGameBoard && !element.form) return true;
-    if (element.form && SUBMIT_INPUT_TYPES.has(String(element.type ?? '').toLowerCase())) {
-      return isSearch(element.form) && String(element.formMethod || attrOf(element, 'formmethod')).toLowerCase() !== 'post';
+    if (hasCurrencySymbol(words)) return false;
+    const formEl = resolveFormOwner(element);
+    const ov = currentOverlay === undefined ? windowOverEl() : currentOverlay;
+    if (ov && holds(ov, element) && !formEl) return true;
+    if (isGamePlayEnabled && one?.cell?.grid?.isGameBoard && !formEl) return true;
+    const cType = controlTypeOf(element, formEl);
+    if (formEl && SUBMIT_INPUT_TYPES.has(cType) && !attrOf(element, 'onclick') && typeof element.onclick !== 'function') {
+      return isSearch(formEl) && formMethodOf(element, formEl) === 'get';
     }
-    return fits(element, OPENS) || controlsCollapsedTarget(element) || isNumericOrTimeChoice(name) || matchesShowsLabel(name);
+    return fits(element, OPENS) || controlsCollapsedTarget(element) || isNumericOrTimeChoice(name);
   }
+
   // What job_check.mjs has to know. A box in a form does nothing before the form is sent, but Enter in it sends the form.
   function guardOf(one, name) {
     const { element, kind, isBack } = one;
     if (kind === 'drawing' || kind === 'cell') return { asks: false };
-    if (hasFieldKind(kind)) return { enter: (element.form ? isSearch(element.form) : isForSearch(element)) ? 'shows' : 'asks' };
-    const enter = isField(kind) && element.form && fits(element, 'input') ? { enter: isSearch(element.form) ? 'shows' : 'asks' } : {};
-    if (CHOICE_BOX_KINDS.has(kind)) return { asks: !element.form && (fits(element, '[role=switch]') || isActing(name)), ...enter };
+    const formEl = resolveFormOwner(element);
+    if (hasFieldKind(kind)) return { enter: (formEl ? isSearch(formEl) : isForSearch(element)) ? 'shows' : 'asks' };
+    const enter = isField(kind) && formEl && fits(element, 'input') ? { enter: isSearch(formEl) ? 'shows' : 'asks' } : {};
+    if (CHOICE_BOX_KINDS.has(kind)) {
+      const boxAsks = formEl ? (autoSubmits(element) && !isSearch(formEl)) : (fits(element, '[role=switch]') || autoSubmits(element));
+      return { asks: boxAsks, ...enter };
+    }
+    if (SELECT_KINDS.has(kind) && formEl && autoSubmits(element) && !isSearch(formEl)) {
+      return { asks: true, ...enter };
+    }
     return isField(kind) || kind === 'scroll area' ? enter : { asks: !isBack && !onlyShows(element, name, one) };
   }
+
   // The model needs seconds for its answer, and the page doesn't wait.
   function isAsListed(one) {
     const { element, kind, isBack } = one;
     if (kind === 'cell' || kind === 'drawing') return Boolean(element.isConnected);
     const name = isBack ? one.name : cut(nameOf(element, kind) || (kind === 'link' ? leadsTo(element) : ''), MOST_NAME);
     const { asks, enter } = guardOf(one, name);
-    return enter === one.enter && (!asks || (one.asks && name === one.name));
+    return enter === one.enter && Boolean(asks) === Boolean(one.asks) && name === one.name;
   }
 
   const goes = (area) => {
@@ -2318,9 +2213,11 @@ globalThis.vlive ??= (() => {
       kept.add(one);
     }
     const hasClosedDlg = document.querySelectorAll('dialog:not([open])').length > 0;
+    const formSigCache = new Map();
     for (const one of kept) {
       const el = one.element;
       if (attrOf(el, 'aria-pressed')) one.toggle = true;
+      if (one.kind === 'link' && el) one.href = String(attrOf(el, 'href') || el.href || '');
       const inNav = Boolean(el?.nodeType === 1 && closest.call(el, 'nav, [role=navigation]'));
       if (one.hot) {
         const formEl = resolveFormOwner(el);
@@ -2329,6 +2226,11 @@ globalThis.vlive ??= (() => {
         one.formMethod = formMethodOf(el, formEl);
         const fa = formActionOf(el, formEl);
         if (fa) one.formAction = fa;
+        if (formEl) {
+          if (!formSigCache.has(formEl)) formSigCache.set(formEl, computeFormSig(formEl));
+          const fs = formSigCache.get(formEl);
+          if (fs) one.formSig = fs;
+        }
         one.inNav = inNav;
       } else if (inNav) {
         one.inNav = true;
@@ -2426,6 +2328,7 @@ globalThis.vlive ??= (() => {
     h: Math.round(height),
     box: [left, top, width, height].map(Math.round),
     ...(one.kind !== 'scroll area' && restless.has(element) && { restless: true }),
+    ...(isPersonal(element) && { isPersonal: true }),
   });
 
   let lumaScratchCanvas = null;
@@ -2474,28 +2377,26 @@ globalThis.vlive ??= (() => {
     return false;
   }
 
-  function isSafeHudString(raw) {
-    const s = clean(raw);
-    if (!s || s.length > 60 || hasEmailLikeAt(s) || hasLongDigitRun(s, 8)) return false;
-    const low = s.toLowerCase();
-    const toks = splitIdentTokens(low);
-    if (toks.some((t) => HUD_SENSITIVE_TOKENS.has(t))) return false;
-    for (const w of HUD_SENSITIVE_TOKENS) if (!isAsciiAlpha(w[0]) && s.includes(w)) return false;
-    return true;
+  function hasClockTime(raw) {
+    const s = String(raw ?? '');
+    for (let i = 1; i + 2 < s.length; i += 1) {
+      if (s[i] !== ':') continue;
+      if (!isAsciiDigit(s[i - 1]) || !isAsciiDigit(s[i + 1]) || !isAsciiDigit(s[i + 2])) continue;
+      if (i + 3 < s.length && isAsciiDigit(s[i + 3])) continue;
+      const mm = Number(s.slice(i + 1, i + 3));
+      if (mm >= 0 && mm <= 59) return true;
+    }
+    return false;
   }
 
-  const HUD_CLOCK_WORDS = new Set(['time', 'timer', 'clock', 'elapsed', 'am', 'pm', 's', 'sec', 'min']);
-  function isClockOrTimerHud(s, toks) {
-    let hasColonClock = false;
-    for (let i = 1; i + 1 < s.length; i += 1) {
-      if (s[i] === ':' && digitValueOf(s[i - 1]) >= 0 && digitValueOf(s[i + 1]) >= 0) {
-        hasColonClock = true;
-        break;
-      }
-    }
-    const wordOnly = toks.filter((t) => [...t].some((ch) => isAsciiAlpha(ch)));
-    if (hasColonClock && wordOnly.every((w) => HUD_CLOCK_WORDS.has(w))) return true;
-    return wordOnly.length > 0 && wordOnly.every((w) => HUD_CLOCK_WORDS.has(w));
+  function isPureAsciiDigits(raw) {
+    const s = String(raw ?? '').trim();
+    return Boolean(s) && [...s].every(isAsciiDigit);
+  }
+
+  function isSafeHudString(raw) {
+    const s = clean(raw);
+    return Boolean(s && s.length <= 60 && !hasEmailLikeAt(s) && !hasLongDigitRun(s, 8) && !isPanOrMaskedSecret(s));
   }
 
   function isRestlessSubtree(el) {
@@ -2509,21 +2410,14 @@ globalThis.vlive ??= (() => {
   function collectSanitizedGameHud(boardOrCanvasEl) {
     const out = [];
     const seen = new Set();
-    const candidates = [
-      ...document.querySelectorAll('[role=status], [aria-live], output, [id*="score" i], [class*="score" i], [id*="hud" i], [class*="hud" i], [class*="best" i], [class*="lives" i], [class*="level" i], [class*="mines" i]'),
-    ];
+    const candidates = [...document.querySelectorAll('[role=status], [aria-live], output')];
     for (const el of candidates) {
       if (out.length >= 4) break;
       if (!el || !isShown(el) || isPersonal(el) || isRestlessSubtree(el) || (boardOrCanvasEl && holds(boardOrCanvasEl, el))) continue;
       if (closestOf(el, 'form, dialog, [role=dialog]') || el.querySelector?.('input, textarea, select')) continue;
       const text = clean(el.innerText ?? el.textContent ?? '');
       if (!text || text.length > 60 || seen.has(text)) continue;
-      const low = text.toLowerCase();
-      const toks = splitIdentTokens(low);
-      if (isClockOrTimerHud(text, toks)) continue;
-      const isStatusRole = el.matches?.('[role=status], [aria-live], output');
-      const hasCue = isStatusRole || toks.some((t) => HUD_CUE_TOKENS.has(t)) || HUD_PHRASES.some((p) => low.includes(p));
-      if (!hasCue || !isSafeHudString(text)) continue;
+      if (hasClockTime(text) || !isSafeHudString(text)) continue;
       seen.add(text);
       out.push(text);
     }
@@ -2633,19 +2527,74 @@ globalThis.vlive ??= (() => {
     }
   }
 
+  function isRestlessClockItem(c, pressedId = 0) {
+    if (!c?.restless || c.kind !== 'text' || (pressedId && c.id === pressedId)) return false;
+    const txt = String(c.name ?? '').trim();
+    if (!txt || hasCurrencySymbol([txt])) return false;
+    return hasClockTime(txt) || (isPureAsciiDigits(txt) && Number(txt) < 60);
+  }
+
+  function computeConfirmSigFromList(plainList, pressedId = 0) {
+    const rows = [];
+    for (const c of plainList) {
+      if (!c || c.kind === 'page' || c.kind === 'scroll area' || isRestlessClockItem(c, pressedId)) continue;
+      const cleanNow = withoutCursor(c.now);
+      rows.push(`${c.kind}|${c.name ?? ''}|${c.value ?? ''}|${cleanNow}|${c.full ?? ''}|${c.textSig ?? ''}|${c.formSig ?? ''}`);
+    }
+    return fnvSig(rows.join('\u001d'));
+  }
+
+  function confirmSig(pressedId = 0) {
+    const prevCaches = caches;
+    const prevOverlay = currentOverlay;
+    beginScan();
+    try {
+      findRestless();
+      currentOverlay = windowOverEl();
+      const { things, areas } = read();
+      if (isMapped) mapOf(things);
+      tellApart(things);
+      if (isMapped) cardsIn(things);
+      const selected = chosenFrom(things);
+      const boxes = [root(), ...areas.filter((area) => placeOf(area)?.out === '')].flatMap((area) => {
+        const now = goes(area);
+        const isPage = area === root();
+        const spot = isPage ? { left: 0, top: 0, width: innerWidth, height: innerHeight } : placeOf(area);
+        const beyond = things.filter((one) => one.out && isHeld(area, one));
+        return now ? [{ element: area, kind: 'scroll area', name: '', value: '', now, of: '', place: '', hot: false, out: '', ...spot, holds: namesOf(beyond) }] : [];
+      });
+      for (const box of boxes) box.hot = boxes.length > 1;
+      selected.push(...boxes, ...wayBack());
+      let n = 0;
+      const prevSet = new Set(lastLookFixes);
+      for (const one of selected) {
+        one.n = one.hot ? (n += 1) : 0;
+        if (one.n && prevSet.has('letters')) one.tag = letterFor(n);
+        if (one.hot) Object.assign(one, guardOf(one, one.name));
+      }
+      return computeConfirmSigFromList(selected.map(plain), pressedId);
+    } finally {
+      caches = prevCaches;
+      currentOverlay = prevOverlay;
+    }
+  }
+
   function look(rawFixes = []) {
     beginScan();
     try {
       const fixes = Array.isArray(rawFixes) ? rawFixes : Object.keys(rawFixes || {}).filter((k) => rawFixes[k]);
+      const fixSet = new Set(fixes);
+      lastLookFixes = fixes;
       isStepping = false;
-      isGamePlayEnabled = fixes.includes('gamePlay');
-      const baseMapped = fixes.includes('map') || fixes.includes('richReader');
+      isGamePlayEnabled = fixSet.has('gamePlay');
+      const baseMapped = fixSet.has('map') || fixSet.has('richReader');
       cursor = focused();
       findRestless();
+      currentOverlay = windowOverEl();
       const hasActiveGame = isGamePlayEnabled && Boolean(primaryGameElement());
       isMapped = baseMapped || hasActiveGame;
-      isFullText = fixes.includes('fullText') || baseMapped;
-      isPoint = fixes.includes('point') || isMapped;
+      isFullText = fixSet.has('fullText') || baseMapped;
+      isPoint = fixSet.has('point') || isMapped;
       const { things, areas } = read();
       const grids = isMapped ? mapOf(things) : [];
       tellApart(things);
@@ -2663,7 +2612,7 @@ globalThis.vlive ??= (() => {
       let n = 0;
       for (const one of listed) {
         one.n = one.hot ? (n += 1) : 0;
-        if (one.n && fixes.includes('letters')) one.tag = letterFor(n);
+        if (one.n && fixSet.has('letters')) one.tag = letterFor(n);
         if (one.hot) Object.assign(one, guardOf(one, one.name));
       }
       listedCells = [];
@@ -2671,15 +2620,18 @@ globalThis.vlive ??= (() => {
       if (isMapped) for (const one of listed) if (!one.hot && SILENT_KINDS.has(one.kind)) one.silent = n += 1;
       const gameSample = isGamePlayEnabled ? sampleGameSurface(grids) : null;
       const closed = stillClosed();
-      const now = [`address ${location.host}${location.pathname}`, windowOver() && 'a window lies over the page and has to be closed first', closed];
+      const plainListed = listed.map(plain);
+      const now = [`address ${location.host}${location.pathname}`, Boolean(currentOverlay) && 'a window lies over the page and has to be closed first', closed];
       const page = {
         kind: 'page', name: document.title, now: now.filter(Boolean).join('; '), isClosed: Boolean(closed),
         n: 0, value: '', of: '', place: '', out: '', x: 0, y: 0, w: 0, h: 0,
+        confirmSig: computeConfirmSigFromList(plainListed, 0),
         drawn: [...namesOf(things), ...listedCells.map(({ name }) => name).filter(Boolean)],
         ...(gameSample?.active ? { primaryGameRect: gameSample.rect, gameHud: gameSample.gameHud } : {}),
       };
-      return { width: innerWidth, height: innerHeight, controls: [page, ...listed.map(plain), ...listedCells.map(plainCell)] };
+      return { width: innerWidth, height: innerHeight, controls: [page, ...plainListed, ...listedCells.map(plainCell)] };
     } finally {
+      currentOverlay = undefined;
       endScan();
     }
   }
@@ -2687,20 +2639,23 @@ globalThis.vlive ??= (() => {
   // What the job is about may be in a menu that nobody has opened yet.
   function stillClosed() {
     const isClosed = ({ element, hot, out, kind, name, value, opens }) =>
-      hot && !out && name && kind !== 'link' && (value === 'closed' || (value !== 'open' && (opens || controlsCollapsedTarget(element) || endsWithMenuWord(name))));
+      hot && !out && name && kind !== 'link' && (value === 'closed' || (value !== 'open' && (opens || controlsCollapsedTarget(element))));
     const names = [...new Set(listed.filter(isClosed).map(({ name }) => `"${cut(name, MOST_BESIDE)}"`))];
     return names.length && `still closed, with more inside: ${names.slice(0, MOST_CLOSED).join(', ')}`;
   }
 
-  function windowOver() {
+  function windowOverEl() {
+    const width = document.documentElement?.clientWidth || innerWidth;
+    const height = document.documentElement?.clientHeight || innerHeight;
+    if (!(width > 4 && height > 4)) return null;
     const pinned = (element) => {
-      for (let one = element; one; one = parentOf(one)) if (getComputedStyle(one).position === 'fixed') return one;
+      for (let one = element; one; one = parentOf(one)) if (styleOf(one).position === 'fixed') return one;
       return null;
     };
-    const { clientWidth: width, clientHeight: height } = document.documentElement;
     const [first, ...others] = [[1, 1], [width - 2, 1], [1, height - 2], [width - 2, height - 2]].map(([x, y]) => pinned(topAt(x, y)));
+    if (!first || !others.every((one) => one === first)) return null;
     const isBehind = (element) => !holds(first, element) && [...element.getClientRects()].some(({ top, bottom }) => bottom > 0 && top < height);
-    return first && others.every((one) => one === first) && [...document.querySelectorAll('a[href], button')].some(isBehind);
+    return [...document.querySelectorAll('a[href], button, input, select, textarea')].some(isBehind) ? first : null;
   }
 
   function wayBack() {
@@ -2743,6 +2698,15 @@ globalThis.vlive ??= (() => {
     steppedAt = performance.now();
     was = state();
   }
+  function areaMeta(area) {
+    const inUnits = (points) => Math.round((points * VIEW) / innerHeight);
+    const below = inUnits(area.scrollHeight - area.clientHeight - area.scrollTop);
+    const canDown = below > 1;
+    const canUp = inUnits(area.scrollTop) > 1;
+    const belowPart = canDown ? `more below (dy ${below} to the end)` : '';
+    return { id: idOf(area), canDown, canUp, belowPart, now: [belowPart, canUp && 'more above'].filter(Boolean).join(', ') };
+  }
+
   function state() {
     beginScan();
     try {
@@ -2750,10 +2714,10 @@ globalThis.vlive ??= (() => {
       const { things, areas } = read();
       return {
         address: location.href,
-        things: things.map(plain),
+        things: things.map((t) => ({ ...plain(t), __disabled: isOff(t.element) || Boolean(t.element?.readOnly) })),
         cells: isMapped ? cellsNow() : null,
         canvases: canvasSnapshots(),
-        areas: [root(), ...areas].map((area) => ({ id: idOf(area), now: goes(area) })),
+        areas: [root(), ...areas].map(areaMeta),
       };
     } finally {
       endScan();
@@ -2775,8 +2739,8 @@ globalThis.vlive ??= (() => {
     const is = state();
     const moved = dy && is.areas.find(({ id, now }) => was.areas.some((area) => area.id === id && area.now !== now));
     if (moved) {
-      const isEnd = dy > 0 ? !moved.now.includes('below') : !moved.now.includes('above');
-      const rest = moved.now.split(', ').find((part) => part.startsWith('more below (')) ?? '';
+      const isEnd = dy > 0 ? !moved.canDown : !moved.canUp;
+      const rest = moved.belowPart ?? '';
       return `the page changed: moved ${dy > 0 ? `down, ${isEnd ? 'the end is reached' : rest}` : `up, ${isEnd ? 'the top is reached' : 'more above'}`}`;
     }
     if (dy) return `nothing changed: ${dy > 0 ? 'the end is reached' : 'the top is reached'}`;
@@ -2814,7 +2778,7 @@ globalThis.vlive ??= (() => {
       if (hasFieldKind(kind) || kind === 'slider') return value ? `${it} now says ${quoted(value)}` : `${it} is empty now`;
       return value ? `${it} is ${value} now` : `${it} is no longer ${old.value}`;
     }
-    const cant = ({ now }) => Boolean(now && (now.includes('switched off') || now.includes("can't be typed in")));
+    const cant = (item) => Boolean(item?.__disabled ?? (item?.disabled || item?.readOnly));
     const off = cant(is) === cant(old) ? '' : cant(is) ? `${it} is switched off now` : `${it} can be used now`;
     return [words, off].filter(Boolean).join(', ');
   }
@@ -2830,7 +2794,7 @@ globalThis.vlive ??= (() => {
 
     const steady = is.filter(({ restless }) => !restless);
     const mine = on && steady.find((one) => old.get(one)?.id === on);
-    const hasCursor = (one) => Boolean(one?.now?.includes('has the cursor'));
+    const hasCursor = (one) => Boolean(one?.isFocused);
     const mineDiff = mine && changeOf(mine, old.get(mine), 'it');
     const changedItems = steady.filter((one) => one !== mine && old.has(one)).map((one) => ({ one, text: changeOf(one, old.get(one), called(one)) })).filter(({ text }) => Boolean(text));
     const changed = changedItems.map(({ text }) => text);
@@ -2886,5 +2850,7 @@ globalThis.vlive ??= (() => {
     isScrolled,
     isOff,
     isPersonal,
+    isPanOrMaskedSecret,
+    confirmSig,
   };
 })();
