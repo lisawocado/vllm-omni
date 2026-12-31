@@ -257,7 +257,14 @@ test('dictation has to be switched on. Then the tab gets every sentence as it wa
       [120, 160],
       [220, 260],
     ],
-    answers: ['Start dictation.', 'Start dictation.', 'Start dictation.', 'Send all of it to Ann.', 'Stop dictation.'],
+    answers: [
+      'Start dictation.',
+      'Start dictation.',
+      'Start dictation.',
+      'Send all of it to Ann.',
+      '{"command":"literal","uncertain":false,"has_embedded_command":false}',
+      'Stop dictation.',
+    ],
     results: [{}, {}, { result: 'nothing was done: only the person types a password' }],
     before: readyToDictate,
   });
@@ -268,10 +275,11 @@ test('dictation has to be switched on. Then the tab gets every sentence as it wa
     { do: 'dictate', text: '' },
     { do: 'dictate', text: ' Send all of it to Ann.' },
   ]);
-  assert.equal(questions.length, 5, 'nothing else is asked');
+  assert.equal(questions.length, 6, 'nothing else is asked');
   const [asked, begun] = questions[3].messages;
   assert.equal(asked.content.at(-1).text, 'Transcribe the English audio into text.');
   assert.deepEqual(begun, { role: 'assistant', content: 'The original content of this audio is: "' });
+  assert.equal(questions[4].response_format?.json_schema?.name, 'dictation_command');
   await page.locator('#log li', { hasText: 'write “Send all of it to Ann.”' }).waitFor();
   const refused = await page.evaluate(async () => {
     const { job } = await import('./tasks/job/task.mjs');

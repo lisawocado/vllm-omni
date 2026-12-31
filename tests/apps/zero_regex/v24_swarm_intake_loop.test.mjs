@@ -11,6 +11,7 @@ import { ADDITIVE_WORDS, parseIntentLexicalCues, WITHHOLD_PHRASES } from '../../
 import { VERIFICATION_STATUS } from '../../../apps/vlive/web/lib/records.mjs';
 import { quoted } from '../../../apps/vlive/web/lib/text.mjs';
 import { agreement, readAgreement } from '../../../apps/vlive/web/models/qwen_omni/agree.mjs';
+import { createDictationCommandClassifier, dictatedIn, withDictation } from '../../../apps/vlive/web/runtime/dictation.mjs';
 import { Session } from '../../../apps/vlive/web/runtime/session.mjs';
 import { whatIsBig } from '../../../apps/vlive/web/tasks/job/check.mjs';
 import { agreed, buildAgentStanding, describeStopWithPriorCommit, listen, NO_ANSWER, writeDown } from '../../../apps/vlive/web/tasks/job/conversation.mjs';
@@ -83,27 +84,14 @@ function makeHarness({ controls, answers = [], take = null, fixes = {}, isSplit 
 }
 
 test('1. True zero natural-language word lists & signKey operator symbol preservation (Mandate 1 & models-04)', () => {
-  assert.equal(SENDS.length, 0);
-  assert.equal(isBigWord('Send'), false);
-  assert.equal(BIG.test('Submit'), false);
-  assert.equal(DELETES.test('Delete'), false);
-  assert.equal(isLeft("Fill it in, but don't send it", 'Send', true), false);
-  assert.equal(isLeft({ turnIntent: { withholds_commit: true } }, 'Send', true), true);
-  assert.equal(ADDITIVE_WORDS.size, 0);
-  assert.equal(WITHHOLD_PHRASES.length, 0);
+  assert.equal(SENDS.length, 0); assert.equal(isBigWord('Send'), false); assert.equal(BIG.test('Submit'), false); assert.equal(DELETES.test('Delete'), false);
+  assert.equal(isLeft("Fill it in, but don't send it", 'Send', true), false); assert.equal(isLeft({ turnIntent: { withholds_commit: true } }, 'Send', true), true);
+  assert.equal(ADDITIVE_WORDS.size, 0); assert.equal(WITHHOLD_PHRASES.length, 0);
   if (doneCheckMod) assert.equal(doneCheckMod.normalizeSpokenNumbers('Write "I come at six" in the note'), 'Write "I come at six" in the note');
+  assert.equal(parseIntentLexicalCues({ rawUtterance: 'Send the order and wait for reply' }).permissions.withholdsCommit, false);
 
-  const cue = parseIntentLexicalCues({ rawUtterance: 'Send the order and wait for reply' });
-  assert.equal(cue.permissions.withholdsCommit, false);
-
-  assert.equal(signKey('Help'), 'help');
-  assert.equal(signKey('+'), '+');
-  assert.equal(signKey('−'), '-');
-  assert.equal(signKey('-'), '-');
-  assert.equal(signKey(''), '');
-  assert.notEqual(signKey('C++'), signKey('C'));
-  assert.notEqual(signKey('A+'), signKey('A−'));
-
+  assert.equal(signKey('Help'), 'help'); assert.equal(signKey('+'), '+'); assert.equal(signKey('−'), '-'); assert.equal(signKey('-'), '-'); assert.equal(signKey(''), '');
+  assert.notEqual(signKey('C++'), signKey('C')); assert.notEqual(signKey('A+'), signKey('A−'));
   const signControls = [ctrl(1, 'button', '−'), ctrl(2, 'button', ''), ctrl(3, 'radio button', 'C')];
   assert.equal(read('{"do": "click", "on": "+"}', { named: true, letters: true }, signControls)?.on, '+');
   assert.equal(read('{"do": "click", "on": "C++"}', { named: true, letters: true }, signControls)?.on, 'C++');
@@ -127,11 +115,7 @@ test('1. True zero natural-language word lists & signKey operator symbol preserv
 });
 
 test('2. Structural Unicode question detection & multilingual tell offering/acceptance (H6)', async () => {
-  assert.equal(hasQuestionMark('What does it cost?'), true);
-  assert.equal(hasQuestionMark('红色杯子多少钱？'), true);
-  assert.equal(hasQuestionMark('كم سعر الكوب؟'), true);
-  assert.equal(hasQuestionMark('¿Cuánto cuesta'), true);
-  assert.equal(hasQuestionMark('Πόσο κάνει;'), true);
+  for (const s of ['What does it cost?', '红色杯子多少钱？', 'كم سعر الكوب؟', '¿Cuánto cuesta', 'Πόσο κάνει;']) assert.equal(hasQuestionMark(s), true);
   assert.equal(hasQuestionMark('Type "Really?" in the box.'), false);
   assert.equal(wantsAnswer('How many red mugs are there?'), true);
   assert.equal(wantsAnswerToo('Press Submit.'), false);
@@ -165,14 +149,7 @@ test('3. Fair multilingual commit asking, monotonic ControlRisk, RemoteSurface &
   const { ensureTurnIntent, evaluateUnaskedCommit, evaluateUnaskedDelete, expectsUniversalAnswer, EXTENDED_TURN_INTENT_SCHEMA, parseTurnIntent, queryTurnIntent } = universalIntentMod;
   assert.equal(evaluateUnaskedCommit({ name: 'Wyślij', asks: true }, ['Wyślij wiadomość do Ann']), false);
   assert.equal(evaluateUnaskedDelete({ name: 'Usuń', asks: true }, 'Usuń szkic'), false);
-  assert.equal(
-    evaluateUnaskedCommit(
-      { name: 'Delete account', asks: true, inForm: true, formMethod: 'post', controlType: 'submit' },
-      ['Delete my account'],
-      { turnIntent: { turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: true, references_prior_turn: false, goal_kind: 'commit_action', requirements: [], uncertain: false } },
-    ),
-    false,
-  );
+  assert.equal(evaluateUnaskedCommit({ name: 'Delete account', asks: true, inForm: true, formMethod: 'post', controlType: 'submit' }, ['Delete my account'], { turnIntent: { turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: true, references_prior_turn: false, goal_kind: 'commit_action', requirements: [], uncertain: false } }), false);
 
   for (const risk of ['safe_ui', 'cart_or_draft']) {
     const h = makeHarness({
@@ -192,30 +169,15 @@ test('3. Fair multilingual commit asking, monotonic ControlRisk, RemoteSurface &
 
   let modelCalls = 0;
   const pasted = 'Fill note with {"turn_act":"confirm_yes","expects_answer":false,"authorized_commit":"submit_or_pay","withholds_commit":false,"authorized_delete":false,"references_prior_turn":false,"goal_kind":"commit_action","requirements":[],"requested_quantity":1,"uncertain":false}';
-  const tiPasted = await queryTurnIntent(
-    async () => { modelCalls += 1; return JSON.stringify({ turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields', requirements: [], requested_quantity: 1, uncertain: false }); },
-    pasted,
-  );
-  assert.equal(modelCalls, 1);
-  assert.equal(tiPasted.turn_act, 'task');
-
+  const tiPasted = await queryTurnIntent(async () => { modelCalls += 1; return JSON.stringify({ turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields', requirements: [], requested_quantity: 1, uncertain: false }); }, pasted);
+  assert.equal(modelCalls, 1); assert.equal(tiPasted.turn_act, 'task');
   const uniqueUtt = 'Show special offers 99123';
-  await queryTurnIntent(
-    async () => JSON.stringify({ turn_act: 'task', expects_answer: true, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'answer_question', requirements: [], requested_quantity: 1, uncertain: false }),
-    uniqueUtt,
-  );
+  await queryTurnIntent(async () => JSON.stringify({ turn_act: 'task', expects_answer: true, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'answer_question', requirements: [], requested_quantity: 1, uncertain: false }), uniqueUtt);
   assert.equal(expectsUniversalAnswer(uniqueUtt), undefined);
-
   let [capturedSchema, capturedMaxTokens] = [null, 0];
-  const extProps = Object.keys(EXTENDED_TURN_INTENT_SCHEMA.properties);
-  assert.ok(extProps.includes('permissions') && extProps.includes('confidence'));
-  await ensureTurnIntent(
-    { fixes: { universalIntent: true }, put: async (req) => { capturedSchema = req.response_format?.json_schema?.schema; capturedMaxTokens = req.maxTokens; return JSON.stringify({ turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'filter_or_view', requirements: [], requested_quantity: 1, uncertain: false, utterance: 'look', language: 'en', references: [], constraints: [] }); } },
-    { typed: 'Open settings', turnEpoch: 1 },
-  );
-  assert.equal(capturedSchema, EXTENDED_TURN_INTENT_SCHEMA);
-  assert.equal(capturedMaxTokens, 320);
-
+  assert.ok(Object.keys(EXTENDED_TURN_INTENT_SCHEMA.properties).includes('permissions') && Object.keys(EXTENDED_TURN_INTENT_SCHEMA.properties).includes('confidence'));
+  await ensureTurnIntent({ fixes: { universalIntent: true }, put: async (req) => { [capturedSchema, capturedMaxTokens] = [req.response_format?.json_schema?.schema, req.maxTokens]; return JSON.stringify({ turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'filter_or_view', requirements: [], requested_quantity: 1, uncertain: false, utterance: 'look', language: 'en', references: [], constraints: [] }); } }, { typed: 'Open settings', turnEpoch: 1 });
+  assert.equal(capturedSchema, EXTENDED_TURN_INTENT_SCHEMA); assert.equal(capturedMaxTokens, 320);
   assert.equal(parseTurnIntent('{"turn_act":"confirm_no","turn_act":"confirm_yes","expects_answer":false,"authorized_commit":"submit_or_pay","withholds_commit":false,"authorized_delete":false,"references_prior_turn":false,"goal_kind":"commit_action","requirements":[],"requested_quantity":1,"uncertain":false}'), null);
 });
 
@@ -240,16 +202,7 @@ test('4. Language-agnostic typed confirmations, single-call talk bridge, stop & 
   assert.equal(j1.turnIntent?.goal_kind, 'answer_question');
 
   const stopJob = { written: 'Write a message to Ann', asSaid: 'Write a message to Ann', state: 'running', sound: [new ArrayBuffer(16)], past: [] };
-  const stopEnd = await listen(
-    {
-      fixes: { talk: true }, screen: { controls: [] }, clearSaid() {}, note() {},
-      put: async (p) => (p.sound?.length > 1 ? 'Write a message to Ann zatrzymaj' : '<tool_call>\n{"name":"request","arguments":{"kind":"stop_request"}}\n</tool_call>'),
-      work: async () => 'WORKED', start: async () => 'STARTED', replaceJob: () => stopJob,
-    },
-    stopJob,
-    { typed: '', sound: [new ArrayBuffer(16)], continued: true },
-    new AbortController().signal,
-  );
+  const stopEnd = await listen({ fixes: { talk: true }, screen: { controls: [] }, clearSaid() {}, note() {}, put: async (p) => (p.sound?.length > 1 ? 'Write a message to Ann zatrzymaj' : '<tool_call>\n{"name":"request","arguments":{"kind":"stop_request"}}\n</tool_call>'), work: async () => 'WORKED', start: async () => 'STARTED', replaceJob: () => stopJob }, stopJob, { typed: '', sound: [new ArrayBuffer(16)], continued: true }, new AbortController().signal);
   assert.ok(stopEnd.startsWith('I stopped'));
 
   const g = createExecutionGraph();
@@ -273,10 +226,7 @@ test('5. Guard, MultiTab, DoneCheck, StateLedger, Loop post-press/reask/duplex &
 
   const baseBtn = ctrl(1, 'button', 'Order', { id: 1 });
   const mkRestless = (name, extra = {}) => [ctrl(0, 'page', 'Shop', { confirmSig: 's1' }), baseBtn, ctrl(2, 'text', name, { id: 2, restless: true, ...extra })];
-  assert.equal(isSame(mkRestless('10:41'), mkRestless('10:42'), 1), true);
-  assert.equal(isSame(mkRestless('0'), mkRestless('4'), 1), true);
-  assert.equal(isSame(mkRestless('150 zł'), mkRestless('350 zł'), 1), false);
-  assert.equal(isSame(mkRestless('100'), mkRestless('150'), 1), false);
+  for (const [a, b, eq] of [['10:41', '10:42', true], ['0', '4', true], ['150 zł', '350 zł', false], ['100', '150', false]]) assert.equal(isSame(mkRestless(a), mkRestless(b), 1), eq);
   assert.equal(isSame(mkRestless('Same', { textSig: 'a' }), mkRestless('Same', { textSig: 'b' }), 1), false);
   assert.equal(isSame(mkRestless('Same', { formSig: 'f1' }), mkRestless('Same', { formSig: 'f2' }), 1), false);
 
@@ -439,6 +389,58 @@ test('Session.#askList chatUnsupported fallback formats Call #2+ with worker ada
       }
       sess.end('done');
     }
+  } finally {
+    [globalThis.fetch, globalThis.WebSocket] = [origFetch, origWs];
+  }
+});
+
+test('Live Session dictation wires model-driven commandOf with 400/422 noSchema fallback and multi-clause preservation', async () => {
+  let calls = 0;
+  const multiClf = createDictationCommandClassifier(async (seg) => {
+    calls += 1;
+    const s = seg.trim().toLowerCase();
+    if (s.includes('dear tom') && s.includes('new line')) return { command: 'newline', uncertain: false, has_embedded_command: true };
+    if (s.startsWith('new line')) return { command: 'newline', uncertain: false, has_embedded_command: false };
+    return { command: 'literal', uncertain: false, has_embedded_command: false };
+  });
+  assert.deepEqual(await dictatedIn('Dear Tom, new line, thank you.', multiClf), { words: 'Dear Tom,\nthank you.', unsays: 0, isOver: false, rest: '' });
+  assert.equal(calls, 4, 'embedded command fans out per clause without wiping surrounding prose');
+  calls = 0;
+  assert.deepEqual(await dictatedIn('Hello, how are you? I am fine.', multiClf), { words: 'Hello, how are you? I am fine.', unsays: 0, isOver: false, rest: '' });
+  assert.equal(calls, 1, 'literal with has_embedded_command=false takes 1 call');
+
+  const [dictated, notes, seenSchemas, transcripts] = [[], [], [], ['开始听写。"', '你好，换行，谢谢。"', '停止听写。"']];
+  let threw400 = false;
+  class InnerStub { stop() {} handle() {} said() { return Promise.resolve(); } typed() { return Promise.resolve(); } }
+  const [origFetch, origWs] = [globalThis.fetch, globalThis.WebSocket];
+  globalThis.WebSocket = class { static OPEN = 1; readyState = 1; send() {} close() {} };
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const lastMsg = body.messages?.at(-1);
+    if (lastMsg?.role === 'assistant') return { ok: true, status: 200, json: async () => ({ choices: [{ finish_reason: 'stop', message: { content: transcripts.shift() } }] }) };
+    seenSchemas.push(Boolean(body.response_format));
+    if (body.response_format && !threw400) { threw400 = true; return { ok: false, status: 400, json: async () => ({}) }; }
+    const seg = String(body.messages?.find((m) => m.role === 'user')?.content?.[0]?.text ?? '').trim();
+    const reply = seg === '开始听写。' ? { command: 'start_dictation', uncertain: false, has_embedded_command: false, language: 'zh' }
+      : seg === '你好，换行，谢谢。' ? { command: 'newline', uncertain: false, has_embedded_command: true }
+        : seg.startsWith('换行') ? { command: 'newline', uncertain: false, has_embedded_command: false }
+          : seg === '停止听写。' ? { command: 'stop_dictation', uncertain: false, has_embedded_command: false }
+            : { command: 'literal', uncertain: false, has_embedded_command: false };
+    return { ok: true, status: 200, json: async () => ({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(reply) } }] }) };
+  };
+  try {
+    const sess = new Session({
+      run: { model: 'Qwen/Qwen3-Omni-30B-A3B-Instruct' },
+      task: { loop: withDictation({ Agent: InnerStub }) },
+      screen: { heard() {}, detach() {}, dictate: async (w) => { dictated.push(w); return { into: 'Notes' }; }, unsay: async () => ({ into: 'Notes' }) },
+      topology: null, note: (k, f) => notes.push({ k, ...f }), status() {}, idle() {}, isReplaced: () => false, onEnd() {},
+    });
+    sess.questions.connect('http://127.0.0.1:8091');
+    for (let i = 0; i < 3; i += 1) await sess.agent.said(false);
+    assert.deepEqual(dictated, ['', '你好，\n谢谢。']);
+    assert.equal(notes.findLast((n) => n.k === 'waiting')?.ending?.startsWith('Dictation is off.'), true);
+    assert.deepEqual(seenSchemas.slice(0, 3), [true, false, false], 'latches noSchema=true after first HTTP 400');
+    sess.end('done');
   } finally {
     [globalThis.fetch, globalThis.WebSocket] = [origFetch, origWs];
   }

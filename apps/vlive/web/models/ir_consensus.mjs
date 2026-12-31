@@ -16,7 +16,7 @@ import { canonicalBurstSignature } from './verifier_envelope.mjs';
 const [META_TERMINAL_OPS, EXACT_TEXT_OPS] = [new Set(['done', 'tell']), new Set(['type', 'dictate'])];
 const EXPECTED_IR_KIND = { listener: 'intent', planner: 'plan', grounder: 'plan', verifier: 'verify', speaker: 'speech' };
 export const VALID_INTENT_ACTIONS = new Set(['new', 'change', 'stop', 'continue', 'aside', 'agree_yes', 'agree_no', 'unclear']);
-const [VALID_COMMIT_SCOPES, LISTENER_SCHEMAS] = [new Set(['none', 'cart_or_draft', 'submit_or_pay']), new Set(['turn_intent', 'vlive_turn_intent', 'confirm_choice'])];
+const [VALID_COMMIT_SCOPES, LISTENER_SCHEMAS] = [new Set(['none', 'cart_or_draft', 'submit_or_pay']), new Set(['turn_intent', 'vlive_turn_intent', 'confirm_choice', 'dictation_command'])];
 const VERIFIER_CUES = ['What does the job ask for, and what have the steps made of the page', 'One of these two sentences is true:', 'Which parts does a job have?', 'What was done for each of them', 'Where on this website is that done:', 'The words that can be selected:', 'Not done:', 'Set: '];
 const GROUNDER_CUES = ['What color is the square?', 'Locate every small square block'];
 const startsAnyLine = (txt, cues) => txt.split('\n').some((line) => { const l = line.trimStart(); return cues.some((cue) => l.startsWith(cue)); });
