@@ -48,7 +48,7 @@ import {
 import { extractToolCallBlocks, functionTool, parseCall } from '../../../apps/vlive/web/models/qwen_omni/calls.mjs';
 import { dateIn, drawnAs } from '../../../apps/vlive/web/models/qwen_omni/facts.mjs';
 import { withOffers } from '../../../apps/vlive/web/models/qwen_omni/replies.mjs';
-import { dictatedIn } from '../../../apps/vlive/web/runtime/dictation.mjs';
+import { createDictationCommandClassifier, dictatedIn } from '../../../apps/vlive/web/runtime/dictation.mjs';
 import { isIncompleteClause } from '../../../apps/vlive/web/runtime/speaker_gate.mjs';
 import { parseText } from '../../../apps/vlive/web/runtime/steps.mjs';
 import { Questions } from '../../../apps/vlive/web/runtime/transport.mjs';
@@ -333,8 +333,15 @@ test('runtime transport, steps, speaker_gate, dictation, voice_player, and voice
   assert.equal(isIncompleteClause('Open settings.', { incomplete: true }), true);
   assert.equal(isIncompleteClause('Open settings', { action: 'stop', urgent: true }), false);
 
-  // Multilingual dictation parser (structured command envelope + protocol wire commands)
-  assert.deepEqual(dictatedIn('Bonjour, new line, merci.'), { words: 'Bonjour,\nmerci.', unsays: 0, isOver: false, rest: '' });
+  // Multilingual dictation parser (model-driven commandOf classifier + structured command envelope)
+  const mockCommandOf = createDictationCommandClassifier(async (seg) => {
+    const s = seg.trim().toLowerCase();
+    if (s.startsWith('nouvelle ligne')) return { command: 'newline' };
+    if (s.startsWith('nuevo párrafo')) return { command: 'paragraph' };
+    return null;
+  });
+  assert.deepEqual(await dictatedIn('Bonjour, nouvelle ligne, merci.', mockCommandOf), { words: 'Bonjour,\nmerci.', unsays: 0, isOver: false, rest: '' });
+  assert.deepEqual(await dictatedIn('Hola. Nuevo párrafo. Adiós.', mockCommandOf), { words: 'Hola.\n\nAdiós.', unsays: 0, isOver: false, rest: '' });
   assert.deepEqual(dictatedIn('nouvelle ligne', { command: 'newline' }), { words: '\n', unsays: 0, isOver: false, rest: '' });
   assert.deepEqual(dictatedIn('Nuevo párrafo', { command: 'paragraph' }), { words: '\n\n', unsays: 0, isOver: false, rest: '' });
 

@@ -11,6 +11,7 @@ import { ADDITIVE_WORDS, parseIntentLexicalCues, WITHHOLD_PHRASES } from '../../
 import { VERIFICATION_STATUS } from '../../../apps/vlive/web/lib/records.mjs';
 import { quoted } from '../../../apps/vlive/web/lib/text.mjs';
 import { agreement, readAgreement } from '../../../apps/vlive/web/models/qwen_omni/agree.mjs';
+import { Session } from '../../../apps/vlive/web/runtime/session.mjs';
 import { whatIsBig } from '../../../apps/vlive/web/tasks/job/check.mjs';
 import { agreed, buildAgentStanding, describeStopWithPriorCommit, listen, NO_ANSWER, writeDown } from '../../../apps/vlive/web/tasks/job/conversation.mjs';
 import { createExecutionGraph } from '../../../apps/vlive/web/tasks/job/execution_graph.mjs';
@@ -405,4 +406,40 @@ test('5. Guard, MultiTab, DoneCheck, StateLedger, Loop post-press/reask/duplex &
   assert.deepEqual(allWeb.filter((p) => path.relative(WEB_DIR, p).startsWith('lib/') && p.endsWith('.mjs') && !readme.includes(path.basename(p))), []);
   assert.deepEqual(allWeb.filter((p) => path.dirname(path.relative(WEB_DIR, p)) === 'tasks/job' && p.endsWith('.mjs') && !readme.includes(path.basename(p))), []);
   assert.deepEqual(allWeb.filter((p) => p.endsWith('.mjs') && !path.relative(WEB_DIR, p).startsWith('models/') && ["instructions: 'Return", 'Classify the user utterance'].some((s) => readFileSync(p, 'utf8').includes(s))), []);
+});
+
+test('Session.#askList chatUnsupported fallback formats Call #2+ with worker adapter instead of primary speaker adapter', async () => {
+  const calls = [];
+  let capturedAsk = null;
+  class ProbeAgent { constructor(parts) { capturedAsk = parts.ask; } stop() {} handle() {} }
+  const [origFetch, origWs] = [globalThis.fetch, globalThis.WebSocket];
+  globalThis.WebSocket = class { static OPEN = 1; readyState = 1; send() {} close() {} };
+  globalThis.fetch = async (url, init) => {
+    const [href, body] = [String(url), JSON.parse(init.body)];
+    calls.push({ href, body });
+    if (href.startsWith('http://127.0.0.1:8091')) return { ok: false, status: 404, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => ({ choices: [{ finish_reason: 'stop', message: { content: '{"do":"done"}' } }] }) };
+  };
+  try {
+    for (const adapter of ['qwen_omni', '']) {
+      calls.length = 0;
+      const sess = new Session({
+        run: { model: 'openbmb/MiniCPM-o-5_5' },
+        worker: { server: 'http://127.0.0.1:8092', model: 'Qwen/Qwen3-Omni-30B-A3B-Instruct', adapter },
+        task: { loop: { Agent: ProbeAgent } }, screen: { detach() {} }, topology: null,
+        note() {}, status() {}, idle() {}, isReplaced: () => false, onEnd() {},
+      });
+      sess.questions.connect('http://127.0.0.1:8091');
+      for (const t of ['step 1', 'step 2']) assert.equal(await capturedAsk({ instructions: 'sys', after: [{ type: 'text', text: t }], silent: true }), '{"do":"done"}');
+      assert.equal(calls.length, 3);
+      assert.deepEqual(calls[0].body.chat_template_kwargs, { enable_thinking: false });
+      for (const i of [1, 2]) {
+        assert.equal(calls[i].href, 'http://127.0.0.1:8092/v1/chat/completions');
+        assert.equal(calls[i].body.chat_template_kwargs, undefined, `Call #${i} uses worker adapter (adapter=${adapter})`);
+      }
+      sess.end('done');
+    }
+  } finally {
+    [globalThis.fetch, globalThis.WebSocket] = [origFetch, origWs];
+  }
 });
