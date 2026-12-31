@@ -3,30 +3,34 @@
 
 export * from './ir.mjs';
 export * from './gameplay_codec.mjs';
+import { parseTurnIntent as parseRoleTurnIntent } from '../lib/intent_cues.mjs';
 import { isSensitiveControl } from '../lib/observation_store.mjs';
-import { decodeDragToolCall, extractSurfaceToolCall, installModelDragAndSurfaceCodecs, UNSUPPORTED_DRAG_RESULT as MODEL_UNSUPPORTED_DRAG } from './drag.mjs';
-import {
-  buildEscalationTopology, buildTurnIntentRequest, classifyFastUtterance, createEscalationNode, DEFAULT_ASR_MODEL,
-  encodePcm16Wav, fastAsr, shouldEscalatePlan, TURN_INTENT_SCHEMA, turnIntentToIntentIR, wavToBase64,
-} from './fast_asr.mjs';
+import { inferLanguageFromScripts } from '../lib/text.mjs';
 import { decodeGameplayPlanFields, encodeGameplayPlannerContent, encodeQwenGameplayParts, wrapMolmoGameplayCodec } from './gameplay_codec.mjs';
 import {
   asIntent, asPlan, asSpeech, decodeVerifierText, isConfirmedIntentSafe, isConfirmPhase, isExtraOpAdvertised,
   isOpSupported, markDragDecoderInstalled, normalizePointToView, parseJsonLoose, PERSONAL_REFUSAL,
   resolvePointToControl, UNSUPPORTED_DRAG_RESULT, VALID_INTENT_ACTIONS,
 } from './ir.mjs';
-import { DEFAULT_MINICPM_MODEL, isMiniCpmModelId, minicpmO, parseMiniCpmXmlToolCall, stripThinkingBlocks } from './minicpm_o.mjs';
 import { convertPeerPointToAdapterSpace } from './molmo_history.mjs';
 import { molmoweb2 as rawMolmoweb2 } from './molmoweb2.mjs';
 import * as qwenRoleCalls from './qwen_omni/calls.mjs';
 import * as qwenRoleWords from './qwen_omni/index.mjs';
-import { audioPart, createRequestBuilder } from './request.mjs';
+import { audioPart, createRequestBuilder as createRoleBuilder } from './request.mjs';
 
 export const molmoweb2 = wrapMolmoGameplayCodec(rawMolmoweb2);
 const CONFIRM_CHOICE_SCHEMA = Object.freeze({ type: 'object', additionalProperties: false, required: ['answer'], properties: { answer: { type: 'string', enum: ['yes', 'not_yes'] } } });
 const BASE_JSON_OPS = Object.keys({ click: 1, type: 1, scroll: 1, key: 1, hotkey: 1, wait: 1, tell: 1, done: 1 });
 const TAB_JSON_OPS = ['open_tab', 'switch_tab', 'navigate', 'back', 'forward'];
-const qwenRoleReq = createRequestBuilder(qwenRoleCalls, { nativeTools: false, structuredJson: false, continueFinalMessage: true, logprobs: true, duplexTools: true });
+const ROLE_ACT_MAP = { stop: 'stop', confirm_no: 'agree_no', confirm_yes: 'agree_yes', modify: 'change', aside: 'aside', task: 'new' };
+function mapRoleTurnIntent(tiRaw, transcript = '', language = '') {
+  const [lang, ti] = [language || inferLanguageFromScripts(transcript, 'en'), parseRoleTurnIntent(tiRaw, { strict: false, rejectBadConfirm: true })];
+  if (!ti) return { irKind: 'intent', action: (tiRaw?.turn_act === 'confirm_yes' || String(tiRaw ?? '').includes('confirm_yes')) ? 'agree_no' : 'unclear', transcript, inEnglish: transcript, language: lang, urgent: false, confidence: 0, uncertain: true, turnIntent: null };
+  const [act, defer] = [ROLE_ACT_MAP[ti.turn_act] || 'new', ti.uncertain === true];
+  const conf = defer && ti.turn_act !== 'aside' ? 0.65 : ti.turn_act === 'stop' ? 0.99 : (ti.turn_act === 'confirm_yes' || ti.turn_act === 'confirm_no') ? 0.98 : ti.turn_act === 'aside' ? 0.92 : 0.9;
+  return { irKind: 'intent', action: act, transcript, inEnglish: transcript, language: lang, urgent: !defer && (ti.turn_act === 'stop' || ti.turn_act === 'confirm_no'), confidence: conf, ...(defer && { uncertain: true }), turnIntent: ti };
+}
+const qwenRoleReq = createRoleBuilder(qwenRoleCalls, { nativeTools: false, structuredJson: false, continueFinalMessage: true, logprobs: true, duplexTools: true });
 const isAsciiAlpha = (c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 const letterToNum = (s) => (typeof s === 'string' && s.length >= 1 && s.length <= 2 && [...s].every(isAsciiAlpha) ? [...s.toUpperCase()].reduce((n, c) => 26 * n + c.charCodeAt(0) - 64, 0) : Number(s));
 const numToLetter = (n) => (n > 26 ? numToLetter(Math.floor((n - 1) / 26)) + numToLetter(((n - 1) % 26) + 1) : String.fromCharCode(64 + n));
@@ -38,7 +42,7 @@ function decodeRoleListener(text, obj, ir = {}, ctx = {}) {
   const failClosed = () => asIntent({ action: confirm ? 'agree_no' : 'unclear', transcript: confirm ? 'not_yes' : '', language: lang, confidence: 0, urgent: false });
   const isTalk = Boolean(confirm || ctx?.midJob || (ctx?.turnPhase && ctx.turnPhase !== 'initial') || isTalkPhaseParts(ctx?.parts));
   if (obj?.turn_act) {
-    const mapped = turnIntentToIntentIR(obj, obj.transcript ?? text, lang);
+    const mapped = mapRoleTurnIntent(obj, obj.transcript ?? text, lang);
     return confirm && !isConfirmedIntentSafe(mapped, reqScope) ? failClosed() : mapped;
   }
   if (obj?.answer === 'yes' || obj?.answer === 'not_yes') {
@@ -351,15 +355,21 @@ export function intentToWireText(intent, parts = {}) {
   return intent?.transcript ?? '';
 }
 
+// Single model-selection entry point for the entire application.
+// No file outside `models/` may import a specific model subfolder directly.
+import * as qwenCalls from './qwen_omni/calls.mjs';
+import { buildEscalationTopology, buildTurnIntentRequest, classifyFastUtterance, createEscalationNode, DEFAULT_ASR_MODEL, encodePcm16Wav, fastAsr, shouldEscalatePlan, TURN_INTENT_SCHEMA, turnIntentToIntentIR, wavToBase64 } from './fast_asr.mjs';
 registerRoleAdapter('fast_asr', fastAsr);
 export { buildEscalationTopology, buildTurnIntentRequest, classifyFastUtterance, createEscalationNode, DEFAULT_ASR_MODEL, encodePcm16Wav, fastAsr, shouldEscalatePlan, TURN_INTENT_SCHEMA, turnIntentToIntentIR, wavToBase64 };
+import { DEFAULT_MINICPM_MODEL, isMiniCpmModelId, minicpmO, parseMiniCpmXmlToolCall, stripThinkingBlocks } from './minicpm_o.mjs';
+import * as qwenWords from './qwen_omni/index.mjs';
+import { createRequestBuilder } from './request.mjs';
 export const DEFAULT_QWEN_MODEL = 'Qwen/Qwen3-Omni-30B-A3B-Instruct';
 export { DEFAULT_MINICPM_MODEL, isMiniCpmModelId, parseMiniCpmXmlToolCall, stripThinkingBlocks };
-const qwenOmni = { id: 'qwen_omni', label: 'Qwen3-Omni (vLLM-Omni)', calls: qwenRoleCalls, capabilities: { nativeTools: false, structuredJson: true, continueFinalMessage: true, logprobs: true, duplexTools: true }, words: qwenRoleWords };
+const qwenOmni = { id: 'qwen_omni', label: 'Qwen3-Omni (vLLM-Omni)', calls: qwenCalls, capabilities: { nativeTools: false, structuredJson: true, continueFinalMessage: true, logprobs: true, duplexTools: true }, words: qwenWords };
 
 const REGISTRY = new Map([[qwenOmni.id, qwenOmni], [minicpmO.id, minicpmO]]);
 let current = qwenOmni;
-
 export const listModels = () => [...REGISTRY.values()].map(({ id, label, capabilities }) => ({ id, label, capabilities }));
 export const activeModel = () => current;
 export function modelFor(id) {
@@ -367,17 +377,16 @@ export function modelFor(id) {
   if (!adapter) throw new Error(`Unknown model adapter: ${id}`);
   return { adapter, argumentsOf: adapter.calls.argumentsOf, ...createRequestBuilder(adapter.calls, adapter.capabilities) };
 }
-export function registerModel(id, adapter) { REGISTRY.set(id, { id, ...adapter, words: { ...qwenRoleWords, ...adapter.words } }); }
-
-export let { argumentsOf } = qwenRoleCalls;
-export let { requestQuestion, question, parseRequest, leadsOf } = createRequestBuilder(qwenRoleCalls, qwenOmni.capabilities);
+export const registerModel = (id, adapter) => { REGISTRY.set(id, { id, ...adapter, words: { ...qwenWords, ...adapter.words } }); };
+export let { argumentsOf } = qwenCalls;
+export let { requestQuestion, question, parseRequest, leadsOf } = createRequestBuilder(qwenCalls, qwenOmni.capabilities);
 export let {
   agreement, agreeing, askEachDone, askMade, askPairs, askWhere, askWhichIsTrue, begun, belonging, belongingNews,
   BLOCKS_QUESTION, changing, clicking, COLOUR_QUESTION, computer, dictating, doing, drawings, entering, examples,
   finishing, halting, joined, listing, live, moments, nicknamed, pointing, practice, reallyStopping, recalling,
   recallingAgain, reply, replying, rules, sending, stopping, tables, talk, tell, transcribing, translating,
   whichParts, writeDown,
-} = qwenRoleWords;
+} = qwenWords;
 
 export function selectModel(id) {
   const built = modelFor(id);
@@ -411,10 +420,7 @@ export function inferAdapterForModel(modelId) {
   return '';
 }
 
-export function resolveAdapterForModel(modelId) {
-  const id = inferAdapterForModel(modelId);
-  return (id && REGISTRY.get(id)) || current;
-}
+export const resolveAdapterForModel = (modelId) => REGISTRY.get(inferAdapterForModel(modelId)) || current;
 
 export function syncModelAdapterControls(modelEl, adapterEl) {
   const syncFromModel = () => {
@@ -437,8 +443,6 @@ export function syncModelAdapterControls(modelEl, adapterEl) {
 }
 
 export * from './qwen_omni/index.mjs';
-installModelDragAndSurfaceCodecs({
-  adapterCapabilities, asPlan, getRoleAdapter, isOpSupported,
-  listRoleAdapters, markDragDecoderInstalled, moments: null, registerRoleAdapter,
-});
+import { decodeDragToolCall, extractSurfaceToolCall, installModelDragAndSurfaceCodecs, UNSUPPORTED_DRAG_RESULT as MODEL_UNSUPPORTED_DRAG } from './drag.mjs';
+installModelDragAndSurfaceCodecs({ adapterCapabilities, asPlan, getRoleAdapter, isOpSupported, listRoleAdapters, markDragDecoderInstalled, moments: null, registerRoleAdapter });
 export { decodeDragToolCall, extractSurfaceToolCall, installModelDragAndSurfaceCodecs, MODEL_UNSUPPORTED_DRAG };

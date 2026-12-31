@@ -2498,12 +2498,12 @@ like job, names that sound alike, 3
 ## job, names that sound alike, 5
 like job, names that sound alike, 4
 @ 2:23 -0
-+       "- false. So: click button \"send forward\" (the page changed)",
++       "- click button \"send forward\" (the page changed)",
 
 ## job, names that sound alike, 6
 like job, names that sound alike, 5
 @ 2:24 -0
-+       "- false. So: click button \"send forward\" (nothing was done: duplicate_operation)",
++       "- click button \"send forward\" (nothing was done: duplicate_operation)",
 
 ## job, a name on an earlier page, 1
 like squares, a stop while it clicks
@@ -2637,17 +2637,17 @@ like job, scrolling to and fro, 3
 ## job, scrolling to and fro, 5
 like job, scrolling to and fro, 4
 @ 2:23 -0
-+       "- false. So: scroll up in the page (the page changed: moved up, the top is reached)",
++       "- scroll up in the page (the page changed: moved up, the top is reached)",
 
 ## job, scrolling to and fro, 6
 like job, scrolling to and fro, 5
 @ 2:24 -0
-+       "- false. So: scroll down in the page (refused, this step has been to the end already, and all of the page was on the list. Not used yet on this page: A (text field), B (button \"More\"))",
++       "- scroll down in the page (refused, this step has been to the end already, and all of the page was on the list. Not used yet on this page: A (text field), B (button \"More\"))",
 
 ## job, scrolling to and fro, 7
 like job, scrolling to and fro, 6
 @ 2:25 -0
-+       "- false. So: say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
 
 ## job, nothing happens, 1
 like squares, a stop while it clicks
@@ -2698,12 +2698,12 @@ like job, nothing happens, 4
 ## job, nothing happens, 6
 like job, nothing happens, 5
 @ 2:23 -0
-+       "- false. So: click button \"More\" (refused, this step did nothing twice. Not used yet on this page: A (text field))",
++       "- click button \"More\" (refused, this step did nothing twice. Not used yet on this page: A (text field))",
 
 ## job, nothing happens, 7
 like job, nothing happens, 6
 @ 2:24 -0
-+       "- false. So: click button \"More\" (nothing changed)",
++       "- click button \"More\" (nothing changed)",
 
 ## job, on and off again, 1
 like look 1, Press Submit.
@@ -2721,12 +2721,12 @@ like job, on and off again, 1
 ## job, on and off again, 3
 like job, on and off again, 2
 @ 2:16 -0
-+       "- false. So: click button \"More\" (not clicked again: it is marked already, and a second click would take that back. If nothing else is left to do, say that the job is done)",
++       "- click button \"More\" (not clicked again: it is marked already, and a second click would take that back. If nothing else is left to do, say that the job is done)",
 
 ## job, on and off again, 4
 like job, on and off again, 3
 @ 2:17 -0
-+       "- false. So: click button \"More\" (nothing was done: duplicate_operation)",
++       "- click button \"More\" (nothing was done: duplicate_operation)",
 
 ## job, round in a circle, 1
 like job, on and off again, 4
@@ -2741,22 +2741,22 @@ like job, round in a circle, 1
 ## job, round in a circle, 3
 like job, round in a circle, 2
 @ 2:16 -0
-+       "- false. So: click button \"More\" (the page \"Library\" is open now)",
++       "- click button \"More\" (the page \"Library\" is open now)",
 
 ## job, round in a circle, 4
 like job, round in a circle, 3
 @ 2:17 -0
-+       "- false. So: click text field (the page \"Book\" is open now)",
++       "- click text field (the page \"Book\" is open now)",
 
 ## job, round in a circle, 5
 like job, round in a circle, 4
 @ 2:18 -0
-+       "- false. So: click button \"More\" (the page \"Library\" is open now)",
++       "- click button \"More\" (the page \"Library\" is open now)",
 
 ## job, round in a circle, 6
 like job, round in a circle, 5
 @ 2:19 -0
-+       "- false. So: click text field (refused, this step and the one after it only go round in a circle)",
++       "- click text field (refused, this step and the one after it only go round in a circle)",
 
 ## job, answers that are no step, 1
 like job, round in a circle, 6
@@ -2771,12 +2771,12 @@ like job, answers that are no step, 1
 ## job, answers that are no step, 3
 like job, answers that are no step, 2
 @ 2:16 -0
-+       "- false. So: click \"Blog\" (nothing was done: nothing on the list is called \"Blog\")",
++       "- click \"Blog\" (nothing was done: nothing on the list is called \"Blog\")",
 
 ## job, answers that are no step, 4
 like job, answers that are no step, 3
 @ 2:17 -0
-+       "- false. So: click text field (nothing changed)",
++       "- click text field (nothing changed)",
 
 ## job, more steps than are told, 1
 like job, answers that are no step, 4
@@ -2896,7 +2896,7 @@ like job, more steps than are told, 22
 ## job, more steps than are told, 24
 like job, more steps than are told, 23
 @ 2:16 -0
-+       "- false. So: say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
++       "- say that the job is done (nothing was clicked, typed or chosen on this page yet, so the job is not done: what the job asks for has to be done or chosen on the page)",
 
 ## job, a link that leaves, 1
 like look 1, Press Submit.
@@ -2914,7 +2914,7 @@ like job, a link that leaves, 1
 ## job, a link that leaves, 3
 like job, a link that leaves, 2
 @ 2:16 -0
-+       "- false. So: click link \"News\" (the page changed)",
++       "- click link \"News\" (the page changed)",
 
 ## job, pages of results, 1
 like look 1, Press Submit.
@@ -2973,7 +2973,7 @@ like job, pages of results, 1
 ## job, pages of results, 3
 like job, pages of results, 2
 @ 2:16 -0
-+       "- false. So: click link \"Eve\" (the page changed)",
++       "- click link \"Eve\" (the page changed)",
 
 ## job, tabs that were looked at, 1
 like job, pages of results, 3
@@ -3019,7 +3019,7 @@ like job, an offer that nobody took, 1
 ## job, an offer that nobody took, 3
 like job, an offer that nobody took, 2
 @ 2:16 -0
-+       "- false. So: click text field \"From\" (the page changed)",
++       "- click text field \"From\" (the page changed)",
 @ 2:19 -1
 @ 2:24 -2
 +       "- The page offered \"Oslo, Norway\" for \"From\" when \"Oslo\" was typed (A). Nobody clicked it, and it is gone now. Typing there again brings it back.",
@@ -3051,12 +3051,12 @@ like job, words that are similar, 1
 ## job, words that are similar, 3
 like job, words that are similar, 2
 @ 2:16 -0
-+       "- false. So: click button \"Submit\" (the page changed)",
++       "- click button \"Submit\" (the page changed)",
 
 ## job, words that are similar, 4
 like job, words that are similar, 3
 @ 2:17 -0
-+       "- false. So: say that the job is done (not done yet: the job asks for \"water\", and B. checkbox \"water\" does not show it yet)",
++       "- say that the job is done (not done yet: the job asks for \"water\", and B. checkbox \"water\" does not show it yet)",
 
 ## job, shades of a colour, 1
 like look 1, Press Submit.
@@ -3084,7 +3084,7 @@ like job, shades of a colour, 1
 ## job, shades of a colour, 3
 like job, shades of a colour, 2
 @ 2:16 -0
-+       "- false. So: click button \"Submit\" (the page changed)",
++       "- click button \"Submit\" (the page changed)",
 
 ## job, tiles without a colour, 1
 like look 1, Press Submit.
@@ -3103,7 +3103,7 @@ like job, tiles without a colour, 1
 ## job, tiles without a colour, 3
 like job, tiles without a colour, 2
 @ 2:16 -0
-+       "- false. So: click button \"Submit\" (the page changed)",
++       "- click button \"Submit\" (the page changed)",
 
 ## job, blocks to count, 1
 like look 1, Press Submit.
@@ -3121,7 +3121,7 @@ like job, blocks to count, 1
 ## job, blocks to count, 3
 like job, blocks to count, 2
 @ 2:16 -0
-+       "- false. So: click button \"Submit\" (the page changed)",
++       "- click button \"Submit\" (the page changed)",
 
 ## job, too much on the plate, 1
 like look 1, Press Submit.
@@ -3161,7 +3161,7 @@ like job, too much on the plate, 1
 ## job, too much on the plate, 3
 like job, too much on the plate, 2
 @ 2:16 -0
-+       "- false. So: click button \"Order!\" (the page changed)",
++       "- click button \"Order!\" (the page changed)",
 
 ## job, a rare name, 1
 like look 1, Press Submit.
@@ -3179,7 +3179,7 @@ like job, a rare name, 1
 ## job, a rare name, 3
 like job, a rare name, 2
 @ 2:16 -0
-+       "- false. So: click button \"Send\" (the page changed)",
++       "- click button \"Send\" (the page changed)",
 
 ## job, an empty field, 1
 like look 1, Press Submit.
@@ -3198,7 +3198,7 @@ like job, an empty field, 1
 ## job, an empty field, 3
 like job, an empty field, 2
 @ 2:16 -0
-+       "- false. So: click button \"Send\" (the page changed)",
++       "- click button \"Send\" (the page changed)",
 
 ## job, a trash that nobody asked for, 1
 like squares, a stop while it clicks
@@ -3252,7 +3252,7 @@ like job, a trash that nobody asked for, 3
 ## job, a trash that nobody asked for, 5
 like job, a trash that nobody asked for, 4
 @ 2:23 -0
-+       "- false. So: click item \"Ann Hello there\" (the page changed)",
++       "- click item \"Ann Hello there\" (the page changed)",
 
 ## job, a yes by voice, then the next one, 1
 like look 1, Press Submit.
@@ -3275,12 +3275,12 @@ like job, a yes by voice, then the next one, 1
 ## job, a yes by voice, then the next one, 3
 like job, a yes by voice, then the next one, 2
 @ 2:16 -0
-+       "- false. So: click button \"Send\" (nothing was done: refused_unchanged_precondition)",
++       "- click button \"Send\" (nothing was done: refused_unchanged_precondition)",
 
 ## job, a yes by voice, then the next one, 4
 like job, a yes by voice, then the next one, 3
 @ 2:17 -0
-+       "- false. So: say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"trash\" for \"Ann Hello there\"))",
++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (item \"trash\" for \"Ann Hello there\"))",
 
 ## job, a yes by voice, then the next one, 5
 like squares, a stop while it clicks
@@ -3389,7 +3389,7 @@ like job, a last press that is left to the user, 1
 ## job, a last press that is left to the user, 3
 like job, a last press that is left to the user, 2
 @ 2:16 -0
-+       "- false. So: click button \"Submit\" (the page changed)",
++       "- click button \"Submit\" (the page changed)",
 
 ## job, a last press that is left to the user, 4
 like squares, a stop while it clicks
@@ -3450,17 +3450,17 @@ like job, something that was not said, 1
 ## job, something that was not said, 3
 like job, something that was not said, 2
 @ 2:16 -0
-+       "- false. So: type \"SW1A 2AA\" into text field \"Postcode\" (the page changed)",
++       "- type \"SW1A 2AA\" into text field \"Postcode\" (the page changed)",
 
 ## job, something that was not said, 4
 like job, something that was not said, 3
 @ 2:17 -0
-+       "- false. So: click button \"Order\" (the page changed)",
++       "- click button \"Order\" (the page changed)",
 
 ## job, something that was not said, 5
 like job, something that was not said, 4
 @ 2:18 -0
-+       "- false. So: click button \"Order\" (nothing was done: duplicate_operation)",
++       "- click button \"Order\" (nothing was done: duplicate_operation)",
 
 ## job, something that was not said, 6
 like squares, a stop while it clicks
@@ -3601,12 +3601,12 @@ like job, changed by typing after a stop of the page, 2
 ## job, changed by typing after a stop of the page, 4
 like job, changed by typing after a stop of the page, 3
 @ 2:16 -0
-+       "- false. So: click button \"Submit\" (refused, this step did nothing twice. Not used yet on this page: A (text field))",
++       "- click button \"Submit\" (refused, this step did nothing twice. Not used yet on this page: A (text field))",
 
 ## job, changed by typing after a stop of the page, 5
 like job, changed by typing after a stop of the page, 4
 @ 2:17 -0
-+       "- false. So: click button \"Submit\" (nothing changed)",
++       "- click button \"Submit\" (nothing changed)",
 
 ## job, changed by typing after a stop of the page, 6
 like squares, a stop while it clicks
@@ -3672,8 +3672,8 @@ like look 1, Press Submit.
 +       "The job: Go to Ben.",
 @ 2:15 -1
 +       "- 2 times: click button \"Submit\" (nothing changed)",
-+       "- false. So: click button \"Submit\" (refused, this step did nothing twice. Not used yet on this page: A (text field))",
-+       "- false. So: click button \"Submit\" (nothing changed)",
++       "- click button \"Submit\" (refused, this step did nothing twice. Not used yet on this page: A (text field))",
++       "- click button \"Submit\" (nothing changed)",
 
 ## job, a second half, 1
 like squares, a stop while it clicks
@@ -4082,7 +4082,7 @@ like job, an answer in words, 1
 ## job, an answer in words, 3
 like job, an answer in words, 2
 @ 2:16 -0
-+       "- false. So: tell the person \"At ten.\" (not told yet, these words do not stand on the page like this)",
++       "- tell the person \"At ten.\" (not told yet, these words do not stand on the page like this)",
 
 ## job, an answer about somebody who is not there, 1
 like look 1, Press Submit.
@@ -4100,7 +4100,7 @@ like job, an answer about somebody who is not there, 1
 ## job, an answer about somebody who is not there, 3
 like job, an answer about somebody who is not there, 2
 @ 2:16 -0
-+       "- false. So: say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for? Not used yet on this page: A (button \"More\"))",
++       "- say that the job is done (the job asks to be told something, and nothing was told yet; the page asks first: is everything done that the job asks for? Not used yet on this page: A (button \"More\"))",
 
 ## job, an answer that is cut off, 1
 like look 1, Press Submit.
@@ -4324,7 +4324,7 @@ like job, an answer in words, 2
 ## without “twice”, job, scrolling to and fro, 6
 like job, scrolling to and fro, 6
 @ 2:24 -1
-+       "- false. So: scroll down in the page (the page changed)",
++       "- scroll down in the page (the page changed)",
 
 ## with “multiTab”, job, changed by typing after a stop of the page, 8
 like job, changed by typing after a stop of the page, 8
@@ -4336,7 +4336,7 @@ like job, changed by typing after a stop of the page, 8
 ## without “scrolled”, job, scrolling to and fro, 6
 like job, scrolling to and fro, 6
 @ 2:24 -1
-+       "- false. So: scroll down in the page (the page changed)",
++       "- scroll down in the page (the page changed)",
 
 ## without “named”, job, answers that are no step, 3
 like job, answers that are no step, 3
@@ -4351,12 +4351,12 @@ like job, a link that leaves, 2
 ## without “doneCheck”, job, scrolling to and fro, 7
 like job, scrolling to and fro, 7
 @ 2:25 -1
-+       "- false. So: say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"More\"))",
++       "- say that the job is done (the page asks first: is everything done that the job asks for? Not used yet on this page: A (text field), B (button \"More\"))",
 
 ## without “stuck”, job, names that sound alike, 6
 like job, names that sound alike, 6
 @ 2:23 -2
-+       "- false. So: 2 times: click button \"send forward\" (the page changed)",
++       "- 2 times: click button \"send forward\" (the page changed)",
 
 ## without “more”, look 7, Forward Ann Ben's latest email.
 like look 7, Forward Ann Ben's latest email.

@@ -678,7 +678,7 @@ test('N=2 cross-dialect planners collaborate via iterate (propose_critique & deb
   const qwenDocPlan = decodeRole('qwen_omni', 'planner', 'Select Dr. Brooks.\n{"do":"type","on":"G","text":"Dr. Martin Brooks"}', { controls: [...cafeMapControls, ...docControls] });
   docControls[0].tag = 'G';
   assert.equal(planToJobStep({ ...qwenDocPlan, targetId: 7 }, docControls).text, 'Dr. Martin Brooks, General medicine', 'qwen_omni dropdown prefix must snap to unique full option');
-  assert.equal(planToJobStep(asPlan({ op: 'type', targetId: 7, text: 'Doctor Brooks' }), docControls).text, 'Dr. Martin Brooks, General medicine', 'Doctor Brooks token match must snap uniquely');
+  assert.equal(planToJobStep(asPlan({ op: 'type', targetId: 7, text: 'Dr. Brooks' }), docControls).text, 'Dr. Martin Brooks, General medicine', 'Dr. Brooks non-prefix surface-token subset must snap uniquely');
   assert.equal(
     isPlanFalsified(asPlan({ op: 'type', targetId: 7, text: 'Dr. Martin Brooks' }), [{ said: 'type "Dr. Martin Brooks" into dropdown "Doctor"', result: 'nothing was done: there is no option "Dr. Martin Brooks"' }], docControls),
     true,
