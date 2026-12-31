@@ -455,7 +455,7 @@ test('what is counted from the other side, or has something missing, is told by 
   assert.equal(lacking(homes), 'Without "dog": flat 3');
   assert.equal(lacking(homes.slice(0, 3)), '');
   const third = (text) => lacking(homes.map((one, at) => (at === 2 ? { ...one, text } : one)));
-  for (const text of ['Cleo; 2 dogs', 'Cleo; Dog, cat', 'Cleo; with his whole family; do…']) assert.equal(third(text), '', text);
+  for (const text of ['Cleo; dog: 2', 'Cleo; Dog, cat', 'Cleo; with his whole family; do…']) assert.equal(third(text), '', text);
   // In a list the first column only names its rows.
   const rooms = ['Alder', 'Birch', 'Cedar', 'Elm'].map((name, at) => ({ name, out: '', cells: [cell(0, 1 + 2 * at, name), cell(1, 2 + 2 * at, 'Desk; Wifi')] }));
   const list = { ...table, grid: { kind: 'table', columns: ['Room', 'Offers'], heads: [], rows: rooms } };
