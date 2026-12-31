@@ -141,6 +141,15 @@ function isStopAlonePhrase(phrase) {
   });
 }
 
+export const createDictationCommandClassifier = (classifyFn) => async (segment, signal) => {
+  if (typeof classifyFn !== 'function' || hasQuotedPhrase(segment)) return { command: 'literal', uncertain: false };
+  const res = await classifyFn(segment, signal);
+  if (!res || typeof res !== 'object') return null;
+  const cmd = ['stop_dictation', 'undo', 'newline', 'paragraph', 'literal'].includes(res.command)
+    ? res.command : (res.turn_act === 'stop' || res.action === 'stop' ? 'stop_dictation' : '');
+  return cmd ? { command: cmd, uncertain: Boolean(res.uncertain), ...(res.text !== undefined && { text: res.text }), ...(res.rest !== undefined && { rest: res.rest }) } : null;
+};
+
 export function classifyDictationCommand(segment, { alone = false, structured = null } = {}) {
   if (hasQuotedPhrase(segment)) return { command: 'literal', phrase: '', matchedStop: '' };
   if (structured && typeof structured === 'object' && ['stop_dictation', 'undo', 'newline', 'paragraph', 'literal'].includes(structured.command)) {
@@ -161,15 +170,9 @@ export function classifyDictationCommand(segment, { alone = false, structured = 
 
 // Every part goes to its full stop or comma (skipping paired quotes) and has the space after it, so together they are the text again.
 function partsOf(rawText) {
-  const text = String(rawText ?? '');
-  const out = [];
-  let i = 0;
-  while (i < text.length) {
-    const start = i;
-    while (i < text.length && !CLAUSE_PUNCT.has(text[i])) {
-      const qEnd = findQuotedEnd(text, i);
-      i = qEnd > i ? qEnd : i + 1;
-    }
+  const [text, out] = [String(rawText ?? ''), []];
+  for (let i = 0, start = 0; i < text.length; start = i) {
+    while (i < text.length && !CLAUSE_PUNCT.has(text[i])) { const qEnd = findQuotedEnd(text, i); i = qEnd > i ? qEnd : i + 1; }
     while (i < text.length && CLAUSE_PUNCT.has(text[i])) i += 1;
     while (i < text.length && text[i].trim() === '') i += 1;
     if (i > start) out.push(text.slice(start, i));
@@ -177,11 +180,7 @@ function partsOf(rawText) {
   return out;
 }
 
-function trimTrailingSpaces(str) {
-  let end = str.length;
-  while (end > 0 && str[end - 1] === ' ') end -= 1;
-  return str.slice(0, end);
-}
+const trimTrailingSpaces = (str) => { let end = str.length; while (end > 0 && str[end - 1] === ' ') end -= 1; return str.slice(0, end); };
 
 // What there is to type in a sentence, how often something has to be taken back before, and what came after a stop.
 export function dictatedIn(text, structured = null) {
@@ -412,8 +411,7 @@ class Dictation {
 
   async #type(text, signal = this.#session.signal) {
     if (signal?.aborted || !this.#language) return undefined;
-    const { screen, note } = this.#parts;
-    const structured = typeof this.#parts.commandOf === 'function' ? await this.#parts.commandOf(text, signal) : null;
+    const { screen, note, commandOf } = this.#parts, structured = typeof commandOf === 'function' ? await commandOf(text, signal) : null;
     if (signal?.aborted || !this.#language) return undefined;
     const { words, unsays, isOver, rest } = dictatedIn(text, structured);
     const steps = Array(unsays).fill(['take back the last words', () => screen.unsay()]);

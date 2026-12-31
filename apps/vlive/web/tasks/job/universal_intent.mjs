@@ -147,6 +147,7 @@ export function parseTurnIntent(raw, opts = {}) {
   const optMeta = {
     ...(o.language && { language: String(o.language) }), ...(o.canonicalGoal && { canonicalGoal: String(o.canonicalGoal) }),
     ...(typeof o.target_reference === 'string' && o.target_reference && { target_reference: o.target_reference }),
+    ...(typeof o.confidence === 'number' && Number.isFinite(o.confidence) && { confidence: o.confidence }),
     ...parseQtyFields(o, reqsOf(o.requirements), opts?.utterance ?? o.utterance ?? ''),
   };
   if (!TURN_ACTS.has(o.turn_act) && o.action in ACTION_TO_TURN_ACT && typeof o.continuation === 'boolean' && o.permissions && typeof o.permissions === 'object') {

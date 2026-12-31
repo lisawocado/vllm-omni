@@ -43,7 +43,7 @@ export function inferIntentSemantics(spec = {}, priorPermissions = null) {
   return createIntentRecord({ ...enriched, ...parseIntentLexicalCues(enriched, priorPermissions, { commitVerbs: COMMIT_VERBS, commitCjk: COMMIT_CJK }) });
 }
 
-export function authorizeOperation({ proposal, intent = null, observation = null, graph = null, priorApproval = null, questionId = '', taskRevision = 0, requiresApproval = false, heldReason = '', refusedReason = '', screen = null, supportedOps = null } = {}) {
+export function authorizeOperation({ proposal, intent = null, observation = null, graph = null, priorApproval = null, questionId = '', taskRevision = 0, requiresApproval = false, heldReason = '', refusedReason = '', screen = null, supportedOps = null, fixes = null } = {}) {
   const rawPropStep = proposal?.proposedStep ?? {};
   const step = normalizeActionStep(rawPropStep);
   const [actionKind, submitControls, gameSurfaceActive] = [String(step.do || 'unknown'), (observation?.controls ?? []).filter(isCommitControl), Boolean(observation?.gameSurfaceActive)];
@@ -94,14 +94,16 @@ export function authorizeOperation({ proposal, intent = null, observation = null
   const requestedQty = subjQty.quantitySource === 'explicit_structured' ? subjQty.quantity : (hasMultiRefs ? 1 : Math.max(1, Number(intent?.requestedQuantity) || 1));
   let [occupiedTargetUnits, lastExecMatchId] = [0, ''];
   if (graph && !isFocusFieldClick && !IDEMPOTENT_OPS.has(actionKind)) {
-    const inFlightIds = new Set((graph.activeAttempts?.() ?? []).map((a) => a.decisionId));
-    for (const d of turnDecs) {
-      if (d.verdict !== 'authorized' || IDEMPOTENT_OPS.has(d.operation?.actionKind)) continue;
-      const op = d.operation;
+    const [inFlightIds, checkHistoryDups] = [new Set((graph.activeAttempts?.() ?? []).map((a) => a.decisionId)), fixes?.stuck !== false];
+    for (let i = turnDecs.length - 1; i >= 0; i -= 1) {
+      const d = turnDecs[i], op = d.operation;
+      if (d.verdict !== 'authorized' || IDEMPOTENT_OPS.has(op?.actionKind)) continue;
       if (!((op?.targetKey === targetKey || op?.structKey === structKey) && op?.canonicalKind === canonicalKind && op?.valueDigest === valueDigest)) continue;
       const ev = graph.deriveDecisionEvidence ? graph.deriveDecisionEvidence(d.decisionId) : graph.deriveOperationEvidence(d.operationId);
-      const isPendingOrDone = inFlightIds.has(d.decisionId) || (ev.dispatches.length > 0 && (ev.receipt === null || ev.receipt?.status === 'ok' || ev.receipt?.status === 'unknown'));
-      if (isPendingOrDone && (inFlightIds.has(d.decisionId) || op?.preControlStateSig === preControlStateSig)) { occupiedTargetUnits += 1; lastExecMatchId = d.operationId; }
+      const isInFlight = inFlightIds.has(d.decisionId);
+      const isDone = checkHistoryDups && ev.dispatches.length > 0 && (ev.receipt === null || ev.receipt?.status === 'ok' || ev.receipt?.status === 'unknown');
+      if (!isInFlight && !isDone) continue;
+      if (isInFlight || op?.preControlStateSig === preControlStateSig) { occupiedTargetUnits += 1; lastExecMatchId ||= d.operationId; } else break;
     }
   }
   const isDup = Boolean(graph && !requiresApproval && !priorApproval && occupiedTargetUnits >= requestedQty);
@@ -145,7 +147,19 @@ export function authorizeOperation({ proposal, intent = null, observation = null
   if (graph) {
     const effRcpts = latestReceiptsByAttempt(graph.receipts());
     const gameScoped = Boolean(!isCommit && !resolved.control && gameSurfaceActive && observation?.gameplayStateSig);
-    const sameUnv = (d) => gameScoped ? (d.operation?.targetKey === targetKey && d.operation?.preControlStateSig === preControlStateSig) : (d.operation?.targetKey === targetKey || d.operation?.structKey === structKey || (isCommit && d.operation?.isCommit));
+    const curIds = new Set((observation?.controls ?? []).map((c) => (c?.id != null ? String(c.id) : '')).filter(Boolean));
+    const isRemountedUnv = (d) => {
+      if (!resolved.control || d.operation?.canonicalKind !== canonicalKind) return false;
+      const ts = d.operation?.targetSpec;
+      if (!ts || ts.kind !== 'control' || ts.envInstanceId !== envInstanceId || ts.surfaceKey !== surfaceKey || Number(ts.docGeneration) !== docGeneration) return false;
+      if (!ts.localControlId || curIds.has(String(ts.localControlId))) return false;
+      const dEv = graph.deriveDecisionEvidence ? graph.deriveDecisionEvidence(d.decisionId) : graph.deriveOperationEvidence(d.operationId);
+      const srcCtrls = dEv?.sourceObs?.controls ?? [];
+      if (resolved.control.id != null && srcCtrls.some((c) => c?.id != null && String(c.id) === String(resolved.control.id))) return false;
+      const srcCtrl = srcCtrls.find((c) => c && [String(c.id ?? ''), String(c.tag ?? ''), String(c.n ?? '')].includes(String(ts.localControlId)));
+      return !srcCtrl || String(srcCtrl.kind ?? '').toLowerCase() === String(resolved.control.kind ?? '').toLowerCase();
+    };
+    const sameUnv = (d) => gameScoped ? (d.operation?.targetKey === targetKey && d.operation?.preControlStateSig === preControlStateSig) : (d.operation?.targetKey === targetKey || d.operation?.structKey === structKey || (isCommit && d.operation?.isCommit) || isRemountedUnv(d));
     const inheritedUnv = !priorApproval && Boolean(graph.hasInheritedUnresolved?.(targetKey, structKey, isCommit));
     const unverified = inheritedUnv || effRcpts.some((r) => r.status === 'unknown' && (r.operationId === operationId || graph.decisions().some((d) => d.operationId === r.operationId && sameUnv(d))));
     if (unverified && idempotency === 'non_idempotent') return decide('refused', 'unverified_prior_attempt');
@@ -208,7 +222,7 @@ export function recordScreenObservation(job, screen, pageEpoch = 0, extraNotices
   return job.latestObs;
 }
 
-export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCurrent, curSaid, curHeld, agreedYes, index, signal, notKnownText, dispatchTimeoutMs = 15000, onWish, takeFn }) {
+export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCurrent, curSaid, curHeld, agreedYes, index, signal, notKnownText, dispatchTimeoutMs = 15000, fixes = null, onWish, takeFn }) {
   if (signal?.aborted) return { outcome: { result: 'nothing was done: aborted', receiptStatus: 'refused' }, receipt: null, decision: null, effectiveHeld: { result: 'nothing was done: aborted' }, transportDropped: false, haltLostAck: false };
   syncJobIntent(job);
   const current = normalizeActionStep(rawCurrent);
@@ -216,7 +230,7 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
   const proposal = current ? graph.appendProposal({ turnId: `${job.jobId}:r${job.taskRevision}`, intentId: job.currentIntent?.intentId, sourceObsId: obs?.obsId, proposedStep: current, said: curSaid }) : null;
   if (curHeld?.asks) {
     if (index > 0) return { breakBatch: true };
-    const authDec = proposal && graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, requiresApproval: true, taskRevision: job.taskRevision, screen }));
+    const authDec = proposal && graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, requiresApproval: true, taskRevision: job.taskRevision, screen, fixes }));
     if (authDec?.verdict !== 'refused') {
       const questionId = String(curHeld.asks.questionId || `q_${authDec?.decisionId || Date.now()}`);
       job.asks = Object.freeze({ ...curHeld.asks, questionId, approvalBinding: authDec?.approvalBinding ?? null, requiredCommitScope: authDec?.operation?.isCommit ? 'submit_or_pay' : 'cart_or_draft' });
@@ -228,7 +242,7 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
   if (curHeld?.ends) {
     if (index > 0) return { breakBatch: true };
     if (curHeld.isDone) job.state = 'done';
-    else if (proposal) graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, heldReason: curHeld.ends, taskRevision: job.taskRevision, screen }));
+    else if (proposal) graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, heldReason: curHeld.ends, taskRevision: job.taskRevision, screen, fixes }));
     return { ends: curHeld.ends };
   }
   if (curHeld && index > 0) return { breakBatch: true };
@@ -239,21 +253,18 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
   const priorApproval = index === 0 ? (agreedYes?.approvalBinding ?? null) : null;
   const reserved = proposal
     ? (curHeld || scopeChanged
-      ? { decision: graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, priorApproval, questionId, heldReason: curHeld?.result ?? '', refusedReason: scopeChanged ? 'observation_source_changed' : '', taskRevision: job.taskRevision, screen })), dispatch: null }
-      : graph.authorizeAndReserveDispatch({ proposal, intent: job.currentIntent, observation: obs, priorApproval, questionId, taskRevision: job.taskRevision, screen }))
+      ? { decision: graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, priorApproval, questionId, heldReason: curHeld?.result ?? '', refusedReason: scopeChanged ? 'observation_source_changed' : '', taskRevision: job.taskRevision, screen, fixes })), dispatch: null }
+      : graph.authorizeAndReserveDispatch({ proposal, intent: job.currentIntent, observation: obs, priorApproval, questionId, taskRevision: job.taskRevision, screen, fixes }))
     : { decision: null, dispatch: null };
   const [authDec, disp] = [reserved.decision, reserved.dispatch];
   const effectiveHeld = curHeld ?? (scopeChanged ? { result: 'nothing was done: observation source changed before action' } : (authDec && authDec.verdict !== 'authorized' ? { result: `nothing was done: ${authDec.reason}` } : null));
   if (!effectiveHeld) onWish?.(curSaid);
   let [outcome, receipt, transportDropped, interruptedCode] = [effectiveHeld, null, false, ''];
   if (!effectiveHeld && disp) {
-    let [settled, timer, onAbort] = [false, null, null];
-    const rawPromise = withSerializedSurfaceDriver(screen, () => (signal?.aborted ? Promise.reject(Object.assign(new Error('aborted'), { __interrupted: 'INTERRUPTED' })) : Promise.resolve().then(() => takeFn(current))));
+    let [settled, timer] = [false, null];
+    const rawPromise = withSerializedSurfaceDriver(screen, () => (signal?.aborted ? Promise.reject(Object.assign(new Error('aborted'), { __preInputAborted: true })) : Promise.resolve().then(() => takeFn(current))));
     try {
       outcome = await new Promise((resolve, reject) => {
-        onAbort = () => !settled && reject(Object.assign(new Error('aborted'), { __interrupted: 'INTERRUPTED' }));
-        if (signal?.aborted) return onAbort();
-        signal?.addEventListener?.('abort', onAbort, { once: true });
         if (Number.isFinite(dispatchTimeoutMs) && dispatchTimeoutMs > 0) {
           timer = setTimeout(() => !settled && reject(Object.assign(new Error('dispatch timeout'), { __interrupted: 'DISPATCH_TIMEOUT' })), dispatchTimeoutMs);
           timer.unref?.();
@@ -261,7 +272,12 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
         rawPromise.then((v) => { settled = true; resolve(v); }, (e) => { settled = true; reject(e); });
       });
     } catch (err) {
-      interruptedCode = err?.__interrupted || (signal?.aborted ? 'INTERRUPTED' : '');
+      if (err?.__preInputAborted) {
+        const preHeld = { result: 'nothing was done: aborted', receiptStatus: 'refused' };
+        receipt = graph.appendReceipt(createReceiptRecord({ attemptId: disp.attemptId, operationId: authDec?.operationId, status: 'refused', code: 'INTERRUPTED_PRE_INPUT', stateDelta: { changed: false, effectOccurred: false, preInputRefused: true, structured: true }, error: 'aborted before dispatch' }));
+        return { outcome: preHeld, receipt, decision: authDec, effectiveHeld: preHeld, transportDropped: true, haltLostAck: false };
+      }
+      interruptedCode = err?.__interrupted || '';
       if (interruptedCode || isTransportDropError(err)) {
         [transportDropped, outcome] = [true, { result: notKnownText, receiptStatus: 'unknown', code: interruptedCode || 'LOST_ACK', error: err.message }];
         if (interruptedCode) {
@@ -274,7 +290,6 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
       }
     } finally {
       if (timer) clearTimeout(timer);
-      if (onAbort) signal?.removeEventListener?.('abort', onAbort);
     }
     const rc = classifyOutcomeReceipt(outcome, notKnownText);
     receipt = graph.appendReceipt(createReceiptRecord({ attemptId: disp.attemptId, operationId: authDec?.operationId, status: rc.status, code: rc.code, stateDelta: { ...rc.stateDelta, changed: rc.changed, structured: rc.structured }, notices: rc.notices, error: outcome?.error ?? '' }));
@@ -287,12 +302,21 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
   return { outcome, receipt, decision: authDec, effectiveHeld, transportDropped, haltLostAck: Boolean(transportDropped && authDec?.operation?.idempotency === 'non_idempotent') };
 }
 
+const DUPLEX_ACT_OPS = new Set(['click', 'drag', 'hover', 'key', 'hotkey', 'type', 'scroll', 'wait', 'done']);
+
 function violatesMixedPageGameplayGoalFit(job, step, resolvedControl) {
   if (!resolvedControl || !['type', 'dictate'].includes(String(step?.do ?? ''))) return false;
   if (resolvedControl.cell?.grid?.isGameBoard || String(resolvedControl.kind ?? '') === 'board') return false;
-  const goalToks = new Set(normalizeTokens(job?.typed || job?.written || job?.asSaid || ''));
+  const intent = job?.currentIntent;
+  const hasExplicitTargetRef = [...(intent?.references ?? []), ...(intent?.constraints ?? [])].some((r) => {
+    const h = normalizeTokens(r?.hint ?? r?.field ?? '').join(' ');
+    return (r?.anchorId != null && resolvedControl.id != null && String(r.anchorId) === String(resolvedControl.id)) ||
+      (h && (h === normalizeTokens(resolvedControl.name ?? '').join(' ') || h === normalizeTokens(resolvedControl.of ?? '').join(' ')));
+  });
+  if (hasExplicitTargetRef) return false;
+  const goalToks = new Set(normalizeTokens([job?.typed, job?.written, job?.inEnglish, job?.asSaid].filter(Boolean).join(' ')));
   if (!goalToks.size) return false;
-  const ctrlToks = normalizeTokens(`${resolvedControl.name ?? ''} ${resolvedControl.of ?? ''}`).filter((t) => t.length > 2);
+  const ctrlToks = normalizeTokens(`${resolvedControl.name ?? ''} ${resolvedControl.of ?? ''}`);
   return !ctrlToks.some((t) => goalToks.has(t));
 }
 
@@ -314,7 +338,8 @@ export async function executeKernelStep({
   const proposal = job.executionGraph.appendProposal({ turnId: `${job.jobId}:r${job.taskRevision}`, intentId: job.currentIntent?.intentId, sourceObsId: obs?.obsId, proposedStep: step, said: told(step, obs?.controls ?? [], fixes) });
   const resolved = resolveTargetCandidates(step, obs);
   let refusedReason = '';
-  if (source === 'duplex_act' && !gameActive) refusedReason = 'inactive_game_surface';
+  if (source === 'duplex_act' && !DUPLEX_ACT_OPS.has(String(step.do || ''))) refusedReason = `unsupported_duplex_operation:${step.do || 'unknown'}`;
+  else if (source === 'duplex_act' && !gameActive) refusedReason = 'inactive_game_surface';
   else if (gameActive && violatesMixedPageGameplayGoalFit(job, step, resolved.control)) refusedReason = 'outside_gameplay_goal_scope';
   else if (gameActive && job.gameplay) {
     const blocked = job.gameplay.isMoveBlocked(step, job.__gameplayStateSig);

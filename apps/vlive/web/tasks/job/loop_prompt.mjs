@@ -97,12 +97,13 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
   const now = moment({ job: line, written, spoken: !typed, past, controls, seen, met, pairs, larger, drawn, board, note, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope, latestObs: job.latestObs }, fixes);
   for (const name of namesOn(controls)) met.add(name);
   const supportedOps = typeof screen.supportedOps === 'function' ? screen.supportedOps(fixes) : (typeof task.supportedOps === 'function' ? task.supportedOps(fixes, controls) : undefined);
+  const coverage = screen?.coverage || job?.latestObs?.coverage || 'full';
   const ir = {
     jobText: typed || written || asSaid || '', asSaid: line, spoken: !typed, language: job.language || '',
-    sound: job.sound ?? [], screenshotUrl, extraImages, controls, cells: screen.cells ?? [], past,
+    coverage, sound: job.sound ?? [], screenshotUrl, extraImages, controls, cells: screen.cells ?? [], past,
     turnIntent: job.turnIntent ?? null, supportedOps, fixes, ...(gameExtras ?? {}),
   };
-  if (gameActive && typeof graph?.scheduleHint === 'function') {
+  if (gameActive && !isAccessDenied && typeof graph?.scheduleHint === 'function') {
     const h = job.gameplay.nextHintSignal(signal);
     graph.scheduleHint({ ir, signal: h.signal, generation: h.generation, onHint: (txt, gen) => job.gameplay?.setMacroHint?.(txt, gen) });
   }

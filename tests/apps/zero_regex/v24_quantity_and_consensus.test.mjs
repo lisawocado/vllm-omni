@@ -211,13 +211,41 @@ test('3. numeric_traps_and_multilingual_quantities: $2, SKU 2, 2 L, aisle 2, Rus
   }
 });
 
-test('4. plausible_number_caps_and_nfc_vs_folded_text: 1.200 rejects cap 1, holds cap 60, allows cap 5000, and separates eq from contains', () => {
+test('4. plausible_number_caps_and_nfc_vs_folded_text: 1.200 rejects cap 1, holds cap 60, allows cap 5000, and separates eq from contains through careful checkBeforeDone', async () => {
   assert.equal(evaluatePlausibleCap('1.200', 1, 'lte'), 'reject');
   assert.equal(evaluatePlausibleCap('1.200', 60, 'lte'), 'hold');
   assert.equal(evaluatePlausibleCap('1.200', 5000, 'lte'), 'allow');
   assert.equal(compareFieldValues('Cafe\u0301', 'Café', { kind: 'text', operator: 'eq' }), true);
   assert.equal(compareFieldValues('Café', 'cafe', { kind: 'text', operator: 'eq' }), false);
   assert.equal(compareFieldValues('Café Central', 'cafe', { kind: 'text', operator: 'contains' }), true);
+  if (irMod) {
+    assert.equal(irMod.checkControlSatisfiesConstraint({ kind: 'text field', name: 'Price', value: '1.200 €' }, { kind: 'number', operator: 'lte', maxValue: 60 }).satisfied, false);
+    assert.equal(irMod.checkControlSatisfiesConstraint({ kind: 'text field', name: 'Price', value: '1,25' }, { kind: 'number', operator: 'lte', maxValue: 60 }).satisfied, true);
+  }
+
+  if (universalMod) {
+    const { checkBeforeDone } = await import('../../../apps/vlive/web/tasks/job/careful/index.mjs');
+    for (const [field, actual, value, operator, expectedOk] of [
+      ['Reference', 'ABx7', 'abx7', 'eq', false],
+      ['Reference', 'ABx7', 'ABx7', 'eq', true],
+      ['To', 'Müller', 'Muller', 'eq', false],
+      ['To', 'Müller', 'Mu\u0308ller', 'eq', true],
+      ['Reference', 'A B', 'A  B', 'eq', false],
+      ['Price', '1.200 €', 60, 'lte', false],
+      ['Price', '1.200,00 €', 60, 'lte', false],
+      ['Price', '1,200.00', 60, 'lte', false],
+      ['Price', '1,25', 60, 'lte', true],
+      ['Price', '1.200', 1.2, 'eq', false],
+      ['Price', 'EUR 1.200', 1200, 'eq', false],
+    ]) {
+      const control = { kind: 'text field', name: field, value: actual, now: actual, n: 1, id: 101, tag: 'A' };
+      const c = universalMod.normalizeTypedConstraint({ kind: field === 'Price' ? 'number' : 'text', operator, field, value });
+      const res = universalMod.evaluateTypedConstraint(c, { control });
+      const wrapper = checkBeforeDone({ typed: `Update ${field}`, turnIntent: { constraints: [c] }, past: [] }, [control]);
+      assert.equal(res.satisfied, expectedOk, `evaluateTypedConstraint(${field}, ${actual}, ${value}, ${operator})`);
+      assert.equal(wrapper === null, expectedOk, `checkBeforeDone(${field}, ${actual}, ${value}, ${operator}) -> ${wrapper}`);
+    }
+  }
 });
 
 test('5. council_burst_and_chord_invariance: conflicting burst substeps yield consensus false and pick an order-invariant winner', () => {

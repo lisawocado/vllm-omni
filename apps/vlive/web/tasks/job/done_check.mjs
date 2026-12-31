@@ -290,7 +290,8 @@ function evalStructuredConstraint(normCtrl, rawC) {
   if (op === 'range') return { satisfied: rawC?.negated !== checkControlSatisfiesConstraint(normCtrl, rawC).satisfied };
   const isNumeric = ['lt', 'lte', 'gt', 'gte'].includes(op) || typeof rawC?.value === 'number' || rawC?.kind === 'number';
   const expected = isNumeric ? (typeof rawC?.value === 'number' ? rawC.value : (rawC?.value ?? rawC?.numberValue ?? rawC?.maxValue ?? rawC?.minValue)) : String(rawC?.value ?? rawC?.textValue ?? '');
-  const rawOk = !isNumeric && op === 'contains' ? containsTokenSequence(actualStr, expected) : Boolean(actualStr) && compareFieldValues(actualStr, expected, { kind: isNumeric ? 'number' : 'text', operator: op });
+  const cmpStr = isNumeric && (normCtrl.kind === 'dropdown' || normCtrl.kind === 'list') && actualStr.endsWith('+') ? actualStr.slice(0, -1).trimEnd() : actualStr;
+  const rawOk = !isNumeric && op === 'contains' ? containsTokenSequence(actualStr, expected) : Boolean(cmpStr) && compareFieldValues(cmpStr, expected, { kind: isNumeric ? 'number' : 'text', operator: op });
   return { satisfied: rawC?.negated ? !rawOk : rawOk };
 }
 

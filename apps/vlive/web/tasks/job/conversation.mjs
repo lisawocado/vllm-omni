@@ -38,7 +38,7 @@ function cleanBareConfirmation(raw) {
 
 // A yes grants only its own scope: `cart_or_draft` never approves a pending send, payment or submission.
 const isTurnIntentConfirmed = (ti, asks = null) =>
-  Boolean(ti && ti.turn_act === 'confirm_yes' && !ti.withholds_commit && ti.authorized_commit !== 'none' && !ti.uncertain && ti.permissions?.allowCommit !== false && !(Number(ti.confidence) < 0.5) &&
+  Boolean(ti && ti.turn_act === 'confirm_yes' && !ti.withholds_commit && ti.authorized_commit !== 'none' && !ti.uncertain && !ti.permissions?.stopBeforeCommit && ti.permissions?.allowCommit !== false && !(Number(ti.confidence) < 0.6) &&
     !(ti.authorized_commit === 'cart_or_draft' && asks?.requiredCommitScope !== 'cart_or_draft'));
 
 function isTypedYes(typed) {
@@ -212,8 +212,13 @@ export async function listen(ctx, job, said, signal) {
   }
   const whole = said.continued && !said.typed && !job.changed ? [...job.sound, ...said.sound] : null;
   const [heardKind, words] = await Promise.all([meant(ctx, job, said, signal), whole ? written(ctx, whole, signal) : asWritten()]);
-  const fullIntent = !whole && said.turnIntent ? said.turnIntent : undefined;
-  const isApart = heardKind === 'stop' ? !(fullIntent ? goesOn(job.written, words.written, fullIntent) : goesOn(job.written, words.written)) : heardKind === 'else' && !isUnfinished(job.written);
+  const fullIntent = said.turnIntent ?? undefined;
+  const trimmedFirst = String(job.written ?? '').trim();
+  const closedFirst = ['.', '!', '?', '。', '！', '？'].includes(trimmedFirst.at(-1)) ? trimmedFirst : `${trimmedFirst}.`;
+  const stopContinues = fullIntent
+    ? goesOn(job.written, words.written, fullIntent)
+    : goesOn(isUnfinished(job.written) ? job.written : closedFirst, words.written);
+  const isApart = heardKind === 'stop' ? !stopContinues : heardKind === 'else' && !isUnfinished(job.written);
   const isPart = said.continued && Boolean(heardKind) && !isApart;
   const controlNames = ctx.fixes.midAside ? ctx.namesOn(ctx.screen.controls ?? []) : [];
   const rescued =
@@ -238,14 +243,15 @@ export async function listen(ctx, job, said, signal) {
   }
   ctx.clearSaid();
   job.isLast = kind === 'change' || (kind === 'else' && said.continued);
+  const clearAskHeard = () => { if (job.asks?.heard?.length) job.asks = Object.freeze({ ...job.asks, heard: Object.freeze([]) }); };
   switch (kind) {
     case 'stop':
       return state === 'done' ? job.ending : rest(job, STOPPED);
     case 'else':
-      return asks ? ((ctx.fixes.midAside && (asks.heard = [])), asks.words) : state === 'running' ? ctx.work(job, signal, { resumed: true }) : job.ending;
+      return asks ? ((ctx.fixes.midAside && clearAskHeard()), job.asks.words) : state === 'running' ? ctx.work(job, signal, { resumed: true }) : job.ending;
     case 'go_on':
-      if (asks) asks.heard = [];
-      if (asks || state === 'done') return asks ? asks.words : job.ending;
+      if (asks) clearAskHeard();
+      if (asks || state === 'done') return asks ? job.asks.words : job.ending;
       job.since = job.past.length;
       return ctx.work(job, signal);
     case 'change':

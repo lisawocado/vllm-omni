@@ -5,6 +5,7 @@
 // `ReferenceSpec`, `OutcomeIR`, and native JSON Schemas replacing `structured_outputs.regex`).
 // Contains ZERO regular expressions and ZERO natural-language keyword lists.
 import { containsTokenSequence, extractNumbers, normalizeTokens, numericValuesEqual, parseFiniteNumber } from '../lib/text.mjs';
+import { plausibleNumbersOf } from '../lib/value_semantics.mjs';
 
 export const OUTCOME_CODES = Object.freeze([
   'OK',
@@ -102,7 +103,9 @@ export function checkControlSatisfiesConstraint(control, rawConstraint) {
   if (!control) return { satisfied: false, reason: 'missing_control' };
   const c = asValueConstraint(rawConstraint);
   if (c.kind === 'number') {
-    const nums = controlNumericValues(control);
+    const rawStr = String(control?.value ?? '').trim() || String(control?.now ?? '').trim();
+    const plausible = rawStr ? plausibleNumbersOf(rawStr, control) : [];
+    const nums = plausible.length ? plausible : controlNumericValues(control);
     if (!nums.length) return { satisfied: c.negated, reason: 'no_numeric_value' };
     const matchOne = (val) => {
       if (c.operator === 'lte' && c.maxValue !== null) return val <= c.maxValue + 1e-9;
@@ -111,7 +114,7 @@ export function checkControlSatisfiesConstraint(control, rawConstraint) {
       if (c.numberValue !== null) return numericValuesEqual(val, c.numberValue);
       return false;
     };
-    const matches = nums.some(matchOne);
+    const matches = plausible.length ? plausible.every(matchOne) : nums.some(matchOne);
     const satisfied = c.negated ? !matches : matches;
     return { satisfied, actual: nums[0], expected: c.numberValue ?? [c.minValue, c.maxValue] };
   }

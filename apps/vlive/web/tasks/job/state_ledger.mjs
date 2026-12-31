@@ -5,6 +5,7 @@
 // 1. Reads typed ExecutionGraph records (DecisionRecord / DispatchRecord / ReceiptRecord / ObservationRecord) directly with 0 prose parsing when present.
 // 2. Preserves partial/viewport snapshot semantics: off-viewport missing controls have liveState === 'unknown' (never cleared/empty/off).
 // 3. Emits 0 extra tokens until >= 2 state-mutating actions have executed in the current turn, redacts sensitive controls, and keeps 0 parens.
+import { findControlStrictIdFirst } from '../../lib/identity_scope.mjs';
 import { createScopedControlKey, isSensitiveControl } from '../../lib/records.mjs';
 
 const [MAX_LEDGER_ENTRIES, FIELD_KINDS, TOGGLE_KINDS, CHOICE_KINDS] = [
@@ -115,13 +116,8 @@ function readLiveControlState(ctrl) {
   return parts.length ? `"${safeText(parts[0], 24)}"` : 'empty';
 }
 
-function findControlById(controls = [], localId = '', stepOn = null) {
-  if (!Array.isArray(controls)) return null;
-  return controls.find((c) => c && (
-    (localId && [String(c.id ?? c.tag ?? c.n), String(c.id ?? ''), String(c.tag ?? ''), String(c.n ?? '')].includes(String(localId))) ||
-    (stepOn !== null && stepOn !== undefined && (c.n === stepOn || c.tag === stepOn || c.id === stepOn))
-  )) ?? null;
-}
+const findControlById = (controls = [], localId = '', stepOn = null) =>
+  findControlStrictIdFirst(controls, localId, stepOn, { allowOrdinal: true });
 
 export function deriveGraphStateLedger(graph, latestObs = null, { intentId = '', turnId = '' } = {}) {
   if (!isExecutionGraph(graph)) return Object.freeze({ entries: Object.freeze([]), mutatingCount: 0, text: '' });

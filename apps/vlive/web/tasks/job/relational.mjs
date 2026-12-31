@@ -3,6 +3,7 @@
 
 // Multi-Surface Episodic Scene & State-Transition Graph, Scoped Control Disambiguation (35/35 vs 0 ambiguous),
 // Partial-Coverage 'unknown' State Semantics, ExecutionGraph Sync, and Cross-Job Redacted SessionHistoryView.
+import { matchScopedControl } from '../../lib/identity_scope.mjs';
 import { isSensitiveControl } from '../../lib/records.mjs';
 import { bare, colourOf, containsTokenSequence, extractNumbers, inferLanguageFromScripts, isWordGrapheme, normalizeTokens, segmentWords } from '../../lib/text.mjs';
 import { asReferenceSpec } from '../../models/contracts.mjs';
@@ -13,12 +14,10 @@ import { isBigWord, isMarked } from './words.mjs';
 export { controlCoverageState, resolveScopedControlCandidates };
 export const [MAX_RECENT_TARGETS, MAX_EPISODES, MAX_BELONGING_DISTANCE_PX, DEFAULT_SURFACE_ID] = [12, 16, 220, 'tab:active'];
 const [DEFAULT_BOX_W, DEFAULT_BOX_H, ALIGN_SLACK_PX, BESIDE_Y_PAD_PX, MAX_EPISODE_FACTS, MAX_FRONTIER_HINTS, MIN_AXIS_DELTA_PX, DIRECTION_CONE_RATIO, CROSS_AXIS_PENALTY, RARE_IDF_RATIO] = [40, 20, 36, 36, 8, 4, 4, 1.6, 2.5, 0.12];
-const INTERACTIVE_KINDS = new Set(['button', 'link', 'checkbox', 'radio', 'radio button', 'switch', 'item', 'dropdown', 'field', 'slider']);
-const [MEDIA_KINDS, NAV_KINDS, FILTER_INPUT_KINDS, ROW_ENTRY_KINDS] = [new Set(['picture', 'image', 'img', 'drawing']), new Set(['link', 'button', 'item']), new Set(['dropdown', 'checkbox', 'radio', 'radio button', 'switch', 'slider', 'field']), new Set(['item', 'link', 'button', 'text'])];
+const [INTERACTIVE_KINDS, MEDIA_KINDS, NAV_KINDS, FILTER_INPUT_KINDS, ROW_ENTRY_KINDS] = [new Set(['button', 'link', 'checkbox', 'radio', 'radio button', 'switch', 'item', 'dropdown', 'field', 'slider']), new Set(['picture', 'image', 'img', 'drawing']), new Set(['link', 'button', 'item']), new Set(['dropdown', 'checkbox', 'radio', 'radio button', 'switch', 'slider', 'field']), new Set(['item', 'link', 'button', 'text'])];
 const [COMMIT_SHORT_NAMES, APPLY_VERBS, APPLY_NOUNS, APPLY_CJK, STEP_VERBS] = [new Set(['submit', 'ok', 'done', 'next']), new Set(['apply', 'filter', 'update']), new Set(['filter', 'filters', 'result', 'results', 'change', 'changes']), new Set(['筛选', '应用', '更新']), new Set(['click', 'press', 'type'])];
 const STOP_WORDS = new Set('the that this one ones thing click press select choose pick tap open check tick now please button buttons link links box boxes square squares tile tiles circle circles item items row rows photo picture image card under below above over next beside closest nearest furthest farthest left right from to of in inside for all every except other than another bigger biggest larger smaller smallest widest narrowest tallest tab window page'.split(' '));
-const COLOUR_CANON = new Map([['red', 'red'], ['green', 'green'], ['blue', 'blue'], ['yellow', 'yellow'], ['orange', 'orange'], ['purple', 'purple'], ['pink', 'pink'], ['black', 'black'], ['white', 'white'], ['grey', 'grey'], ['gray', 'grey'], ['brown', 'brown'], ['cyan', 'cyan']]);
-const CJK_COLOURS = [['红', 'red'], ['紅', 'red'], ['绿', 'green'], ['綠', 'green'], ['蓝', 'blue'], ['藍', 'blue'], ['黄', 'yellow'], ['黃', 'yellow'], ['橙', 'orange'], ['紫', 'purple'], ['粉', 'pink'], ['黑', 'black'], ['白', 'white'], ['灰', 'grey']];
+const [COLOUR_CANON, CJK_COLOURS] = [new Map([['red', 'red'], ['green', 'green'], ['blue', 'blue'], ['yellow', 'yellow'], ['orange', 'orange'], ['purple', 'purple'], ['pink', 'pink'], ['black', 'black'], ['white', 'white'], ['grey', 'grey'], ['gray', 'grey'], ['brown', 'brown'], ['cyan', 'cyan']]), [['红', 'red'], ['紅', 'red'], ['绿', 'green'], ['綠', 'green'], ['蓝', 'blue'], ['藍', 'blue'], ['黄', 'yellow'], ['黃', 'yellow'], ['橙', 'orange'], ['紫', 'purple'], ['粉', 'pink'], ['黑', 'black'], ['白', 'white'], ['灰', 'grey']]];
 
 const isUpperLen = (v, min, max) => { const s = String(v ?? ''); return s.length >= min && s.length <= max && [...s].every((c) => c >= 'A' && c <= 'Z'); };
 const isInteractiveKind = (k) => { const low = String(k ?? '').toLowerCase(); return INTERACTIVE_KINDS.has(low) || low.endsWith(' field'); };
@@ -78,13 +77,13 @@ export function createEpisodicGraph(maxTargets = MAX_RECENT_TARGETS, maxEpisodes
     if (!raw) return;
     const [surfaceId, node, ordinal, fromSig] = [meta.surfaceId || DEFAULT_SURFACE_ID, raw.control ? raw : nodesOf([raw])[0], ++lifetimeCount, meta.fromSig || bySurface.get(meta.surfaceId || DEFAULT_SURFACE_ID)?.sig || ''];
     pending = fromSig ? { surfaceId, sig: fromSig, node } : null;
-    acted = [...acted, { ...node, surfaceId, envInstanceId: meta.envInstanceId || 'web:default', docGeneration: Number(meta.docGeneration) || 0, ordinal, actId: ordinal, precededBy: acted.at(-1)?.actId ?? 0, said: meta.said ?? '', jobText: meta.jobText ?? '' }].slice(-maxTargets);
+    acted = [...acted, { ...node, surfaceId, envInstanceId: meta.envInstanceId ?? '', docGeneration: meta.docGeneration != null ? Number(meta.docGeneration) : null, ordinal, actId: ordinal, precededBy: acted.at(-1)?.actId ?? 0, said: meta.said ?? '', jobText: meta.jobText ?? '' }].slice(-maxTargets);
   };
   const resolveOrdinal = (ord) => {
-    const k = Number(ord), targetOrd = !Number.isInteger(k) || k === 0 ? 0 : (k > 0 ? k : lifetimeCount + 1 + k);
-    if (targetOrd < 1 || targetOrd > lifetimeCount) return Object.freeze({ found: false, evicted: false, ordinal: targetOrd || k, node: null });
-    const node = acted.find((a) => a.ordinal === targetOrd) ?? null;
-    return Object.freeze({ found: Boolean(node), evicted: !node, ordinal: targetOrd, node });
+    const k = Number(ord), tOrd = !Number.isInteger(k) || k === 0 ? 0 : (k > 0 ? k : lifetimeCount + 1 + k);
+    if (tOrd < 1 || tOrd > lifetimeCount) return Object.freeze({ found: false, evicted: false, ordinal: tOrd || k, node: null });
+    const node = acted.find((a) => a.ordinal === tOrd) ?? null;
+    return Object.freeze({ found: Boolean(node), evicted: !node, ordinal: tOrd, node });
   };
   const stateStatus = (controls = [], surfaceId = DEFAULT_SURFACE_ID) => {
     const [nodes, lastAct] = [nodesOf(controls), acted.at(-1)], sig = nodes.length ? sigOf(surfaceId, nodes) : '', triedMap = edges.get(sig);
@@ -95,11 +94,9 @@ export function createEpisodicGraph(maxTargets = MAX_RECENT_TARGETS, maxEpisodes
   const syncExecutionGraph = (execGraph) => {
     if (!isExecGraph(execGraph)) return;
     for (const obs of execGraph.observations()) if (!obs.obsId || !syncedObsIds.has(obs.obsId)) { if (obs.obsId) syncedObsIds.add(obs.obsId); observe(obs.controls ?? [], { surfaceId: obs.surfaceKey, url: obs.url, coverage: obs.coverage }); }
-    for (const dec of execGraph.decisions()) {
-      if (dec.verdict !== 'authorized') continue;
+    for (const dec of execGraph.decisions().filter((d) => d.verdict === 'authorized')) {
       const ev = execGraph.deriveOperationEvidence(dec.operationId), syncKey = ev.dispatches.at(-1)?.attemptId || dec.decisionId || dec.operationId;
-      if (syncedAttemptIds.has(syncKey)) continue;
-      const hit = ev.dispatches.length > 0 && ev.receipt?.status === 'ok' && ev.receipt?.stateDelta?.changed !== false && !['NO_CHANGE', 'REFUSED', 'VALIDATION_ERROR', 'HTTP_ERROR', 'UNSUPPORTED', 'UNREACHABLE'].includes(ev.receipt?.code ?? '') ? matchActedControlInObs(ev.sourceObs, dec) : null;
+      const hit = !syncedAttemptIds.has(syncKey) && ev.dispatches.length > 0 && ev.receipt?.status === 'ok' && ev.receipt?.stateDelta?.changed !== false && !['NO_CHANGE', 'REFUSED', 'VALIDATION_ERROR', 'HTTP_ERROR', 'UNSUPPORTED', 'UNREACHABLE'].includes(ev.receipt?.code ?? '') ? matchActedControlInObs(ev.sourceObs, dec) : null;
       if (hit) { syncedAttemptIds.add(syncKey); const disp = ev.dispatches.at(-1) ?? ev.dispatches[0]; record(hit, { surfaceId: disp?.surfaceKey || ev.sourceObs?.surfaceKey || DEFAULT_SURFACE_ID, envInstanceId: disp?.envInstanceId || ev.sourceObs?.envInstanceId || 'web:default', docGeneration: disp?.docGeneration ?? ev.sourceObs?.docGeneration ?? 0 }); }
     }
     if (api !== SESSION_GRAPH && (acted.length || episodes.length)) lastExternalGraph = api;
@@ -147,15 +144,17 @@ export function recordRelationalStep(pastOrEntry, controls = [], jobText = '', g
   const hit = pastOrEntry.control ?? nodes.find((n) => n.tag === ref || n.n === ref || n.control?.id === ref)?.control;
   if (hit) g.record(hit, { said: pastOrEntry.said ?? '', jobText: pastOrEntry.job ?? jobText, surfaceId });
 }
-
-// Exact scoped identity first: never cross surfaces, then the recorded control.id, and only id-less legacy entries fall back to proximity.
 const isOtherSurface = (a, b) => Boolean(a && b && a !== b && a !== DEFAULT_SURFACE_ID && b !== DEFAULT_SURFACE_ID);
-const relocateNode = (entry, nodes, surfaceId = '') => {
-  if (!entry || isOtherSurface(entry.surfaceId, surfaceId)) return null;
+const relocateNode = (entry, nodes, surfaceOrScope = '') => {
+  const sc = typeof surfaceOrScope === 'object' && surfaceOrScope ? surfaceOrScope : { surfaceKey: surfaceOrScope }, surfaceId = sc.surfaceKey ?? sc.surfaceId ?? '';
+  if (!entry || isOtherSurface(entry.surfaceId, surfaceId) || (entry.envInstanceId && sc.envInstanceId && entry.envInstanceId !== sc.envInstanceId)) return null;
   const [live, id] = [nodes.filter((n) => n.n), entry.control?.id ?? null];
-  const exact = id === null ? null : live.find((n) => n.control?.id !== undefined && String(n.control.id) === String(id) && n.kind === entry.kind);
-  const twins = live.filter((n) => n.entityKey === entry.entityKey);
-  return exact ?? (id !== null && twins.length > 1 ? null : (twins.sort((a, b) => centerDist(a, entry) - centerDist(b, entry))[0] ?? null));
+  const curScope = { ...(sc.envInstanceId && { envInstanceId: sc.envInstanceId }), ...(surfaceId && surfaceId !== DEFAULT_SURFACE_ID && { surfaceKey: surfaceId }), ...(sc.docGeneration != null && { docGeneration: sc.docGeneration }) };
+  if (id !== null || entry.name || entry.of) {
+    const hit = matchScopedControl({ envInstanceId: entry.envInstanceId || '', surfaceKey: entry.surfaceId !== DEFAULT_SURFACE_ID ? entry.surfaceId : '', docGeneration: entry.docGeneration, id, name: entry.name, kind: entry.kind, of: entry.of }, live.map((n) => n.control), curScope);
+    return hit.control ? (live.find((n) => n.control === hit.control) ?? null) : null;
+  }
+  return entry.docGeneration != null && sc.docGeneration != null && Number(entry.docGeneration) !== Number(sc.docGeneration) ? null : (live.filter((n) => n.entityKey === entry.entityKey).sort((a, b) => centerDist(a, entry) - centerDist(b, entry))[0] ?? null);
 };
 const KIND_MATCHERS = [[(t, s) => t.includes('button') || t.includes('buttons') || s.includes('按钮'), (n) => n.kind === 'button'], [(t, s) => t.includes('link') || t.includes('links') || s.includes('链接'), (n) => n.kind === 'link'], [(t, s) => t.includes('checkbox') || t.includes('checkboxes') || s.includes('复选框') || s.includes('勾选框'), (n) => n.kind === 'checkbox'], [(t, s) => 'photo photos picture pictures image images illustration illustrations'.split(' ').some((w) => t.includes(w)) || ['照片', '图片', '图'].some((w) => s.includes(w)), (n) => n.media], [(t, s) => 'field fields input inputs'.split(' ').some((w) => t.includes(w)) || s.includes('输入框') || s.includes('文本框'), (n) => n.kind.includes('field')], [(t, s) => 'row rows entries card cards'.split(' ').some((w) => t.includes(w)) || ['那一行', '这一行', '条目', '卡片'].some((w) => s.includes(w)), (n) => ROW_ENTRY_KINDS.has(n.kind)], [(t, s) => 'boxes square squares tile tiles circle circles'.split(' ').some((w) => t.includes(w)) || ['方块', '色块', '格子', '圆'].some((w) => s.includes(w)), (n, chk) => (chk ? n.kind === 'checkbox' : n.kind === 'item' || n.kind === 'checkbox' || n.media)]];
 const hasPhotoCue = (cue) => { const s = String(cue ?? ''), t = normalizeTokens(s); return 'photo photos picture pictures image images'.split(' ').some((w) => t.includes(w)) || ['照片', '图片', '图'].some((w) => s.includes(w)); };
@@ -166,10 +165,8 @@ const findSizeRule = (cue) => { const s = String(cue ?? ''), t = normalizeTokens
 const rankSet = (pool, cue) => { const r = findSizeRule(cue), s = (r ? pool.filter((n) => Number.isFinite(r[2](n))) : []).map((n) => ({ n, v: r[2](n) })).sort((a, b) => r[3] * (a.v - b.v)); return s.length >= 2 && s[0].v !== s.at(-1).v ? { label: r[4], nodes: [s[0].n], ranked: s.map((x) => x.n) } : null; };
 
 const EDGE_MAP = new Map([
-  ['under', 'BELOW'], ['below', 'BELOW'], ['beneath', 'BELOW'], ['underneath', 'BELOW'],
-  ['下', 'BELOW'], ['下面', 'BELOW'], ['下方', 'BELOW'], ['底下', 'BELOW'],
-  ['above', 'ABOVE'], ['over', 'ABOVE'], ['on top of', 'ABOVE'],
-  ['上', 'ABOVE'], ['上面', 'ABOVE'], ['上方', 'ABOVE'],
+  ['under', 'BELOW'], ['below', 'BELOW'], ['beneath', 'BELOW'], ['underneath', 'BELOW'], ['下', 'BELOW'], ['下面', 'BELOW'], ['下方', 'BELOW'], ['底下', 'BELOW'],
+  ['above', 'ABOVE'], ['over', 'ABOVE'], ['on top of', 'ABOVE'], ['上', 'ABOVE'], ['上面', 'ABOVE'], ['上方', 'ABOVE'],
   ['right', 'RIGHT_OF'], ['right_of', 'RIGHT_OF'], ['right of', 'RIGHT_OF'], ['to the right of', 'RIGHT_OF'], ['右边', 'RIGHT_OF'], ['右侧', 'RIGHT_OF'],
   ['left', 'LEFT_OF'], ['left_of', 'LEFT_OF'], ['left of', 'LEFT_OF'], ['to the left of', 'LEFT_OF'], ['左边', 'LEFT_OF'], ['左侧', 'LEFT_OF'],
   ['beside', 'BESIDE'], ['next to', 'BESIDE'], ['旁边', 'BESIDE'], ['紧挨着', 'BESIDE'],
@@ -208,18 +205,16 @@ const PRIOR_PAGE_PHRASES = ['previous page', 'earlier page', 'last page', 'prior
 
 export const resolveSessionHistoryQuery = (query, sessionHistory, currentControls = [], scope = {}) => {
   const core = resolveSessionHistoryCore(query, sessionHistory, currentControls, scope);
-  if (!core) return null;
-  const matchedNode = core.control ? (nodesOf(currentControls).find((n) => n.control === core.control) ?? nodesOf([core.control])[0]) : null;
-  return Object.freeze({ ...core, nodes: matchedNode ? [matchedNode] : [] });
+  const matchedNode = core?.control ? (nodesOf(currentControls).find((n) => n.control === core.control) ?? nodesOf([core.control])[0]) : null;
+  return core ? Object.freeze({ ...core, nodes: matchedNode ? [matchedNode] : [] }) : null;
 };
-const extractOtherAttr = (text, norm) => {
+function extractOtherAttr(text, norm) {
   for (let i = 0; i + 1 < norm.length; i += 1) if (norm[i] === 'another' || (norm[i] === 'the' && norm[i + 1] === 'other')) return norm[norm[i] === 'another' ? i + 1 : i + 2] ?? '';
-  const zhIdx = text.indexOf('另一个');
-  if (zhIdx < 0) return '';
-  let tail = text.slice(zhIdx + 3).trim();
+  if (text.indexOf('另一个') < 0) return '';
+  let tail = text.slice(text.indexOf('另一个') + 3).trim();
   for (const suf of ['方块', '按钮', '色', '的', '圆', '框']) while (tail.endsWith(suf)) tail = tail.slice(0, -suf.length);
   return tail.slice(0, 5).trim();
-};
+}
 function resolveCrossSurface(hintText, nodes, graph, surfaceId) {
   const [otherSurfs, hintToks] = [[...graph.surfaces().values()].filter((ep) => ep.surfaceId !== surfaceId), tokenize(hintText)];
   const targetSurf = otherSurfs.find((ep) => hintToks.some((t) => ep.surfaceId.toLowerCase().includes(t) || ep.url.toLowerCase().includes(t))) ?? otherSurfs.at(-1);
@@ -227,19 +222,20 @@ function resolveCrossSurface(hintText, nodes, graph, surfaceId) {
   const scored = filterKind(nodes.filter((n) => n.n), hintText).map((n) => ({ n, hits: n.tokens.filter((t) => rare.has(t)).length })).filter((x) => x.hits > 0).sort((a, b) => b.hits - a.hits);
   return scored.length ? { kind: 'episodic:page', nodes: [scored[0].n], surfaceEp: targetSurf } : targetSurf?.facts.length ? { kind: 'episodic:surface', nodes: [], surfaceEp: targetSurf, recalledFacts: targetSurf.facts } : { kind: 'none', nodes: [] };
 }
-function resolveOrdinalNode(graph, nodes, ord, kind, surfaceId = '') {
+function resolveOrdinalNode(graph, nodes, ord, kind, surfaceOrScope = '') {
   const res = typeof graph.resolveOrdinal === 'function' ? graph.resolveOrdinal(ord) : { found: Boolean(graph.actedNodes().at(ord > 0 ? ord - 1 : ord)), evicted: false, ordinal: ord, node: graph.actedNodes().at(ord > 0 ? ord - 1 : ord) ?? null };
   if (res.evicted) return { kind, found: false, evicted: true, ordinal: res.ordinal, nodes: [], control: null };
-  const h = res.node ? relocateNode(res.node, nodes, surfaceId) : null;
+  const h = res.node ? relocateNode(res.node, nodes, surfaceOrScope) : null;
   return h ? { kind, found: true, evicted: false, ordinal: res.ordinal, nodes: [h], actIdx: graph.actedNodes().indexOf(res.node), control: h.control } : { kind: 'none', found: false, evicted: false, nodes: [] };
 }
-function seedSet(cue, nodes, graph, surfaceId = DEFAULT_SURFACE_ID) {
+function seedSet(cue, nodes, graph, surfaceOrScope = DEFAULT_SURFACE_ID) {
+  const surfaceId = typeof surfaceOrScope === 'object' ? (surfaceOrScope?.surfaceKey || DEFAULT_SURFACE_ID) : surfaceOrScope;
   const [text, acted, norm] = [String(cue ?? '').trim(), graph.actedNodes(), normalizeTokens(cue)];
-  if (TEMPORAL_PREV.some((p) => containsTokenSequence(text, p)) || text.includes('前一个') || text.includes('再上一个')) return resolveOrdinalNode(graph, nodes, -2, 'temporal:previous', surfaceId);
+  if (TEMPORAL_PREV.some((p) => containsTokenSequence(text, p)) || text.includes('前一个') || text.includes('再上一个')) return resolveOrdinalNode(graph, nodes, -2, 'temporal:previous', surfaceOrScope);
   const didVerb = (i) => TEMPORAL_VERBS.has(norm[i] ?? '') || ((norm[i] === 'you' || norm[i] === 'i') && TEMPORAL_VERBS.has(norm[i + 1] ?? ''));
-  if (norm.some((t, i) => t === 'first' && norm[i + 1] === 'one' && didVerb(i + 2)) || text.includes('第一个点的')) return resolveOrdinalNode(graph, nodes, 1, 'temporal:first', surfaceId);
+  if (norm.some((t, i) => t === 'first' && norm[i + 1] === 'one' && didVerb(i + 2)) || text.includes('第一个点的')) return resolveOrdinalNode(graph, nodes, 1, 'temporal:first', surfaceOrScope);
   const hasJust = norm.some((t, i) => TEMPORAL_NOUNS.has(t) && ((norm[i + 1] === 'just' && TEMPORAL_VERBS.has(norm[i + 2] ?? '')) || ((norm[i + 1] === 'you' || norm[i + 1] === 'i') && norm[i + 2] === 'just' && TEMPORAL_VERBS.has(norm[i + 3] ?? ''))));
-  if (hasJust || norm.some((t, i) => t === 'last' && norm[i + 1] === 'one' && didVerb(i + 2)) || containsTokenSequence(text, 'same one') || (norm[0] === 'that' && (norm.length === 1 || (norm.length === 2 && norm[1] === 'one'))) || ['刚才点的', '刚刚点的', '上一个点的'].some((w) => text.includes(w))) return resolveOrdinalNode(graph, nodes, -1, 'temporal:last', surfaceId);
+  if (hasJust || norm.some((t, i) => t === 'last' && norm[i + 1] === 'one' && didVerb(i + 2)) || containsTokenSequence(text, 'same one') || (norm[0] === 'that' && (norm.length === 1 || (norm.length === 2 && norm[1] === 'one'))) || ['刚才点的', '刚刚点的', '上一个点的'].some((w) => text.includes(w))) return resolveOrdinalNode(graph, nodes, -1, 'temporal:last', surfaceOrScope);
   if (PRIOR_PAGE_PHRASES.some((p) => containsTokenSequence(text, p)) || norm.some((t, i) => i > 0 && ['tab', 'window', 'app'].includes(t)) || ['上一页', '刚才那页', '另一个标签页', '刚才那个标签页'].some((w) => text.includes(w))) return resolveCrossSurface(text, nodes, graph, surfaceId);
   const otherAttr = acted.length ? extractOtherAttr(text, norm) : '';
   if (otherAttr) {
@@ -273,7 +269,7 @@ function resolveReferenceSpec(rawSpec, nodes, { past = [], graph = SESSION_GRAPH
       return hit ? { kind: 'temporal:other', nodes: [hit], control: hit.control } : null;
     }
     const ord = spec.ordinal === 1 || spec.ordinal === 0 ? 1 : (spec.ordinal !== null && spec.ordinal > 1 ? spec.ordinal : (spec.ordinal === -2 || spec.relation === 'previous' || spec.relation === 'before' ? -2 : -1));
-    const res = resolveOrdinalNode(graph, nodes, ord, ord >= 1 ? 'temporal:first' : ord === -2 ? 'temporal:previous' : 'temporal:last', surfaceId);
+    const res = resolveOrdinalNode(graph, nodes, ord, ord >= 1 ? 'temporal:first' : ord === -2 ? 'temporal:previous' : 'temporal:last', { surfaceKey: surfaceId, ...scope });
     return res.evicted || res.nodes.length ? res : null;
   }
   if (spec.scope === 'prior_surface') {
@@ -331,12 +327,11 @@ function parseZhDistancePhrase(phrase) {
   for (const lead of ['点击', '选择', '点', '选', '按']) if (s.startsWith(lead)) { s = s.slice(lead.length); break; }
   if (!s.startsWith('离')) return null;
   for (const mark of ['最近', '最远']) {
-    const idx = s.indexOf(mark, 1), anchor = idx > 1 ? s.slice(1, idx).trim() : '';
-    if (anchor && ![...anchor].some((c) => ' ，。！？?'.includes(c))) { const rest = s.slice(idx + mark.length); return { anchor, edge: mark === '最远' ? 'FURTHEST' : 'NEAREST', headCue: (rest.startsWith('的') ? rest.slice(1) : rest).trim() }; }
+    const idx = s.indexOf(mark, 1), anchor = idx > 1 ? s.slice(1, idx).trim() : '', rest = idx > 1 ? s.slice(idx + mark.length) : '';
+    if (anchor && ![...anchor].some((c) => ' ，。！？?'.includes(c))) return { anchor, edge: mark === '最远' ? 'FURTHEST' : 'NEAREST', headCue: (rest.startsWith('的') ? rest.slice(1) : rest).trim() };
   }
   return null;
 }
-
 export function resolveGraphQuery(controls, query, opts = {}) {
   const [past, surfaceId, graph] = [opts.past ?? [], opts.surfaceId ?? opts.scope?.surfaceKey ?? DEFAULT_SURFACE_ID, pickGraph(opts.graph, opts, query, opts.past)];
   const sessionHistory = opts.sessionHistory ?? query?.sessionHistory ?? opts.past?.sessionHistory ?? graph?.__sessionHistory ?? null;
@@ -360,11 +355,12 @@ export function resolveGraphQuery(controls, query, opts = {}) {
     if (exclRes) return exclRes;
   }
   const low = text.toLowerCase();
+  const fullScope = { surfaceKey: surfaceId, ...explicitScope };
   for (const noun of ['one', 'button', 'item', 'box', 'square', 'tile', 'link']) {
     const idx = findBounded(low, `${noun} before`);
     if (idx >= 0 && text.slice(idx + noun.length + 8).trim()) {
-      const inner = seedSet(text.slice(idx + noun.length + 8).trim(), nodes, graph, surfaceId);
-      const prev = typeof inner.actIdx === 'number' && inner.actIdx > 0 ? relocateNode(graph.actedNodes()[inner.actIdx - 1], nodes, surfaceId) : null;
+      const inner = seedSet(text.slice(idx + noun.length + 8).trim(), nodes, graph, fullScope);
+      const prev = typeof inner.actIdx === 'number' && inner.actIdx > 0 ? relocateNode(graph.actedNodes()[inner.actIdx - 1], nodes, fullScope) : null;
       if (prev) return { kind: 'temporal:previous', nodes: [prev], control: prev.control };
     }
   }
@@ -377,7 +373,7 @@ export function resolveGraphQuery(controls, query, opts = {}) {
       const hopped = hopSet(inner.nodes, nodes, edge, sp.headCue, wantsRank), ranked = wantsRank ? rankSet(hopped, sp.headCue) : null, chosen = ranked ? ranked.nodes : hopped.slice(0, 1);
       return { kind: inner.nodes[0]?.media ? 'belonging' : 'spatial', edge, anchor: inner.nodes[0], nodes: chosen, hops: [...(inner.hops ?? inner.nodes), ...chosen], rankLabel: ranked?.label };
     }
-    const base = seedSet(phrase, nodes, graph, surfaceId), ranked = rankSet(base.nodes.filter((n) => n.n), phrase);
+    const base = seedSet(phrase, nodes, graph, fullScope), ranked = rankSet(base.nodes.filter((n) => n.n), phrase);
     return ranked ? { kind: 'rank', rankLabel: ranked.label, nodes: ranked.nodes, ranked: ranked.ranked } : base;
   };
   const res = evalPhrase(text);
@@ -419,19 +415,14 @@ const formatSessionRecall = (r) => {
   const desc = [...new Set([...(r.entities ?? []).map((e) => e.hint), ...(r.actedTargets ?? []).map((t) => t.name || t.of)].filter(Boolean))].join(', ') || r.summary || r.surfaceKey;
   return `Session history recall (${r.jobId} on ${r.surfaceKey}): ${r.nodes?.[0] ? `${desc} -> ${labelOf(r.nodes[0])}` : `${desc} (not on current screen)`}.`;
 };
-function formatFact(r) {
-  if (!r) return null;
-  if (r.kind === 'exclusion') {
-    return asFact(`Exclusion progress (${r.done.length}/${r.matching.length} done); remaining: ${r.remaining.map(labelOf).join(', ') || 'none'}.`, r.remaining.length > 0);
-  }
-  if (r.kind === 'session_history:job') return asFact(formatSessionRecall(r));
-  if (r.kind === 'episodic:surface') return asFact(`Cross-surface recall (${r.surfaceEp.surfaceId}): ${r.recalledFacts.join('; ')}.`);
-  if (r.kind === 'belonging' && r.anchor) return asFact(`Control ${r.edge.toLowerCase()} "${r.anchor.name || r.anchor.kind}": ${labelOf(r.nodes[0])}.`);
-  if (r.kind === 'spatial') return asFact(`Spatial relation match: ${labelOf(r.nodes[0])}.`);
-  if (r.kind === 'rank') return asFact(`Size rank (${r.rankLabel}): ${labelOf(r.nodes[0])}.`);
-  if (r.control && isSessionRef(r.kind)) return asFact(`Session reference (${r.kind.split(':')[1]}): ${labelOf(r.nodes[0])}.`);
-  return null;
-}
+const formatFact = (r) => !r ? null
+  : r.kind === 'exclusion' ? asFact(`Exclusion progress (${r.done.length}/${r.matching.length} done); remaining: ${r.remaining.map(labelOf).join(', ') || 'none'}.`, r.remaining.length > 0)
+    : r.kind === 'session_history:job' ? asFact(formatSessionRecall(r))
+      : r.kind === 'episodic:surface' ? asFact(`Cross-surface recall (${r.surfaceEp.surfaceId}): ${r.recalledFacts.join('; ')}.`)
+        : r.kind === 'belonging' && r.anchor ? asFact(`Control ${r.edge.toLowerCase()} "${r.anchor.name || r.anchor.kind}": ${labelOf(r.nodes[0])}.`)
+          : r.kind === 'spatial' ? asFact(`Spatial relation match: ${labelOf(r.nodes[0])}.`)
+            : r.kind === 'rank' ? asFact(`Size rank (${r.rankLabel}): ${labelOf(r.nodes[0])}.`)
+              : (r.control && isSessionRef(r.kind) ? asFact(`Session reference (${r.kind.split(':')[1]}): ${labelOf(r.nodes[0])}.`) : null);
 
 export function relationalFacts(opts = {}) {
   const { job, controls = [], past = [], references = null } = opts, graph = pickGraph(opts.graph, opts, job, past);

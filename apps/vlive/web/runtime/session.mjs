@@ -71,6 +71,7 @@ export class Session {
       note: (kind, fields) => this.#noted(kind, fields),
       ask: this.#wrapGraphAsk((parts, signal) => this.#askList(parts, signal), false),
       ...workerProps,
+      ...(typeof (config.commandOf ?? task?.commandOf) === 'function' && { commandOf: config.commandOf ?? ((seg, sig) => task.commandOf(seg, sig, this.#graphQuestions)) }),
       isSplit: Boolean(workerProps.isSplit || this.#graph?.plannerRequiresTranscript),
       recorded: () => this.#recording.sentence,
       askSend: task.asksSend && (() => this.#controller.askSend()),

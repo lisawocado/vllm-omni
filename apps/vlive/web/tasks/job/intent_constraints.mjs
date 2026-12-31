@@ -3,6 +3,7 @@
 
 // Wire-safe typed TurnIntent constraint evaluation, exact `eq` vs `contains` comparison,
 // negated delivery rejection, scoped control disambiguation, and mandatory `verifyGoal` / `verifyCheck` hooks.
+import { matchScopedControl } from '../../lib/identity_scope.mjs';
 import { createScopedControlKey, createTargetSpec, isSensitiveControl, registerGraphHook, VERIFICATION_STATUS } from '../../lib/records.mjs';
 import { compareFieldValues, containsTokenSequence, extractNumbers, normalizeTokens, parseLocalizedNumber } from '../../lib/text.mjs';
 import { asValueConstraint, matchControlsForConstraint } from '../../models/contracts.mjs';
@@ -352,15 +353,17 @@ function extractArchivedJobTargets(targetJob) {
   const [out, obsList, decs, utt] = [[], targetJob?.observations ?? [], targetJob?.decisions ?? [], String(targetJob?.utterance ?? '')];
   for (const d of decs) {
     if (d.verdict !== 'authorized' || d.status !== 'ok') continue;
-    if (d.targetName || d.targetKind) { out.push({ id: d.localControlId ?? null, name: String(d.targetName ?? ''), of: String(d.ownerContext ?? ''), kind: String(d.targetKind ?? ''), targetKey: String(d.targetKey ?? '') }); continue; }
+    const scopeMeta = { envInstanceId: String(d.envInstanceId || targetJob?.envInstanceId || ''), surfaceKey: String(d.surfaceKey || targetJob?.surfaceKey || ''), docGeneration: d.docGeneration ?? null };
+    if (d.targetName || d.targetKind) { out.push({ ...scopeMeta, id: d.localControlId ?? null, name: String(d.targetName ?? ''), of: String(d.ownerContext ?? ''), kind: String(d.targetKind ?? ''), targetKey: String(d.targetKey ?? '') }); continue; }
     const keyStr = String(d.targetKey ?? '');
     const localId = String(d.localControlId ?? (keyStr.includes('::') ? (keyStr.split('::')[3] ?? keyStr.split('::').at(-1)) : ''));
     const src = localId ? (obsList.find((o) => d.sourceObsId && o.obsId === d.sourceObsId) ?? obsList.findLast((o) => (o.controls ?? []).some((c) => sameLocalId(c, localId)))) : null;
     const hit = (src?.controls ?? []).find((c) => sameLocalId(c, localId));
-    if (hit?.name && !hit.redacted && !isSensitiveControl(hit)) out.push({ id: hit.id ?? null, name: hit.name, of: hit.of ?? '', kind: hit.kind ?? '', targetKey: keyStr });
+    if (hit?.name && !hit.redacted && !isSensitiveControl(hit)) out.push({ envInstanceId: String(d.envInstanceId || src?.envInstanceId || targetJob?.envInstanceId || ''), surfaceKey: String(d.surfaceKey || src?.surfaceKey || targetJob?.surfaceKey || ''), docGeneration: d.docGeneration ?? src?.docGeneration ?? null, id: hit.id ?? null, name: hit.name, of: hit.of ?? '', kind: hit.kind ?? '', targetKey: keyStr });
   }
   if (!decs.length && utt) {
-    for (const c of obsList.at(-1)?.controls ?? []) if (c?.n && c.name && !c.redacted && !isSensitiveControl(c) && containsTokenSequence(utt, c.name)) out.push({ id: c.id ?? null, name: c.name, of: c.of ?? '', kind: c.kind ?? '' });
+    const lastObs = obsList.at(-1);
+    for (const c of lastObs?.controls ?? []) if (c?.n && c.name && !c.redacted && !isSensitiveControl(c) && containsTokenSequence(utt, c.name)) out.push({ envInstanceId: String(lastObs?.envInstanceId || targetJob?.envInstanceId || ''), surfaceKey: String(lastObs?.surfaceKey || targetJob?.surfaceKey || ''), docGeneration: lastObs?.docGeneration ?? null, id: c.id ?? null, name: c.name, of: c.of ?? '', kind: c.kind ?? '' });
   }
   return out;
 }
@@ -380,19 +383,17 @@ export function resolveSessionHistoryCore(query, sessionHistory, currentControls
   const safeFormState = Object.freeze((targetJob.formState ?? []).map((f) => Object.freeze({ ...f, value: f.redacted ? '' : String(f.value ?? ''), redacted: Boolean(f.redacted) })));
   const actedTargets = extractArchivedJobTargets(targetJob), hasDecisions = (targetJob.decisions ?? []).length > 0;
   const [effEnv, effSurf] = [String(scope?.envInstanceId || (isObj ? query.envInstanceId : '') || ''), String(scope?.surfaceKey || (isObj ? query.surfaceKey : '') || '')];
-  const envOk = !effEnv || !targetJob.envInstanceId || effEnv === targetJob.envInstanceId;
-  const surfOk = !effSurf || !targetJob.surfaceKey || effSurf === targetJob.surfaceKey;
-  const usable = envOk && surfOk ? (Array.isArray(currentControls) ? currentControls : []).filter((c) => c && c.n) : [];
+  const rawDoc = scope?.docGeneration ?? (isObj ? query.docGeneration : undefined);
+  const currentScope = { ...(effEnv && { envInstanceId: effEnv }), ...(effSurf && { surfaceKey: effSurf }), ...(rawDoc != null && { docGeneration: Number(rawDoc) }) };
+  const rawUsable = (Array.isArray(currentControls) ? currentControls : []).filter((c) => c && c.n);
+  const jobScopeOk = (!effEnv || !targetJob.envInstanceId || effEnv === targetJob.envInstanceId) && (!effSurf || !targetJob.surfaceKey || effSurf === targetJob.surfaceKey);
   const kindOk = (c, k) => !k || normTokStr(c.kind) === normTokStr(k);
-  const uniqueFor = (t) => {
-    const byId = t.id !== null && t.id !== undefined ? usable.filter((c) => c.id !== undefined && String(c.id) === String(t.id) && kindOk(c, t.kind)) : [];
-    const byName = t.name ? usable.filter((c) => kindOk(c, t.kind) && normTokStr(c.name) === normTokStr(t.name) && (!t.of || normTokStr(c.of) === normTokStr(t.of))) : [];
-    return byId.length === 1 ? byId[0] : byName.length === 1 ? byName[0] : null;
-  };
   const entityHints = (targetJob.entities ?? []).map((e) => e.hint).filter(Boolean);
-  const matchedControl = [...actedTargets].reverse().map(uniqueFor).find(Boolean)
-    ?? (hasDecisions ? null : usable.find((c) => safeFormState.some((f) => f.name && normTokStr(c.name) === normTokStr(f.name) && kindOk(c, f.kind)))
-      ?? usable.find((c) => entityHints.some((h) => normTokStr(c.name) === normTokStr(h) || (c.of && normTokStr(c.of) === normTokStr(h)))))
+  const matchedHit = [...actedTargets].reverse().map((t) => matchScopedControl(t, rawUsable, currentScope)).find((h) => Boolean(h.control)) ?? null;
+  const fallbackUsable = !hasDecisions && jobScopeOk ? rawUsable : [];
+  const matchedControl = matchedHit?.control
+    ?? fallbackUsable.find((c) => safeFormState.some((f) => f.name && normTokStr(c.name) === normTokStr(f.name) && kindOk(c, f.kind)))
+    ?? fallbackUsable.find((c) => entityHints.some((h) => normTokStr(c.name) === normTokStr(h) || (c.of && normTokStr(c.of) === normTokStr(h))))
     ?? null;
-  return { kind: 'session_history:job', jobId: targetJob.jobId, surfaceKey: targetJob.surfaceKey, envInstanceId: targetJob.envInstanceId, summary: targetJob.summary, entities: targetJob.entities, actedTargets: Object.freeze(actedTargets), formState: safeFormState, control: matchedControl };
+  return { kind: 'session_history:job', jobId: targetJob.jobId, surfaceKey: targetJob.surfaceKey, envInstanceId: targetJob.envInstanceId, summary: targetJob.summary, entities: targetJob.entities, actedTargets: Object.freeze(actedTargets), formState: safeFormState, control: matchedControl, requiresFreshValidation: Boolean(matchedHit?.requiresFreshValidation) };
 }

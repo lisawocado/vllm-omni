@@ -3,15 +3,9 @@
 
 // Recursive N×M×K model graph: `(ir, ctx) => Promise<ir>` combinators (`leaf`, `route`, `parallel`, `pipe`, `iterate`)
 // with capability-driven role/media/environment routing across all roles (`listener`, `planner`, `grounder`, `verifier`, `speaker`, `fallback`).
+import { isCommitControl, isSensitiveControl } from '../lib/observation_store.mjs';
 import { SAMPLE_RATE } from '../lib/protocol.mjs';
-import {
-  adapterCapabilities, asObservation, canUsePixelGrounding, classifyRawRole, decodeRole,
-  deriveRoutingContext, encodeRole, evalTypedPredicate, extractLegacyJobText, hydrateObservation,
-  inferAdapterForModel, intentToWireText, isConfirmPhase, isOpSupported, leadsOf, listModels, modelFor, negotiateRoleMedia,
-  normalizeAdapterCapabilities, parseRequest, planToJobStep, planToWireText, question, rankCouncilPlans,
-  reduceListeners, refinePlanWithPoint, requestQuestion, resolveEnvironmentCapabilities, ROUTE_PRED_KEYS,
-  scheduleStrategistHint, VERIFICATION_STATUS, verifyRoleOutput,
-} from '../models/index.mjs';
+import { adapterCapabilities, asObservation, canUsePixelGrounding, classifyRawRole, decodeRole, deriveRoutingContext, encodeRole, evalTypedPredicate, extractLegacyJobText, hydrateObservation, inferAdapterForModel, intentToWireText, isConfirmPhase, isOpSupported, leadsOf, listModels, modelFor, negotiateRoleMedia, normalizeAdapterCapabilities, parseRequest, planToJobStep, planToWireText, question, rankCouncilPlans, reduceListeners, refinePlanWithPoint, requestQuestion, resolveEnvironmentCapabilities, ROUTE_PRED_KEYS, scheduleStrategistHint, VERIFICATION_STATUS, verifyRoleOutput } from '../models/index.mjs';
 import { Questions } from './transport.mjs';
 export { deriveRoutingContext, reduceListeners };
 
@@ -34,16 +28,12 @@ const resolveNodeSpec = (node, ir = {}, ctx = {}, pref = {}) => (typeof node?.__
 const withResolve = (fn, res) => ((fn.__mgResolve = res), fn);
 const hydrateObs = (raw, screen, extra) => hydrateObservation(asObservation, raw, screen, extra);
 
-function supportsModalities(spec, { wantsAudioIn = false, wantsAudioOut = false } = {}) {
+const supportsModalities = (spec, { wantsAudioIn = false, wantsAudioOut = false } = {}) => {
   if (!spec || (!spec.adapter && !spec.capabilities)) return true;
   const caps = leafCapsOf(spec);
-  if (wantsAudioOut && !caps.mediaOut.includes('audio')) return false;
-  if (wantsAudioIn && !caps.mediaIn.includes('audio') && !caps.audioTranscription) return false;
-  return true;
-}
-
+  return !(wantsAudioOut && !caps.mediaOut.includes('audio')) && !(wantsAudioIn && !caps.mediaIn.includes('audio') && !caps.audioTranscription);
+};
 const carriesAudio = (body) => Boolean(body?.transcribeWav || (Array.isArray(body?.messages) && body.messages.some((m) => Array.isArray(m?.content) && m.content.some((c) => c?.type === 'input_audio'))));
-
 function replyTextOf(message) {
   if (message?.content) return message.content;
   const fn = message?.tool_calls?.[0]?.function;
@@ -74,17 +64,11 @@ function buildRawBody(input, model, adapter = '', caps = null) {
 }
 
 export function parseEndpointSpec(spec) {
-  if (!spec || typeof spec === 'object') {
-    const obj = spec ?? {};
-    const inferred = !obj.adapter && obj.model ? inferAdapterForModel(obj.model) : '';
-    return inferred ? { ...obj, adapter: inferred } : obj;
-  }
-  const [lhs, adapter = ''] = String(spec).trim().split('@');
-  const [p, s] = [lhs.indexOf('://'), lhs.indexOf('/', lhs.indexOf('://') + 3)];
+  if (!spec || typeof spec === 'object') { const obj = spec ?? {}, inf = !obj.adapter && obj.model ? inferAdapterForModel(obj.model) : ''; return inf ? { ...obj, adapter: inf } : obj; }
+  const [lhs, adapter = ''] = String(spec).trim().split('@'), [p, s] = [lhs.indexOf('://'), lhs.indexOf('/', lhs.indexOf('://') + 3)];
   const base = p === -1 ? { model: lhs } : s === -1 ? { server: lhs } : { server: lhs.slice(0, s), model: lhs.slice(s + 1) };
   return { ...base, adapter: adapter || inferAdapterForModel(base.model) };
 }
-
 export function compilePred(w) {
   if (w == null || typeof w === 'boolean') return () => w !== false;
   if (typeof w === 'function') return (ir, ctx) => Boolean(w(ir, ctx));
@@ -103,7 +87,8 @@ export function leaf(targetIn = {}) {
     const [role, caps] = [(ctx.fallbackFrom ? ctx.role : spec.role) || ctx.role || 'planner', leafCapsOf(spec, ctx.defaultModel)];
     const explicitSilent = Boolean(ctx.silent || irIn?.silent || ctx.parts?.silent);
     const silent = explicitSilent || (role !== 'listener' && !caps.audioTranscription && (!caps.mediaIn.includes('audio') || Boolean(caps.silentWorker || spec.silent) || Boolean(spec.server && ctx.defaultServer && originOf(spec.server) !== originOf(ctx.defaultServer))));
-    let ir = irIn;
+    let ir = (irIn?.coverage === 'access_denied' || ctx?.screen?.coverage === 'access_denied') && irIn && typeof irIn === 'object'
+      ? { ...irIn, screenshotUrl: '', extraImages: [], videoFrames: [] } : irIn;
     if (role === 'planner' && silent && !explicitSilent && ir?.sound?.length && (!ir.jobText || ir.jobText === 'what the person says in the recording') && typeof ctx.transcribeForPlanner === 'function') {
       const words = await ctx.transcribeForPlanner(ir, ctx);
       if (words) ir = { ...ir, jobText: words, asSaid: (!ir.asSaid || ir.asSaid === 'what the person says in the recording') ? words : ir.asSaid };
@@ -186,7 +171,9 @@ export function iterate(spec, opts = {}) {
     : [spec.proposer, spec.critic, spec.reviser === undefined ? spec.proposer : spec.reviser, null, spec.until ?? ((v) => v?.verdict === 'approve'), 1, maxR];
   return withResolve(async (obs, ctx = {}) => {
     let plan = await proposer(obs, { ...ctx, role: 'planner' });
-    const skipCritic = Boolean(ctx?.skipCritic || (obs?.fixes?.gamePlay && obs?.gameState?.active && obs?.gameState?.tempo === 'real_time' && plan?.risk !== 'commit' && plan?.risk !== 'irreversible_commit'));
+    const tCtrl = plan?.targetId != null ? (obs?.controls ?? []).find((c) => c && (c.n === plan.targetId || c.id === plan.targetId || c.tag === plan.targetId)) : null;
+    const isRisky = ['commit', 'irreversible_commit', 'destructive_delete', 'security_bypass'].includes(plan?.risk) || Boolean(tCtrl && (tCtrl.asks === true || isCommitControl(tCtrl) || isSensitiveControl(tCtrl)));
+    const skipCritic = Boolean(ctx?.skipCritic || (obs?.fixes?.gamePlay && obs?.gameState?.active && obs?.gameState?.tempo === 'real_time' && !isRisky));
     let approved = isDebate || !critic || skipCritic;
     for (let r = 0; !skipCritic && r < limit && (!ctx.budget || ctx.budget.calls < ctx.budget.maxCalls); r += 1) {
       const ver = critic ? await critic({ ...obs, proposals: [plan] }, { ...ctx, role: 'verifier' }) : null;
@@ -284,6 +271,9 @@ export function createModelGraph(topologyIn = null, env = {}) {
     const hasExplicitEnv = Boolean(ctx.hasExplicitEnv || ctx.environment || ir?.environment || ctx.screen?.environment || ir?.envCaps || ctx.envCaps);
     const envCaps = ctx.envCaps ?? ir?.envCaps ?? resolveEnvironmentCapabilities(ctx.environment ?? ir?.environment ?? ctx.screen?.environment ?? null);
     const rCtx = { defaultServer: env.defaultServer, defaultModel: env.defaultModel, askTransport, transcribeForPlanner, trace: env.trace, onUrgentStop: env.onUrgentStop, ...ctx, envCaps, hasExplicitEnv, isDefaultWebEnv: !hasExplicitEnv, role, budget: ctx.budget ?? { calls: 0, maxCalls: topo.maxCalls ?? 12 }, observation: ir?.irKind === 'observation' ? ir : ctx.observation };
+    if ((role === 'planner' || role === 'grounder' || role === 'strategist') && (ir?.coverage === 'access_denied' || ctx.screen?.coverage === 'access_denied')) {
+      return Promise.resolve({ irKind: 'plan', op: 'wait', do: 'wait', noMutationRequired: true, verificationStatus: VERIFICATION_STATUS.UNKNOWN, blockedReason: 'nothing was done: coverage_access_denied', why: '' });
+    }
     const targetNode = reg.compiled.get(role) ?? reg.compiled.get('default');
     const reqMod = { wantsAudioIn: Boolean(!ir?.silent && !rCtx.silent && ir?.sound?.length && role === 'listener'), wantsAudioOut: Boolean(role === 'speaker' && (ir?.mode === 'tts' || rCtx.wantsAudioOut)) };
     const targetSpec = resolveNodeSpec(targetNode, ir, rCtx);
@@ -303,7 +293,11 @@ export function createModelGraph(topologyIn = null, env = {}) {
     fixes: obs?.fixes ?? c?.fixes, screen: c?.screen, task: c?.task,
   });
 
-  async function askRaw(bodyOrParts, signal, opts = {}) {
+  async function askRaw(rawIn, signal, opts = {}) {
+    const isDenied = opts?.screen?.coverage === 'access_denied' || opts?.ir?.coverage === 'access_denied' || rawIn?.ir?.coverage === 'access_denied' || (rawIn?.capturePermissionEpoch !== undefined && opts?.screen?.permissionEpoch !== undefined && rawIn.capturePermissionEpoch !== opts.screen.permissionEpoch);
+    const bodyOrParts = isDenied && rawIn && typeof rawIn === 'object'
+      ? { ...rawIn, videoFrames: [], ...(Array.isArray(rawIn.before) && { before: rawIn.before.filter((p) => p?.type !== 'image_url') }), ...(Array.isArray(rawIn.after) && { after: rawIn.after.filter((p) => p?.type !== 'image_url') }), ...(Array.isArray(rawIn.messages) && { messages: rawIn.messages.map((m) => (Array.isArray(m?.content) ? { ...m, content: m.content.filter((c) => c?.type !== 'image_url') } : m)) }), ...(rawIn.ir && { ir: { ...rawIn.ir, screenshotUrl: '', extraImages: [], videoFrames: [] } }) }
+      : rawIn;
     const budget = opts.budget ?? bodyOrParts?.budget ?? { calls: 0, maxCalls: topo.maxCalls ?? 12 };
     spendBudget(budget, signal);
     stats.calls += 1;
@@ -429,7 +423,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
     get hasTurn1Listener() { return checkTurn1Listener(); },
     get plannerRequiresTranscript() { return checkPlannerNeedsTranscript(); },
     hasOwnRole, stats, run, askRaw, askParts, planToStep,
-    scheduleHint: (o = {}) => scheduleStrategistHint({ ...o, node: o.node ?? ((hasOwnRole('strategist') || hasRole('planner') || Boolean(topo.roles?.default)) ? (ir, c) => run(hasOwnRole('strategist') ? 'strategist' : 'planner', hydrateObs(ir, c?.screen ?? o.screen, c), { ...c, skipCritic: true }) : null) }),
+    scheduleHint: (o = {}) => (o?.ir?.coverage === 'access_denied' || o?.screen?.coverage === 'access_denied' ? Promise.resolve(null) : scheduleStrategistHint({ ...o, node: o.node ?? ((hasOwnRole('strategist') || hasRole('planner') || Boolean(topo.roles?.default)) ? (ir, c) => run(hasOwnRole('strategist') ? 'strategist' : 'planner', hydrateObs(ir, c?.screen ?? o.screen, c), { ...c, skipCritic: true }) : null) })),
     defineRole: (n, s) => defineRole(n, { ...s, node: compileDesc(s.node) }, reg),
     setRoleEnabled: (n, on) => { const r = reg.custom.get(n); if (r) { r.enabled = Boolean(on); compile(); } },
     connectDefault: (url) => { env.defaultServer = typeof url === 'string' ? url : url?.href ?? ''; },

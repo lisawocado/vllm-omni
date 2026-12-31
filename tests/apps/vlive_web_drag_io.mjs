@@ -1146,15 +1146,31 @@ test('Speedup B (+large JPEG 0.9 encoding) and Speedup C (parallel Step-1 TurnIn
   assert.equal(warmedOff, 0);
 
   const jobObj = { written: 'Filter desk lamps under 60' };
+  let [inFlight, maxInFlight, releaseOverlap] = [0, 0, null];
+  const bothStarted = new Promise((r) => { releaseOverlap = r; });
   const t0 = performance.now();
   const stepOn = await planWithPrefetch(
     async () => {
-      await new Promise((r) => setTimeout(r, 70));
-      return { do: 'click', on: 1 };
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (maxInFlight >= 2) releaseOverlap();
+      try {
+        await Promise.race([bothStarted, new Promise((r) => setTimeout(r, 70))]);
+        return { do: 'click', on: 1 };
+      } finally {
+        inFlight -= 1;
+      }
     },
     async () => {
-      await new Promise((r) => setTimeout(r, 60));
-      jobObj.turnIntent = { turn_act: 'task' };
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (maxInFlight >= 2) releaseOverlap();
+      try {
+        await Promise.race([bothStarted, new Promise((r) => setTimeout(r, 60))]);
+        jobObj.turnIntent = { turn_act: 'task' };
+      } finally {
+        inFlight -= 1;
+      }
     },
     jobObj,
     { universalIntent: true, progressBudget: true },
@@ -1164,7 +1180,8 @@ test('Speedup B (+large JPEG 0.9 encoding) and Speedup C (parallel Step-1 TurnIn
   const elapsed = performance.now() - t0;
   assert.deepEqual(stepOn, { do: 'click', on: 1 });
   assert.deepEqual(jobObj.turnIntent, { turn_act: 'task' });
-  assert.ok(elapsed < 115, `expected parallel overlap (<115ms for 70ms + 60ms tasks), took ${elapsed.toFixed(1)}ms`);
+  assert.equal(maxInFlight, 2, 'plan and TurnIntent prefetch must overlap concurrently in flight');
+  assert.ok(elapsed < 1500, `expected concurrent barrier completion (<1500ms), took ${elapsed.toFixed(1)}ms`);
 });
 
 test('non-text controls like checkbox#pin-review are never isPersonal, and CSS class / ::after toggle cells report marked state diffs (#551-B1b, #565-B1-A)', async () => {

@@ -33,20 +33,15 @@ const [WIDEST, MOST_SCALE, PATCH, TILE, CLOSE, EDGE, DRAWING, GREY] = [9, 3, 32,
 const call = (method, ...args) => globalThis.tabCall(method, ...args);
 
 function canvasOf({ width, height }, draw, type = 'image/png', quality) {
-  const canvas = Object.assign(document.createElement('canvas'), { width, height });
-  const context = canvas.getContext('2d');
-  context.imageSmoothingQuality = 'high';
-  draw(context);
-  return canvas.toDataURL(type, quality);
+  const canvas = Object.assign(document.createElement('canvas'), { width, height }), context = canvas.getContext('2d');
+  context.imageSmoothingQuality = 'high'; draw(context); return canvas.toDataURL(type, quality);
 }
 
 // How light a picture is in each of its small squares, to see whether another one shows about the same.
 const LOOK = 64;
 function lookOf(draw) {
-  const canvas = Object.assign(document.createElement('canvas'), { width: LOOK, height: LOOK });
-  const context = canvas.getContext('2d', { willReadFrequently: true });
-  draw(context);
-  const { data } = context.getImageData(0, 0, LOOK, LOOK);
+  const canvas = Object.assign(document.createElement('canvas'), { width: LOOK, height: LOOK }), context = canvas.getContext('2d', { willReadFrequently: true });
+  draw(context); const { data } = context.getImageData(0, 0, LOOK, LOOK);
   return Array.from({ length: LOOK * LOOK }, (_, index) => Math.round((data[4 * index] + data[4 * index + 1] + data[4 * index + 2]) / 3));
 }
 
@@ -132,10 +127,12 @@ export class JobScreen {
     this.onMoved();
   }
 
-  // Places on the page as places in the view.
-  #shownAt({ x, y, w, h }) {
+  // Places on the page as places in the view (supporting either center x/y/w/h or `[left, top, width, height]` box arrays).
+  #shownAt({ x, y, w, h, box }) {
+    const [bx, by, bw, bh] = Array.isArray(box) && box.length === 4 ? [box[0] + box[2] / 2, box[1] + box[3] / 2, box[2], box[3]] : [0, 0, 0, 0];
+    const [px, py, pw, ph] = [Number.isFinite(x) ? x : bx, Number.isFinite(y) ? y : by, Number.isFinite(w) ? w : bw, Number.isFinite(h) ? h : bh];
     const { part, size, left, top } = this.#view;
-    const place = { x: (x - part.x) * size + left, y: (y - part.y) * size + top, w: w * size, h: h * size };
+    const place = { x: (px - part.x) * size + left, y: (py - part.y) * size + top, w: pw * size, h: ph * size };
     return Object.fromEntries(Object.entries(place).map(([name, value]) => [name, Math.round(value)]));
   }
 

@@ -330,7 +330,7 @@ export class Agent extends Listening {
       const from = there && { from: [there.x, there.y] };
       const gameActive = Boolean(fixes.gamePlay && job.gameplay?.isActive(batchControls, job.__lastGameSample));
       const auth = await runAuthorizedStep({
-        job, screen: this.screen, pageEpoch: this.#pageEpoch, current, curSaid, curHeld, agreedYes, index, signal, notKnownText: NOT_KNOWN,
+        job, screen: this.screen, pageEpoch: this.#pageEpoch, current, curSaid, curHeld, agreedYes, index, signal, notKnownText: NOT_KNOWN, fixes,
         onWish: (does) => this.note('wish', { steps: [{ does }] }),
         takeFn: async (normStep) => {
           const effStep = normStep ?? current;
