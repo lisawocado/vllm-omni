@@ -486,3 +486,24 @@ test('attempt-3 checkVoiceTruth gate suppresses unfaithful TTS audio and emits h
     voice.stop();
   }
 });
+
+test('Questions.complete forwards adapter chatTemplateKwargs and strips thinking blocks before markup gate', async () => {
+  let capturedBody = null;
+  const closeTag = ['<', '/think>'].join('');
+  mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    capturedBody = JSON.parse(body);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: `<think>\nreasoning\n${closeTag}"Ready. Tell me what to do."`, audio: { data: WAV } }, finish_reason: 'stop' }],
+      }),
+    };
+  });
+  const q = new Questions('openbmb/MiniCPM-o-5_5');
+  q.connect('http://127.0.0.1:8098');
+  const res = await q.complete({ messages: [{ role: 'user', content: 'hi' }], modalities: ['text', 'audio'] });
+  assert.deepEqual(capturedBody?.chat_template_kwargs, { enable_thinking: false });
+  assert.equal(res.text, 'Ready. Tell me what to do.');
+  assert.equal(res.sound, WAV);
+});

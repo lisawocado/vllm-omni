@@ -7,7 +7,7 @@ import { createReceiptRecord, LOST_ACK_MESSAGE, MAX_SESSION_JOBS, SCREENSHOT_TTL
 import { moments } from '../../models/index.mjs';
 import { Listening } from '../../runtime/listening.mjs';
 import { carryUnresolvedAttempts, ensureKernelGameplay } from './action_kernel.mjs';
-import { agreed, asWritten, buildAgentStanding, carryPressedToNextJob, formatNoAnswerEnding, listen, NO_ANSWER, recordBurstSubsteps, resolveFinalizeWithFailedTurn, writeDown } from './conversation.mjs';
+import { agreed, asWritten, buildAgentStanding, carryPressedToNextJob, formatNoAnswerEnding, listen, NO_ANSWER, recordBurstSubsteps, recordDuplexActOutcome, resolveFinalizeWithFailedTurn, writeDown } from './conversation.mjs';
 import { bindAgentPlanSource, bindStepPlanSource, boardOf, placedStep } from './drawing_session.mjs';
 import { createExecutionGraph, createSessionHistoryView, finalizeJobVerification, reconcileBeforeRetry, recordScreenObservation, runAuthorizedStep, syncJobIntent, verifyGoal } from './execution_graph.mjs';
 import { remember } from './facts/index.mjs';
@@ -43,15 +43,12 @@ const newJob = (typed, sound, episodicGraph = null, frameStore = null) => ({
 
 export class Agent extends Listening {
   #job = null; #said = null; #prefetched = null; #inFlightLook = null; #rawLook = null; #hookedLook = null;
-  #taking = 0; #duplexInFlight = 0; #pageEpoch = 0; #frameStore = createFramePayloadStore(SCREENSHOT_TTL_OBSERVATIONS);
+  #taking = 0; #duplexInFlight = 0; #lastDuplexLookAt = 0; #pageEpoch = 0; #frameStore = createFramePayloadStore(SCREENSHOT_TTL_OBSERVATIONS);
   #episodicGraph = createEpisodicGraph(); #sessionHistory = createSessionHistoryView(MAX_SESSION_JOBS, { frameStore: this.#frameStore });
   onDuplexToolCall = (call) => this.#handleDuplexToolCall(call);
 
-  get episodicGraph() { return this.#episodicGraph; }
-  get executionGraph() { return this.#job?.executionGraph ?? null; }
-  get sessionHistory() { return this.#sessionHistory; }
-  get lastVerification() { return this.#job?.verification ?? null; }
-  get asking() { return Boolean(this.#job?.asks); }
+  get episodicGraph() { return this.#episodicGraph; } get executionGraph() { return this.#job?.executionGraph ?? null; }
+  get sessionHistory() { return this.#sessionHistory; } get lastVerification() { return this.#job?.verification ?? null; } get asking() { return Boolean(this.#job?.asks); }
   resetEpisodicGraph() { this.#episodicGraph.reset(); } setCapabilities(c, a) { this.capabilities = c; super.setCapabilities(c, a); }
   stop() {
     this.#prefetched = null; this.#frameStore.clear();
@@ -77,7 +74,8 @@ export class Agent extends Listening {
     this.#duplexInFlight += 1;
     try {
       const out = await gp.handleDuplexActCall(call, { signal: call?.signal ?? null, stepCtx: { source: 'duplex_act', turnEpoch: curJob.turnEpoch ?? 1, responseSignal: call?.signal ?? null }, releaseHeldInputs: () => this.screen?.releaseHeldInputs?.() });
-      bindDuplexHeldQuestion(curJob, this.#ctx(), out, (k, f) => this.note(k, f));
+      recordDuplexActOutcome(this.#ctx(), curJob, call, out, this.screen?.controls, this.task?.fixes, (k, f) => this.note(k, f));
+      if (!curJob.asks && this.isDuplexActActive && !this.#taking) { this.#lastDuplexLookAt = Date.now(); void this.#runRawLook().catch(() => {}); }
       return ((curJob.authoritySource = gp.authoritySource), out);
     } finally {
       this.#duplexInFlight -= 1;
@@ -85,6 +83,7 @@ export class Agent extends Listening {
     }
   }
   handle(event) { if (event?.type === 'input_audio_buffer.speech_started' && this.#job) this.#job.turnEpoch = (this.#job.turnEpoch ?? 1) + 1; super.handle(event); if (this.task.fixes.prefetch && event.type === 'input_audio_buffer.speech_started') this.#startPrefetch(); }
+  takeVideoFrames(c) { if (this.isDuplexActActive && !this.#job?.asks && !this.#taking && !this.#inFlightLook && Date.now() - this.#lastDuplexLookAt >= 1000) { this.#lastDuplexLookAt = Date.now(); void this.#runRawLook().catch(() => {}); } return super.takeVideoFrames(c); }
 
   #ensureLookHook() {
     if (!this.screen?.look || this.screen.look === this.#hookedLook) return;
@@ -154,6 +153,7 @@ export class Agent extends Listening {
   }
 
   #begin(typed, sound, continued) {
+    if (!typed && !this.#canChat() && this.#job?.asks) return Promise.resolve('');
     if (this.task?.fixes?.gamePlay && this.isDuplexActActive && !this.#job?.asks) {
       const [signal, hadJob] = [this.newTurn(), Boolean(this.#job)];
       const cur = (this.#job ??= newJob(typed, sound, this.#episodicGraph, this.#frameStore));
@@ -437,7 +437,7 @@ export class Agent extends Listening {
       }
     }
     for (let tries = 0; tries < TRIES && !signal.aborted; tries += 1) {
-      try { return await ask(payload, signal); } catch (error) { if (!signal.aborted) this.note('error', { code: 'no_answer', message: error.message }); }
+      try { return await ask(payload, signal); } catch (error) { if (error?.message === 'chat_completions_unsupported') break; if (!signal.aborted) this.note('error', { code: 'no_answer', message: error.message }); }
     }
     return undefined;
   }

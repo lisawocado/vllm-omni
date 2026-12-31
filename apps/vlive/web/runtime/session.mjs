@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { syncPermissionEpoch } from '../lib/observation_store.mjs';
-import { CHUNK_MS, errorOf, SAMPLE_RATE } from '../lib/protocol.mjs';
+import { CHUNK_MS, errorOf, SAMPLE_RATE, silenceOf } from '../lib/protocol.mjs';
 import * as modelRegistry from '../models/index.mjs';
 import { activeModel, question } from '../models/index.mjs';
 import { createSessionCommandOf } from './dictation.mjs';
@@ -13,7 +13,7 @@ import { createSessionGraph, resolveTopology } from './model_graph.mjs';
 import { Recording } from './recording.mjs';
 import { Questions } from './transport.mjs';
 import { Voice } from './voice.mjs';
-import { createDuplexAudioStream } from './voice_player.mjs';
+import { computeRms, createDuplexAudioStream, SPEECH_RMS_FLOOR } from './voice_player.mjs';
 
 const MAX_UNSENT_BYTES = 256 * 1024;
 const OPEN_TIMEOUT_MS = 30_000;
@@ -33,7 +33,7 @@ function realtimeUrl(server, model) {
 // delegates task-specific sentence decisions to `task.createController` when the task provides one.
 export class Session {
   #loop; #recording; #questions; #graphQuestions; #controller; #microphone; #duplexAudio = null;
-  #socket = null; #url = null; #ended = false; #waiting = null; #burst = 0; #graph = null; #wantsDuplexAudio = false;
+  #socket = null; #url = null; #ended = false; #waiting = null; #burst = 0; #graph = null; #wantsDuplexAudio = false; #httpVad = null;
 
   constructor(config) {
     const { run, task, screen, pointer, inSidePanel, screenshot, note, status, idle, isReplaced, onEnd } = config;
@@ -63,49 +63,20 @@ export class Session {
 
     const [workerProps, sessionAsk] = [this.#initWorker(config.worker), this.#wrapGraphAsk((parts, signal) => this.#askList(parts, signal), false)];
     const commandOf = createSessionCommandOf(config, task, this.#loop, sessionAsk, this.#graphQuestions);
-    // ---- Agent & task-controller wiring
     this.agent = new this.#loop.Agent({
-      screen,
-      task,
-      note: (kind, fields) => this.#noted(kind, fields),
-      ask: sessionAsk,
-      ...workerProps,
-      ...(commandOf && { commandOf }),
-      isSplit: Boolean(workerProps.isSplit || this.#graph?.plannerRequiresTranscript),
-      recorded: () => this.#recording.sentence,
-      askSend: task.asksSend && (() => this.#controller.askSend()),
-      askRecall: task.asksRecall && (() => this.#controller.askRecall()),
-      askWords: task.asksWords && (() => this.#controller.askWords()),
-      restart: () => this.#restart(),
-      send: (event) => this.#send(event),
-      screenshot,
-      end: (reason) => this.end(reason),
+      screen, task, note: (kind, fields) => this.#noted(kind, fields), ask: sessionAsk, ...workerProps, ...(commandOf && { commandOf }),
+      isSplit: Boolean(workerProps.isSplit || this.#graph?.plannerRequiresTranscript), recorded: () => this.#recording.sentence,
+      askSend: task.asksSend && (() => this.#controller.askSend()), askRecall: task.asksRecall && (() => this.#controller.askRecall()),
+      askWords: task.asksWords && (() => this.#controller.askWords()), restart: () => this.#restart(), send: (event) => this.#send(event),
+      screenshot, end: (reason) => this.end(reason),
     });
     if (this.agent) this.agent.graph = this.#graph;
-    this.#controller =
-      task.createController?.({
-        task, screen, agent: this.agent, recording: this.#recording, questions: this.#graphQuestions, pointer, note, idle,
-      }) ?? null;
-
-    // ---- Microphone input wiring
-    this.#microphone = new Microphone({
-      inSidePanel,
-      onSound: (pcm) => this.#sendAudio(pcm),
-      onLost: () => this.end('The microphone was disconnected.'),
-    });
+    this.#controller = task.createController?.({ task, screen, agent: this.agent, recording: this.#recording, questions: this.#graphQuestions, pointer, note, idle }) ?? null;
+    this.#microphone = new Microphone({ inSidePanel, onSound: (pcm) => this.#sendAudio(pcm), onLost: () => this.end('The microphone was disconnected.') });
     if (config.readAloud || config.talkFreely) {
       this.#voice = new Voice({
-        questions: this.#graphQuestions,
-        sampleRate: SAMPLE_RATE,
-        task,
-        screen,
-        recorded: () => this.#recording.sentence,
-        screenshot,
-        standing: () => this.agent.standing ?? null,
-        loadAudio,
-        note,
-        readAloud: Boolean(config.readAloud),
-        talkFreely: Boolean(config.talkFreely),
+        questions: this.#graphQuestions, sampleRate: SAMPLE_RATE, task, screen, recorded: () => this.#recording.sentence,
+        screenshot, standing: () => this.agent.standing ?? null, loadAudio, note, readAloud: Boolean(config.readAloud), talkFreely: Boolean(config.talkFreely),
       });
       const rawNote = this.note;
       this.note = (kind, fields) => {
@@ -282,9 +253,7 @@ export class Session {
   #restart() {
     this.#duplexAudio?.stop();
     const old = this.#socket;
-    this.#socket = null;
-    this.ready = false;
-    this.visualTransport = 'still_image';
+    [this.#socket, this.ready, this.visualTransport, this.#httpVad] = [null, false, 'still_image', null];
     this.#clearOpenTimer();
     this.#waiting = this.#recording.cut();
     if (!old || old.readyState !== WebSocket.OPEN) {
@@ -302,13 +271,13 @@ export class Session {
     const live = this.#waiting;
     this.#waiting = null;
     for (const pcm of this.#recording.replay(live)) this.#sendPcm(pcm);
-    this.#burst = this.#socket.bufferedAmount;
+    this.#burst = this.#socket?.bufferedAmount ?? 0;
     return this.#recording.said.length * CHUNK_MS;
   }
 
   end(reason) {
     if (this.#ended) return;
-    this.#ended = true;
+    [this.#ended, this.#httpVad] = [true, null];
     this.#duplexAudio?.stop();
     this.agent.stop();
     this.screen.detach?.();
@@ -338,7 +307,8 @@ export class Session {
     socket.onclose = () => {
       if (socket !== this.#socket) return;
       this.#clearOpenTimer();
-      this.end(this.ready ? 'The server closed the connection.' : refused);
+      if (!this.ready && !this.#ended && this.task?.loop) void this.#tryHttpFallback(url, refused);
+      else this.end(this.ready ? 'The server closed the connection.' : refused);
     };
     socket.onmessage = ({ data }) => {
       if (this.isReplaced() || socket !== this.#socket) return;
@@ -407,6 +377,18 @@ export class Session {
     else this.agent.start?.();
   }
 
+  async #tryHttpFallback(url, refused) {
+    try {
+      const modelsUrl = new URL('/v1/models', url.protocol === 'wss:' ? `https://${url.host}` : `http://${url.host}`);
+      const res = await fetch(modelsUrl, { signal: AbortSignal.timeout(2500) });
+      const mime = String(res.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase();
+      const data = res.ok && mime === 'application/json' ? (await res.json())?.data : null;
+      if (this.#ended || this.ready || !Array.isArray(data)) { if (!this.ready) this.end(refused); return; }
+      [this.#socket, this.#httpVad] = [null, { speaking: false, hot: 0, quiet: 0, n: 0 }];
+      this.#begin({ supports_chat_completions: true, supports_image_input: true });
+    } catch { if (!this.ready) this.end(refused); }
+  }
+
   #send(event) {
     if (this.#socket?.readyState === WebSocket.OPEN) this.#socket.send(JSON.stringify(event));
   }
@@ -417,10 +399,9 @@ export class Session {
     const chunk = this.#voice ? this.#voice.hears(gated) : gated;
     if (this.#waiting) this.#waiting.push(chunk);
     if (!this.ready || this.#waiting) return;
-    if (this.#socket.bufferedAmount <= MAX_UNSENT_BYTES) this.#burst = 0;
-    if (this.#socket.bufferedAmount > MAX_UNSENT_BYTES + this.#burst) {
-      this.end('The connection is too slow for live audio.');
-      return;
+    if (this.#socket) {
+      if (this.#socket.bufferedAmount <= MAX_UNSENT_BYTES) this.#burst = 0;
+      if (this.#socket.bufferedAmount > MAX_UNSENT_BYTES + this.#burst) { this.end('The connection is too slow for live audio.'); return; }
     }
     this.#sendPcm(chunk);
     this.#recording.forgetOld();
@@ -428,6 +409,18 @@ export class Session {
 
   #sendPcm(pcm) {
     this.#recording.add(pcm);
+    if (this.#httpVad) {
+      const [v, rms] = [this.#httpVad, computeRms(pcm)];
+      v.n += 1;
+      if (!v.speaking) {
+        v.hot = rms >= SPEECH_RMS_FLOOR ? v.hot + 1 : 0;
+        if (v.hot >= 3) { [v.speaking, v.quiet] = [true, 0]; const ev = { type: 'input_audio_buffer.speech_started', audio_start_ms: Math.max(0, (v.n - 5) * CHUNK_MS) }; this.#duplexAudio?.handle(ev); this.agent.handle(ev); }
+      } else if ((v.quiet = rms < SPEECH_RMS_FLOOR * 0.65 ? v.quiet + 1 : 0) >= Math.ceil(silenceOf(this.task) / CHUNK_MS)) {
+        [v.speaking, v.hot, v.quiet] = [false, 0, 0];
+        this.agent.handle({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: v.n * CHUNK_MS });
+      }
+      return;
+    }
     const transport = this.agent?.visualTransport ?? this.visualTransport;
     const videoFrames = transport === 'audio_paired_video_frames' ? this.agent?.takeVideoFrames?.(CHUNK_MS) : null;
     this.#send({

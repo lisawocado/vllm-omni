@@ -10,7 +10,9 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 import { isPanOrMaskedSecret, mainWorldActGuard } from '../../../apps/vlive/web/lib/canvas.mjs';
+import { sanitizeObservationControls } from '../../../apps/vlive/web/lib/observation_store.mjs';
 import { Mv3Tab } from '../../../apps/vlive/web/lib/mv3_tab.mjs';
+import { isSame, question, resolveAgreedYesOrReask } from '../../../apps/vlive/web/tasks/job/guard.mjs';
 import { JobScreen } from '../../../apps/vlive/web/tasks/job/task.mjs';
 import { Website } from '../../../apps/vlive/web/tasks/job/website.mjs';
 import { attachTab } from '../../../apps/vlive/web/tasks/registry.mjs';
@@ -853,6 +855,44 @@ test('4. isAsListed name equality on asks:false, textSig > 160 chars, formSig hi
   });
   assert.equal(staleAct.approvalStale, true);
   assert.equal(staleAct.refused, 'nothing was done: the page has changed since you looked');
+
+  // Late restless clock transition (restless:false at ask -> restless:true at yes, with password input) preserves approval,
+  // while a simultaneous hidden-input mutation still invalidates approval.
+  const pinInput = dom.el('input', { type: 'password', name: 'pin', 'aria-label': 'PIN', value: '' }, { left: 25, top: 165, width: 100, height: 24 });
+  const clockSpan = dom.el('span', { id: 'clock', text: '1' }, { left: 20, top: 220, width: 40, height: 20 });
+  form.append(pinInput);
+  dom.document.body.append(clockSpan);
+  const askSnap = dom.vlive.look(['letters']);
+  const askControls = sanitizeObservationControls(askSnap.controls);
+  const payAtAsk = askControls.find((c) => c.name === 'Pay');
+  assert.equal(Boolean(askControls.find((c) => c.name === '1')?.restless), false);
+  const asked = question({ fixes: { asks: true }, screen: { controls: askControls } }, { past: [], pressed: [] }, { do: 'click', on: payAtAsk.n }, payAtAsk);
+  const yesControls = askControls.map((c, idx) => {
+    if (c.name === '1') return { ...c, name: '5', restless: true };
+    return idx === 0 ? c : c;
+  });
+  clockSpan.textContent = '5';
+  const rawAfterClock = dom.vlive.look(['letters']).controls.map((c) => (c.name === '5' ? { ...c, restless: true } : c));
+  const { computeListConfirmSig } = await import('../../../apps/vlive/web/lib/observation_store.mjs');
+  assert.equal(computeListConfirmSig(askControls, null, 0), askControls[0].confirmSig);
+  const postRestlessPageSig = computeListConfirmSig(rawAfterClock, null, 0);
+  assert.notEqual(postRestlessPageSig, askControls[0].confirmSig);
+  const liveWithRestlessSig = sanitizeObservationControls(rawAfterClock.map((c, i) => (i === 0 ? { ...c, confirmSig: postRestlessPageSig } : c)));
+  assert.equal(isSame(asked.controls, liveWithRestlessSig, asked.pressed), true);
+  const resolvedOk = resolveAgreedYesOrReask({ fixes: { asks: true }, screen: { controls: liveWithRestlessSig } }, { past: [], pressed: [] }, { ...asked, approvalBinding: { approved: true, confirmSig: asked.confirmSig, questionId: 'q_clock' } }, liveWithRestlessSig);
+  assert.equal(resolvedOk.reaskWords, '');
+  assert.equal(resolvedOk.agreedYes?.confirmSig, postRestlessPageSig);
+  assert.equal(resolvedOk.agreedYes?.approvalBinding?.confirmSig, postRestlessPageSig);
+  assert.equal(yesControls.length, liveWithRestlessSig.length);
+
+  hiddenPrice.value = '999';
+  const rawMutated = dom.vlive.look(['letters']).controls.map((c) => (c.name === '5' ? { ...c, restless: true } : c));
+  const mutatedSig = computeListConfirmSig(rawMutated, null, 0);
+  const liveMutatedWithRestless = sanitizeObservationControls(rawMutated.map((c, i) => (i === 0 ? { ...c, confirmSig: mutatedSig } : c)));
+  assert.equal(isSame(asked.controls, liveMutatedWithRestless, asked.pressed), false);
+  const resolvedStale = resolveAgreedYesOrReask({ fixes: { asks: true }, screen: { controls: liveMutatedWithRestless } }, { past: [], pressed: [] }, asked, liveMutatedWithRestless);
+  assert.equal(resolvedStale.agreedYes, null);
+  assert.ok(resolvedStale.reaskWords.includes('Say yes'));
 });
 
 test('5. Point-click <label> resolution, Mv3Tab.runMainFunc + self-contained mainWorldActGuard, telemetry/receipts, and turnSignal abort', async () => {
@@ -1491,4 +1531,115 @@ test('7. Audit remediation: manifest permissions, bridge isFocused/isPersonal/of
     globalThis.tabCall = prevTabCall;
     globalThis.chrome = origChrome;
   }
+});
+
+test('8. Live-extension first-principles invariants: POST-form field typing vs Enter submit, defaultAsks vs explicit commit, spoken gameplay silent planner, and Duplex act logging', async () => {
+  const { resolveNavProtectedCommit } = await import('../../../apps/vlive/web/tasks/job/steps.mjs');
+  const { canPress, targetsOf, inspectUniversalCommit } = await import('../../../apps/vlive/web/tasks/job/check.mjs');
+  const { queryControlRiskInfo } = await import('../../../apps/vlive/web/tasks/job/words.mjs');
+  const { isCommitControl } = await import('../../../apps/vlive/web/lib/observation_store.mjs');
+  const { isStepCommit } = await import('../../../apps/vlive/web/tasks/job/action_kernel.mjs');
+  const { buildPlannerRequest } = await import('../../../apps/vlive/web/tasks/job/loop_prompt.mjs');
+  const { sessionUpdate, Agent } = await import('../../../apps/vlive/web/tasks/job/loop.mjs');
+  const { job: jobTask } = await import('../../../apps/vlive/web/tasks/job/task.mjs');
+
+  // 8a. Typing into a POST-form text field without newline must NOT trigger resolveNavProtectedCommit or inspectUniversalCommit, whereas Enter key does.
+  const postControls = [
+    { n: 0, kind: 'page', name: 'Order' },
+    { n: 1, kind: 'text field', name: 'Customer name:', inForm: true, formMethod: 'post', controlType: 'text', enter: 'asks', isFocused: true },
+    { n: 2, kind: 'button', name: 'Open Config Preview', inForm: false, controlType: 'button', asks: true, defaultAsks: true },
+    { n: 3, kind: 'button', name: 'Submit order', inForm: true, formMethod: 'post', controlType: 'submit', asks: true },
+  ];
+  assert.equal(resolveNavProtectedCommit({ do: 'type', on: 1, text: 'Alice' }, postControls[1], postControls, canPress, targetsOf), null);
+  assert.equal(resolveNavProtectedCommit({ do: 'key', key: 'Enter' }, null, postControls, canPress, targetsOf)?.n, 1);
+  assert.equal(resolveNavProtectedCommit({ do: 'click', on: 2 }, postControls[2], postControls, canPress, targetsOf), null);
+  assert.equal(resolveNavProtectedCommit({ do: 'click', on: 3 }, postControls[3], postControls, canPress, targetsOf)?.n, 3);
+
+  // 8b. defaultAsks button allows ControlRisk safe_ui without clamping to irreversible_commit; explicit/submit asks stays clamped.
+  assert.equal(isCommitControl(postControls[2]), false);
+  assert.equal(isStepCommit({ do: 'click', on: 2 }, postControls[2], { controls: postControls }), false);
+  assert.equal(isCommitControl(postControls[3]), true);
+  const safeInfo = await queryControlRiskInfo({ classifyRisk: async () => '{"risk":"safe_ui"}' }, {}, postControls[2], { do: 'click', on: 2 }, null);
+  assert.deepEqual(safeInfo, { risk: 'safe_ui', explicit: true });
+  const clampedInfo = await queryControlRiskInfo({ classifyRisk: async () => '{"risk":"safe_ui"}' }, {}, postControls[3], { do: 'click', on: 3 }, null);
+  assert.equal(clampedInfo.risk, 'irreversible_commit');
+  const typeInspect = await inspectUniversalCommit(
+    { fixes: { universalIntent: true }, screen: { controls: postControls }, classifyIntent: async () => '{"turn_act":"task","expects_answer":false,"authorized_commit":"none","withholds_commit":false,"authorized_delete":false,"references_prior_turn":false,"goal_kind":"edit_fields","requirements":["Alice"],"requested_quantity":1,"uncertain":false}' },
+    { typed: 'Type Alice in Customer name' },
+    { do: 'type', on: 1, text: 'Alice' },
+    postControls[1],
+    null,
+  );
+  assert.equal(typeInspect, null);
+
+  // 8c. Spoken +gamePlay with populated `written` marks planner request `silent: true` so raw WAV is not re-attached on every gameplay frame.
+  const gameControls = [{ n: 0, kind: 'page', name: '2048', primaryGameRect: { x: 0, y: 0, w: 400, h: 400 } }, { n: 1, kind: 'drawing', isCanvas: true, w: 400, h: 400 }];
+  const fakeJob = {
+    jobId: 'j_gp', taskRevision: 1, typed: '', asSaid: 'Play 2048 with arrow keys', written: 'Play 2048 with arrow keys',
+    sound: [new ArrayBuffer(320)], past: [], seen: {}, met: new Set(),
+    gameplay: { isActive: () => true, recordObservation: () => ({ extraImages: ['data:image/png;base64,PREV'], gameplayStateSig: 's1', visualDigest: 'd1', gameState: { active: true, tempo: 'turn_based' } }), nextHintSignal: () => ({ signal: new AbortController().signal, generation: 1 }) },
+  };
+  const built = await buildPlannerRequest({
+    screen: { controls: gameControls, cells: [], shown: () => 'data:image/png;base64,NOW' },
+    task: { ...jobTask, fixes: { ...jobTask.fixes, gamePlay: true } },
+    sessionHistory: null, graph: null, ctxForControls: () => ({}), job: fakeJob, signal: new AbortController().signal,
+  });
+  assert.equal(built.request.silent, true);
+  assert.equal(built.request.sound.length, 0);
+  assert.equal(built.ir.silent, true);
+
+  // 8d. Native Duplex sessionUpdate on MiniCPM-o 5.5 +gamePlay enables server_vad response creation + instructions, and onDuplexToolCall emits step notes.
+  const su = sessionUpdate('openbmb/MiniCPM-o-5_5', 16000, { fixes: { gamePlay: true } });
+  assert.equal(su.session.extra_body.auto_response, true);
+  assert.equal(su.session.turn_detection.create_response, undefined);
+  assert.equal(typeof su.session.instructions, 'string');
+  const notes = [];
+  const gpAgent = new Agent({
+    screen: {
+      controls: gameControls, cells: [], heard() {}, async look() {}, shown: () => '',
+      async sampleGameSurface() { return { active: true, boardLines: ['2...'], gameHud: [] }; },
+      async take() { return { result: 'slid right', receiptStatus: 'ok' }; },
+    },
+    task: { ...jobTask, fixes: { ...jobTask.fixes, gamePlay: true } },
+    recorded: () => [], send() {}, note: (k, f) => notes.push([k, f]), end() {}, ask: async () => '{"do":"done"}',
+  });
+  const actOut = await gpAgent.onDuplexToolCall({ callId: 'c_gp1', name: 'act', argsJson: '{"do":"key","k":"ArrowRight"}' });
+  assert.equal(actOut.ok, true);
+  assert.equal(notes.some(([k, f]) => k === 'step' && String(f?.does).includes('ArrowRight')), true);
+  assert.equal(su.session.instructions.includes('{'), false, 'DUPLEX_GAMEPLAY must not embed literal JSON braces that override MiniCPM-o native XML tool calls');
+
+  // 8e. Active +gamePlay whatIsBig exempts non-form defaultAsks UI buttons ("Q Shoot") while holding priced/submit buttons ("Buy Gems $4.99").
+  const { whatIsBig } = await import('../../../apps/vlive/web/tasks/job/check.mjs');
+  const gameUiCtrls = [
+    { n: 1, kind: 'button', name: 'Q Shoot', asks: true, defaultAsks: true, inForm: false, leaves: false },
+    { n: 2, kind: 'button', name: 'Buy Gems $4.99', asks: true, inForm: false, leaves: false },
+  ];
+  assert.equal(whatIsBig({ do: 'click', on: 1 }, gameUiCtrls, true, true), undefined);
+  assert.equal(whatIsBig({ do: 'click', on: 1 }, gameUiCtrls, true, false)?.n, 1);
+  assert.equal(whatIsBig({ do: 'click', on: 2 }, gameUiCtrls, true, true)?.n, 2);
+
+  // 8f. execution_graph.verifyGoal: cross-docGeneration search navigation never triggers false "Target control reverted", and idempotent `type` counts toward multi-field coverage.
+  const { createExecutionGraph, verifyGoal, inferIntentSemantics } = await import('../../../apps/vlive/web/tasks/job/execution_graph.mjs');
+  const gNav = createExecutionGraph();
+  const navIntent = gNav.appendIntent(inferIntentSemantics({ turnId: 't_nav', rawUtterance: 'Type Ada Lovelace in Search and press Enter' }));
+  const obs1 = gNav.appendObservation({ envInstanceId: 'web:1', surfaceKey: 'tab:1', docGeneration: 1, url: 'https://en.wikipedia.org/wiki/Main_Page', coverage: 'full', controls: [{ n: 1, id: 2, kind: 'text field', name: 'Search Wikipedia', value: '' }] });
+  const prop1 = gNav.appendProposal({ turnId: 't_nav', intentId: navIntent.intentId, sourceObsId: obs1.obsId, proposedStep: { do: 'type', on: 1, text: 'Ada Lovelace' }, said: 'type Ada Lovelace' });
+  const r1 = gNav.authorizeAndReserveDispatch({ proposal: prop1, intent: navIntent, observation: obs1 });
+  gNav.appendReceipt({ attemptId: r1.dispatch.attemptId, operationId: r1.decision.operationId, status: 'ok', code: 'OK', stateDelta: { changed: true } });
+  const obs2 = gNav.appendObservation({ envInstanceId: 'web:1', surfaceKey: 'tab:1', docGeneration: 2, url: 'https://en.wikipedia.org/w/index.php?search=Ada+Lovelace', coverage: 'full', controls: [{ n: 1, id: 2, kind: 'button', name: 'Main menu', now: 'closed' }] });
+  assert.equal(verifyGoal({ intent: navIntent, graph: gNav, latestObs: obs2 }).status, 'CONFIRMED_SUCCESS');
+
+  const gForm = createExecutionGraph();
+  const formIntent = gForm.appendIntent(inferIntentSemantics({
+    turnId: 't_f', rawUtterance: 'Type Alice in Customer name and click Medium',
+    turnIntent: { turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields', requirements: ['Customer name', 'Medium'], requested_quantity: 1, uncertain: false },
+  }));
+  const fObs = gForm.appendObservation({ envInstanceId: 'web:1', surfaceKey: 'tab:1', docGeneration: 1, coverage: 'full', controls: [{ n: 1, id: 10, kind: 'text field', name: 'Customer name:', value: 'Alice' }, { n: 2, id: 11, kind: 'radio button', name: 'Medium', now: 'on' }] });
+  const fp1 = gForm.appendProposal({ turnId: 't_f', intentId: formIntent.intentId, sourceObsId: fObs.obsId, proposedStep: { do: 'type', on: 1, text: 'Alice' }, said: 'type Alice' });
+  const fr1 = gForm.authorizeAndReserveDispatch({ proposal: fp1, intent: formIntent, observation: fObs });
+  gForm.appendReceipt({ attemptId: fr1.dispatch.attemptId, operationId: fr1.decision.operationId, status: 'ok', code: 'OK', stateDelta: { changed: true } });
+  const fp2 = gForm.appendProposal({ turnId: 't_f', intentId: formIntent.intentId, sourceObsId: fObs.obsId, proposedStep: { do: 'click', on: 2 }, said: 'click Medium' });
+  const fr2 = gForm.authorizeAndReserveDispatch({ proposal: fp2, intent: formIntent, observation: fObs });
+  gForm.appendReceipt({ attemptId: fr2.dispatch.attemptId, operationId: fr2.decision.operationId, status: 'ok', code: 'OK', stateDelta: { changed: true } });
+  assert.equal(verifyGoal({ intent: formIntent, graph: gForm, latestObs: fObs }).status, 'CONFIRMED_SUCCESS');
 });

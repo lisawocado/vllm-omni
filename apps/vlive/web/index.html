@@ -40,15 +40,6 @@
           <canvas id="screen" role="img"></canvas>
           <span id="marker" hidden></span>
         </div>
-        <div id="mic-controls">
-          <select id="mic-mode" autocomplete="off" aria-label="Microphone mode">
-            <option value="open">Open mic</option>
-            <option value="ptt">Push-to-talk (hold button or Space)</option>
-            <option value="patient">Patient pause (+750 ms)</option>
-          </select>
-          <button id="ptt-talk" type="button">Hold to talk</button>
-          <button id="enroll-voice" type="button">Enroll voice (3s)</button>
-        </div>
       </div>
 
       <div id="studio-column">
@@ -64,6 +55,15 @@
               <button id="start">Start</button>
               <button id="stop" type="button" disabled>Stop</button>
               <button id="download" type="button" disabled>Save trace</button>
+            </div>
+            <div id="mic-controls">
+              <select id="mic-mode" autocomplete="off" aria-label="Microphone mode">
+                <option value="open">Open mic</option>
+                <option value="ptt">Push-to-talk (hold button or Space)</option>
+                <option value="patient">Patient pause (+750 ms)</option>
+              </select>
+              <button id="ptt-talk" type="button">Hold to talk</button>
+              <button id="enroll-voice" type="button">Enroll voice (3s)</button>
             </div>
           </div>
 

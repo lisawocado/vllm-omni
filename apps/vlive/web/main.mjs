@@ -38,7 +38,7 @@ if (byId('phrasebook')) {
   for (const { id, label } of listModels()) byId('phrasebook').add(new Option(label, id));
 }
 syncModelAdapterControls(byId('model'), byId('phrasebook'));
-let [task, screen, pointer, session, trace, changedAt, prompted, mouse, pressed] = [undefined, undefined, undefined, null, [], null, '', undefined, null];
+let [task, screen, pointer, session, trace, changedAt, prompted, mouse, pressed, canvasBox] = [undefined, undefined, undefined, null, [], null, '', undefined, null, null];
 const urlDisclosures = [];
 
 if (globalThis.tabCall) byId('task').add(new Option('Browser job', 'job'));
@@ -94,7 +94,8 @@ function showTask() {
   screen = made;
   Object.assign(canvas, task.size ?? { width: WIDTH, height: HEIGHT });
   pointer = task.means ? task.createPointer?.(screen) ?? null : null;
-  pointer?.shifted(mouse && placeOf(mouse));
+  canvasBox = canvas.getBoundingClientRect();
+  pointer?.shifted(mouse && placeOf(mouse, canvasBox));
   screen.draw(context);
   canvas.setAttribute('aria-label', task.label);
   byId('hint').textContent = task.hint;
@@ -211,9 +212,15 @@ function screenMoved() {
   if (session?.ready) session.agent.screenMoved?.();
 }
 
-function placeOf({ clientX, clientY }) {
-  const box = canvas.getBoundingClientRect();
+function placeOf({ clientX, clientY }, box = canvas.getBoundingClientRect()) {
   return { x: ((clientX - box.x) * canvas.width) / box.width, y: ((clientY - box.y) * canvas.height) / box.height };
+}
+function syncCanvasShift() {
+  const box = canvas.getBoundingClientRect();
+  const moved = Boolean(canvasBox && (box.x !== canvasBox.x || box.y !== canvasBox.y || box.width !== canvasBox.width || box.height !== canvasBox.height));
+  canvasBox = box;
+  if (moved && mouse) pointer?.shifted(placeOf(mouse, box));
+  return box;
 }
 
 function showPrompt() {
@@ -229,11 +236,11 @@ function clicked({ x, y }, stale = false) {
   note('click', { by: 'user', outcome: stale ? 'stale' : target ? 'hit' : 'empty', [task.target]: target, x, y, layout });
 }
 
-window.addEventListener('pointermove', (event) => { if (!mouse) pointer?.shifted(placeOf(event)); mouse = event; }, true);
+window.addEventListener('pointermove', (event) => { const box = syncCanvasShift(); if (!mouse) pointer?.shifted(placeOf(event, box)); mouse = event; }, true);
 canvas.addEventListener('pointermove', (event) => { const { x, y } = placeOf(event); pointer?.move(x, y); });
 canvas.addEventListener('pointerleave', () => pointer?.leave());
 canvas.addEventListener('pointerdown', (event) => {
-  const { x, y } = placeOf(event);
+  const { x, y } = placeOf(event, syncCanvasShift());
   pressed = pointer && { x, y, ...pointer.aim(x, y) };
   if (event.pointerType === 'touch') pointer?.press(x, y);
 });
@@ -245,7 +252,7 @@ canvas.addEventListener('click', (event) => {
   if (meant) pointer.point(meant);
   clicked(place, seen !== screen.squares);
 });
-for (const type of ['scroll', 'resize']) window.addEventListener(type, () => pointer?.shifted(mouse && placeOf(mouse)));
+for (const type of ['scroll', 'resize']) window.addEventListener(type, () => syncCanvasShift());
 
 function wireTopologyInput() {
   if (byId('topology-box')) byId('topology-box').hidden = !resolveTopology;

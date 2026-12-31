@@ -138,19 +138,22 @@ export class Questions {
   async complete(body, signal, timeout = QUESTION_TIMEOUT_MS) {
     if (this.chatUnsupported) throw new Error('chat_completions_unsupported');
     const signals = [signal, AbortSignal.timeout(timeout)].filter(Boolean);
+    const adapterKw = resolveAdapterForModel?.(this.model)?.capabilities?.chatTemplateKwargs;
+    const reqBody = { model: this.model, ...(adapterKw && !body?.chat_template_kwargs && { chat_template_kwargs: adapterKw }), ...body };
     const response = await fetch(this.#url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: this.model, ...body }),
+      body: JSON.stringify(reqBody),
       signal: AbortSignal.any(signals),
     });
     this.reached = true;
     if (!response.ok) throw new Error(`the server answered ${response.status}`);
     const choices = ((await response.json()) ?? {}).choices ?? [];
     const messages = choices.map(({ message }) => message).filter(Boolean);
+    const rawText = stripThinkingBlocks(messages.find(({ content }) => content)?.content ?? '').trim();
     return {
       cut: choices.some(({ finish_reason: why }) => why === 'length'),
-      text: stripOuterQuotes(messages.find(({ content }) => content)?.content.trim() ?? ''),
+      text: stripOuterQuotes(rawText),
       sound: messages.find(({ audio }) => audio)?.audio.data,
     };
   }

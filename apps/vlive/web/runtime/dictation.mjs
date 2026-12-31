@@ -75,7 +75,7 @@ export function createSessionCommandOf(config, task, loop, sessionAsk, graphQues
       noSchema = true;
       try { raw = await sessionAsk(strip, sig); } catch (err2) { if (sig?.aborted || err2?.name === 'AbortError') throw err2; return SAFE_LITERAL; }
     }
-    const parsed = parseDictationCommand(raw);
+    const parsed = baseReq.read(raw);
     if (cache.size >= 64) cache.delete(cache.keys().next().value);
     cache.set(key, parsed);
     return parsed;

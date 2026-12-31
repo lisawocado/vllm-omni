@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Zero-regex, zero-wordlist pre-step gating, misclick/careful guards, pre-submit checks, and sanitized confirmation questions.
-import { deepCloneFreeze, sanitizeObservationControls } from '../../lib/observation_store.mjs';
+import { areConfirmSigsEquivalent, deepCloneFreeze, sanitizeObservationControls } from '../../lib/observation_store.mjs';
 import { extractNumbers, normalizeTokens } from '../../lib/text.mjs';
 import { authorizeOperation } from './action_kernel.mjs';
 import * as careful from './careful/index.mjs';
@@ -141,7 +141,7 @@ function isPureCounterTick(a, b) {
   return isAsciiDigits(sa) && isAsciiDigits(sb) && !hasMoney(sa) && !hasMoney(sb) && Math.abs(Number(sa) - Number(sb)) <= 8;
 }
 
-export function isSame(before, after, pressed) {
+function restlessClockIds(before, after, pressed) {
   const [beforeById, afterById, restless] = [new Map((before ?? []).filter((c) => c?.id != null).map((c) => [c.id, c])), new Map((after ?? []).filter((c) => c?.id != null).map((c) => [c.id, c])), new Set()];
   for (const [id, bCtrl] of beforeById) {
     const aCtrl = afterById.get(id);
@@ -149,9 +149,14 @@ export function isSame(before, after, pressed) {
     const [bText, aText] = [`${bCtrl.name ?? ''} ${bCtrl.now ?? ''} ${bCtrl.value ?? ''}`, `${aCtrl.name ?? ''} ${aCtrl.now ?? ''} ${aCtrl.value ?? ''}`];
     if (!hasMoney(bText) && !hasMoney(aText) && ((hasClockTime(bText) && hasClockTime(aText)) || isPureCounterTick(bCtrl, aCtrl))) restless.add(id);
   }
+  return restless;
+}
+export function isSame(before, after, pressed) {
+  const restless = restlessClockIds(before, after, pressed);
+  if (!areConfirmSigsEquivalent(before, after, restless, pressed)) return false;
   const row = before.find(({ id }) => id === pressed)?.cell?.row;
   const inCells = ({ rows }) => rows.map(({ name, cells }) => [name, ...cells.map(({ text, restless: isMoving }) => (isMoving && name !== row && hasClockTime(text) ? '' : text))]);
-  const [was, is] = [before, after].map((controls) => JSON.stringify(controls.filter(({ id }) => !restless.has(id)).map(({ n, kind, name, of, now, value, full, textSig, formSig, confirmSig, cell, grid }) => [n, kind, name, of, now, value, full, textSig, formSig, confirmSig, cell, grid && inCells(grid)])));
+  const [was, is] = [before, after].map((controls) => JSON.stringify(controls.filter(({ id }) => !restless.has(id)).map(({ n, kind, name, of, now, value, full, textSig, formSig, confirmSig, cell, grid }) => [n, kind, name, of, now, value, full, textSig, formSig, kind === 'page' ? '' : confirmSig, cell, grid && inCells(grid)])));
   return was === is && isConfirmSourceSame(before);
 }
 
@@ -305,7 +310,7 @@ async function guardCommit(ctx, job, step, target, signal) {
   const { fixes, screen: { controls } } = ctx;
   if (fixes.asks && step.do === 'type' && target?.asks === true && !target?.personal && !target?.isPersonal) return { asks: question(ctx, job, step, target, []) };
   if (fixes.stays && !job.left && step.do === 'click' && target?.leaves) return ((job.left = true), { result: reply.leaving(target) });
-  let big = fixes.asks && check.whatIsBig(step, step.goal || step.spot ? [...controls, asThing(step)] : controls, Boolean(fixes.strictSend));
+  let big = fixes.asks && check.whatIsBig(step, step.goal || step.spot ? [...controls, asThing(step)] : controls, Boolean(fixes.strictSend), Boolean(fixes.gamePlay && job?.gameplay?.isActive?.(controls, job.__lastGameSample)));
   if (!big && fixes.asks && step.do === 'click' && target?.kind === 'link' && !target.leaves && !normalizeTokens(target.place ?? '').join('_').includes('number_of_a_page')) {
     const askText = typeof job?.askModelText === 'function' ? job.askModelText : (typeof ctx?.job?.askModelText === 'function' ? ctx.job.askModelText : null);
     if ((fixes.universalIntent || typeof ctx?.classifyRisk === 'function' || askText) && bare(job.typed || job.written || '') !== 'the job') {
@@ -408,8 +413,12 @@ export function bindDuplexHeldQuestion(curJob, ctx, out, noteFn = null) {
 
 export function resolveAgreedYesOrReask(ctx, job, asked, controls) {
   if (!asked || !isConfirmSourceSame(asked.controls)) return { agreedYes: null, reaskWords: '' };
-  const sigChanged = Boolean(asked.confirmSig && (!controls?.[0]?.confirmSig || controls[0].confirmSig !== asked.confirmSig));
-  if (!sigChanged && isSame(asked.controls, controls, asked.pressed)) return { agreedYes: asked, reaskWords: '' };
+  const [liveSig, restless] = [String(controls?.[0]?.confirmSig ?? ''), restlessClockIds(asked.controls, controls, asked.pressed)];
+  const sigOk = !asked.confirmSig || (Boolean(liveSig) && areConfirmSigsEquivalent(asked.controls, controls, restless, asked.pressed, asked.confirmSig, liveSig));
+  if (sigOk && isSame(asked.controls, controls, asked.pressed)) {
+    const agreedYes = liveSig && asked.confirmSig && liveSig !== asked.confirmSig ? Object.freeze({ ...asked, confirmSig: liveSig, ...(asked.approvalBinding && { approvalBinding: Object.freeze({ ...asked.approvalBinding, confirmSig: liveSig }) }) }) : asked;
+    return { agreedYes, reaskWords: '' };
+  }
   const step = { ...(asked.step ?? {}) };
   const liveTarget = controls.find((c) => (asked.pressed != null && c.id === asked.pressed) || (step.on != null && c.n === step.on)) ?? aimed(controls, step);
   if (!liveTarget || ctx?.fixes?.asks === false) return { agreedYes: null, reaskWords: '' };

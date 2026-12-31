@@ -221,7 +221,7 @@ export function hasPurchasePriceCue(text) {
 
 export function isCommitControl(ctrl) {
   if (!ctrl || typeof ctrl !== 'object') return false;
-  if (ctrl.asks === true || ctrl.sends === true || HIGH_RISK_CONTROLS.has(ctrl.risk)) return true;
+  if ((ctrl.asks === true && ctrl.defaultAsks !== true) || ctrl.sends === true || HIGH_RISK_CONTROLS.has(ctrl.risk)) return true;
   const [cType, fMethod, kind] = [String(ctrl.controlType ?? ctrl.type ?? '').toLowerCase(), String(ctrl.formMethod ?? '').toLowerCase(), String(ctrl.kind ?? '').toLowerCase()];
   const nonSearch = ctrl.asks !== false && ctrl.enter !== 'shows' && fMethod !== 'get' && String(ctrl.formRole ?? '').toLowerCase() !== 'search';
   if ((cType === 'submit' || (ctrl.inForm === true && kind.startsWith('button') && cType !== 'button' && cType !== 'reset')) && nonSearch) return true;
@@ -409,4 +409,38 @@ export function normalizeNotice(raw = {}, idx = 0, now = Date.now()) {
     ...(typeof item.inActedForm === 'boolean' && { inActedForm: item.inActedForm }), ...(item.ariaInvalid === true && { ariaInvalid: true }),
     observedAt: Number(item.observedAt ?? now),
   });
+}
+
+const isConfirmCurrencyCp = (cp) => cp === 0x24 || (cp >= 0xa2 && cp <= 0xa5) || cp === 0x058f || cp === 0x060b || (cp >= 0x09f2 && cp <= 0x09f3) || cp === 0x0e3f || (cp >= 0x20a0 && cp <= 0x20cf) || cp === 0xfdfc || cp === 0xfe69 || cp === 0xff04 || (cp >= 0xffe0 && cp <= 0xffe6);
+function hasConfirmClockTime(raw) {
+  const s = String(raw ?? '');
+  for (let i = 1; i + 2 < s.length; i += 1) {
+    if (s[i] !== ':' || !isAsciiDigit(s[i - 1]) || !isAsciiDigit(s[i + 1]) || !isAsciiDigit(s[i + 2]) || (i + 3 < s.length && isAsciiDigit(s[i + 3]))) continue;
+    if (Number(s.slice(i + 1, i + 3)) <= 59) return true;
+  }
+  return false;
+}
+function isRestlessConfirmClock(c, pressedId = 0) {
+  const txt = c?.restless && c.kind === 'text' && (!pressedId || c.id !== pressedId) ? String(c.name ?? '').trim() : '';
+  return Boolean(txt) && ![...txt].some((ch) => isConfirmCurrencyCp(ch.codePointAt(0) ?? 0)) && (hasConfirmClockTime(txt) || ([...txt].every(isAsciiDigit) && Number(txt) < 60));
+}
+export function computeListConfirmSig(controls = [], skipIds = null, pressedId = 0) {
+  const rows = [];
+  for (const c of controls ?? []) {
+    if (!c || c.kind === 'page' || c.kind === 'scroll area' || isRestlessConfirmClock(c, pressedId) || (skipIds && c.id != null && skipIds.has(c.id))) continue;
+    const cleanNow = String(c.now ?? '').split('; ').filter((p) => p && p !== 'has the cursor').join('; ');
+    const sensitive = Boolean(c.isPersonal || c.redacted || isSensitiveControl(c));
+    const hasSecret = sensitive && Boolean(c.now === 'redacted' || c.value || (cleanNow && cleanNow !== 'empty') || c.full);
+    rows.push(sensitive ? `${c.kind}|${c.name ?? ''}||${hasSecret ? 'redacted' : ''}||${c.textSig ?? ''}|${c.formSig ?? ''}` : `${c.kind}|${c.name ?? ''}|${c.value ?? ''}|${cleanNow}|${c.full ?? ''}|${c.textSig ?? ''}|${c.formSig ?? ''}`);
+  }
+  const s = rows.join('\u001d');
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i += 1) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return `${s.length}:${(h >>> 0).toString(16)}`;
+}
+export function areConfirmSigsEquivalent(before = [], after = [], restlessIds = null, pressedId = 0, askedSig = before?.[0]?.confirmSig, liveSig = after?.[0]?.confirmSig) {
+  const [bSig, aSig] = [String(askedSig ?? ''), String(liveSig ?? '')];
+  if (bSig === aSig) return true;
+  if (!bSig || !aSig || !restlessIds?.size) return false;
+  return bSig === computeListConfirmSig(before, null, 0) && aSig === computeListConfirmSig(after, null, 0) && computeListConfirmSig(before, restlessIds, pressedId) === computeListConfirmSig(after, restlessIds, pressedId);
 }

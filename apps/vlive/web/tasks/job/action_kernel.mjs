@@ -47,12 +47,12 @@ function hitTestPointControl(step, controls = []) {
 }
 
 export function isStepCommit(step, effTargetCtrl, obs) {
-  if (Object.hasOwn(STEP_HIGH_RISKS, step?.risk) || Object.hasOwn(STEP_HIGH_RISKS, step?.controlRisk) || effTargetCtrl?.asks === true || isCommitControl(effTargetCtrl)) return true;
+  if (Object.hasOwn(STEP_HIGH_RISKS, step?.risk) || Object.hasOwn(STEP_HIGH_RISKS, step?.controlRisk) || (effTargetCtrl?.asks === true && effTargetCtrl?.defaultAsks !== true) || isCommitControl(effTargetCtrl)) return true;
   const [act, controls] = [String(step?.do || ''), obs?.controls ?? []];
   const activeField = effTargetCtrl ?? controls.find(isFocusedCtrl) ?? null;
   const keyTail = ['key', 'hotkey', 'key_tap', 'key_down'].includes(act) ? String(step?.key ?? '').split('+').at(-1).toLowerCase() : '';
   const isEnter = keyTail === 'enter' || keyTail === 'return' || keyTail === 'numpadenter';
-  if ((keyTail === 'space' || String(step?.key ?? '') === ' ') && activeField && (activeField.asks === true || isCommitControl(activeField))) return true;
+  if ((keyTail === 'space' || String(step?.key ?? '') === ' ') && activeField && ((activeField.asks === true && activeField.defaultAsks !== true) || isCommitControl(activeField))) return true;
   const hasTrailingEnter = act === 'type' && !activeField?.lines && (String(step?.text ?? '').includes('\n') || String(step?.text ?? '').includes('\r'));
   const fieldSubmits = Boolean(activeField && !activeField.lines && activeField.enter !== 'shows' && (activeField.enter === 'asks' || activeField.inForm === true || isCommitControl(activeField)));
   return Boolean((isEnter || hasTrailingEnter) && (fieldSubmits || (activeField?.enter !== 'shows' && controls.some(isCommitControl))));

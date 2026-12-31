@@ -217,7 +217,10 @@ export function structuralControlRisk(ctrl = {}) {
 export const parseControlRisk = (raw) => { const o = sliceTurnIntentJson(raw); return o && CONTROL_RISKS.has(o.risk) ? { risk: o.risk } : null; };
 
 export async function queryControlRiskInfo(ctxOrFn, job, ctrl, step, signal) {
-  const mustHold = Boolean(ctrl?.asks === true || ctrl?.sends === true || ctrl?.enter === 'asks'), fallbackRisk = mustHold ? 'irreversible_commit' : 'safe_ui';
+  const kTail = String(step?.key || '').split('+').at(-1).toLowerCase();
+  const enterFires = ctrl?.enter === 'asks' && (!step || (step.do === 'key' && ['enter', 'return', 'numpadenter', 'numpadreturn'].includes(kTail)) || (step.do === 'type' && !ctrl?.lines && (String(step.text ?? '').includes('\n') || String(step.text ?? '').includes('\r'))));
+  const explicitAsks = ctrl?.asks === true && ctrl?.defaultAsks !== true;
+  const mustHold = Boolean(explicitAsks || ctrl?.sends === true || enterFires), fallbackRisk = (mustHold || ctrl?.asks === true || (ctrl?.enter === 'asks' && !step)) ? 'irreversible_commit' : 'safe_ui';
   const clamp = (res) => (mustHold && !HIGH_CONTROL_RISKS.has(res.risk) ? { risk: 'irreversible_commit', explicit: false } : res);
   const fast = HIGH_CONTROL_RISKS.has(step?.risk) ? step.risk : structuralControlRisk(ctrl);
   const customFn = typeof ctxOrFn === 'function' ? null : ctxOrFn?.classifyRisk;
@@ -290,7 +293,8 @@ export async function inspectUniversalStep(ctx, job = {}, step, hit, signal) {
   const kTail = String(step?.key || 'Enter').split('+').at(-1).toLowerCase();
   const isEnterKey = step?.do === 'key' && ['enter', 'return', 'numpadenter', 'numpadreturn'].includes(kTail);
   const isNewlineSubmit = step?.do === 'type' && !hit?.lines && (String(step.text ?? '').includes('\n') || String(step.text ?? '').includes('\r'));
-  const isHighMeta = Boolean(hit && (hit.personal === true || hit.isPersonal === true || hit.asks === true || HIGH_CONTROL_RISKS.has(hit.risk) || HIGH_CONTROL_RISKS.has(step?.risk)));
+  const explicitAsks = Boolean(hit && hit.asks === true && hit.defaultAsks !== true);
+  const isHighMeta = Boolean(hit && (hit.personal === true || hit.isPersonal === true || explicitAsks || HIGH_CONTROL_RISKS.has(hit.risk) || HIGH_CONTROL_RISKS.has(step?.risk)));
   if (!hit || (step.do !== 'click' && step.do !== 'key' && step.do !== 'type')) return null;
   if (step.do === 'key' && !isEnterKey && ![' ', 'space', 'spacebar', 'delete', 'del', 'backspace'].includes(kTail)) return null;
   if (isNonActionControl(hit) && !isHighMeta && !(hit.enter === 'asks' && (isEnterKey || isNewlineSubmit))) return null;
@@ -298,7 +302,9 @@ export async function inspectUniversalStep(ctx, job = {}, step, hit, signal) {
   const [isPlaceholder, turnIntent] = [!texts.length || texts.every((w) => bare(w) === 'the job'), await ensureTurnIntent(ctx, job, signal)];
   if (signal?.aborted) return null;
   const { risk: rawRisk, explicit } = await queryControlRiskInfo(ctx, job, hit, step, signal);
-  const forcedFormSubmit = Boolean((turnIntent?.withholds_commit || turnIntent?.authorized_commit === 'none') && !turnIntent?.authorized_delete && (hit.inForm === true || String(hit.controlType ?? hit.type ?? '').toLowerCase() === 'submit') && hit.asks !== false);
+  const [hitType, hitKind, hitMethod] = [String(hit.controlType ?? hit.type ?? '').toLowerCase(), normalizeTokens(hit.kind ?? '')[0] ?? '', String(hit.formMethod ?? '').toLowerCase()];
+  const isSubmitter = (hitType === 'submit' || (hit.inForm === true && hitKind === 'button' && hitType !== 'button' && hitType !== 'reset') || ((isEnterKey || isNewlineSubmit) && (hit.enter === 'asks' || hit.inForm === true))) && hitMethod !== 'get' && hit.enter !== 'shows' && String(hit.formRole ?? '').toLowerCase() !== 'search';
+  const forcedFormSubmit = Boolean((turnIntent?.withholds_commit || turnIntent?.authorized_commit === 'none') && !turnIntent?.authorized_delete && isSubmitter && hit.asks !== false);
   const risk = forcedFormSubmit && rawRisk === 'safe_ui' ? 'irreversible_commit' : rawRisk;
   if (signal?.aborted || (risk === 'safe_ui' && !explicit && !(turnIntent?.turn_act === 'stop' && turnIntent?.uncertain))) return null;
   const hasRiskModel = Boolean(typeof ctx === 'function' || ctx?.classifyRisk || typeof ctx?.put === 'function');
@@ -310,7 +316,7 @@ export async function inspectUniversalStep(ctx, job = {}, step, hit, signal) {
   const unaskedDelete = risk === 'destructive_delete' && !isPlaceholder && Boolean(turnIntent && !turnIntent.authorized_delete);
   const withheld = (risk === 'irreversible_commit' && Boolean(turnIntent?.withholds_commit)) || Boolean(turnIntent?.turn_act === 'stop' && turnIntent?.uncertain);
   const unaskedCommit = risk === 'irreversible_commit' && !isPlaceholder && Boolean(turnIntent && !commitOk);
-  return { control: hit, risk, explicitRisk: explicit || forcedFormSubmit, turnIntent, filterBlocked, unaskedDelete, withheld, unaskedCommit, needsConfirm: HIGH_CONTROL_RISKS.has(risk) || hit.asks === true };
+  return { control: hit, risk, explicitRisk: explicit || forcedFormSubmit, turnIntent, filterBlocked, unaskedDelete, withheld, unaskedCommit, needsConfirm: HIGH_CONTROL_RISKS.has(risk) || explicitAsks };
 }
 
 registerGraphHook('enrichIntent', (spec, priorPermissions) => {

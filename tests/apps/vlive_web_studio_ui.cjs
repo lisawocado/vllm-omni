@@ -206,6 +206,8 @@ test('per-turn #pulse-latency refreshes across Turns 1..3 and narrow ?tab=<id> s
     assert.equal(await narrow.evaluate(() => document.body.dataset.compact), 'true');
     assert.equal(await narrow.locator('#settings-drawer').evaluate((el) => el.open), false);
     assert.equal(await narrow.locator('#stage').isVisible(), false);
+    assert.equal(await narrow.locator('#mic-mode').isVisible(), true, 'Push-to-talk mode selector must stay visible in compact Browser job sidePanel');
+    assert.equal(await narrow.locator('#ptt-talk').isVisible(), true, 'Hold-to-talk button must stay visible in compact Browser job sidePanel');
     const noOverflow356 = await narrow.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
     assert.equal(noOverflow356, true, '356px sidePanel must have zero horizontal overflow');
 

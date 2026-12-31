@@ -10,6 +10,7 @@ export const MAX_TEXT = 60;
 const COORDINATES = `x and y run from 0 to ${RANGE}, from the top left corner of the screen.`;
 
 export const HOW_TO_ACT = `Always click with the click tool. ${COORDINATES} Do not describe what you do.`;
+export const DUPLEX_GAMEPLAY = 'Always carry out the user request or play the active game with the act tool on the live screen frames. Coordinates x and y run from 0 to 640 and 0 to 480 from the top left corner of the screen. Do not describe what you do.';
 
 export const CLICK_TOOL = {
   type: 'function',

@@ -62,7 +62,8 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
   const fixes = !gameActive && rawFixes?.gamePlay ? { ...rawFixes, gamePlay: false } : rawFixes;
   const { seen, met, pairs, typed, asSaid, written } = job;
   const [inWriting, said] = [job.changed ? moments.HEARD_AND_CHANGED : moments.HEARD_AND_WRITTEN, moments.inEnglish(asSaid, written)];
-  const line = typed || (written && (fixes.shown || job.changed) ? inWriting(said) : moments.HEARD);
+  const gameSilent = Boolean(gameActive && written);
+  const line = typed || (gameSilent ? said : (written && (fixes.shown || job.changed) ? inWriting(said) : moments.HEARD));
   const isAccessDenied = screen?.coverage === 'access_denied' || job?.latestObs?.coverage === 'access_denied';
   const [drawing] = !isAccessDenied && fixes.map ? drawingsOn(controls).filter(({ out, isTold }) => !out && !isTold).sort((a, b) => b.w * b.h - a.w * a.h) : [];
   const [larger, drawn] = [drawing ? (drawing.tag ?? String(drawing.n)) : '', await drawFacts(ctxForControls(controls), job, drawing, signal)];
@@ -95,12 +96,14 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
     graph.scheduleHint({ ir, screen, signal: h.signal, generation: h.generation, onHint: (txt, gen) => job.gameplay?.setMacroHint?.(txt, gen) });
   }
   const allowTell = Boolean(fixes.tell && resolveQuestionIntent(written, job) !== false);
+  const silent = Boolean(typed || gameSilent);
+  const effIr = silent ? { ...ir, sound: [], silent: true } : ir;
   const parts = {
-    sound: job.sound, ir, capturePermissionEpoch, graphRole: 'planner', directPlan: true,
+    sound: silent ? [] : job.sound, ir: effIr, capturePermissionEpoch, graphRole: 'planner', directPlan: true,
     instructions: rules(fixes, allowTell, fixes.map ? mapRules(shown) : '') + examples(fixes, fixes.map ? mapExamples(shown) : [], shown),
     after: [...(screenshotUrl ? [picturePart(screenshotUrl)] : []), ...extraImages.filter(Boolean).map(picturePart), textPart(now)], maxTokens,
   };
   const begins = fixes.begin ? begun(checked({ written, controls, seen, past, pairs, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope, turnIntent: job.turnIntent ?? null }, fixes), past) : '';
-  const request = { ...parts, silent: Boolean(typed), ...(begins && { begins }), ...(pairWords.isConcise?.(fixes, job, past, written, isQuestion) && { conciseAction: true }) };
-  return { request, ir, controls, past, plannedSource };
+  const request = { ...parts, silent, ...(begins && { begins }), ...(pairWords.isConcise?.(fixes, job, past, written, isQuestion) && { conciseAction: true }) };
+  return { request, ir: effIr, controls, past, plannedSource };
 }

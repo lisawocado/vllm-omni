@@ -71,8 +71,8 @@ export class Clicking {
     if (signal.aborted) return;
     this.#toHalt = [];
     const answer = agent.inContext(heard);
-    const { kind, ...rest } = answer;
-    this.note('request', { asks: kind, ...rest, ms: Math.round(performance.now() - asked) });
+    const { kind, error, ...rest } = answer;
+    this.note('request', { asks: kind, ...(error && error !== 'chat_completions_unsupported' && { error }), ...rest, ms: Math.round(performance.now() - asked) });
     agent.understood(answer);
     const mayRepeat = heard.kind === 'click' || heard.goesOn || (kind === 'unclear' && !heard.error);
     if (!mayRepeat || !last?.times) return;

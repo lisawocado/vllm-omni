@@ -3,7 +3,7 @@
 
 import { syncPermissionEpoch } from '../lib/observation_store.mjs';
 import { CHUNK_MS, errorOf, SAMPLE_RATE } from '../lib/protocol.mjs';
-import { activeModel, resolveAdapterForModel } from '../models/index.mjs';
+import { activeModel, live, resolveAdapterForModel } from '../models/index.mjs';
 import {
   createDuplexResponseGuard, GAMEPLAY_DUPLEX_ACT_TOOL, isRetryableRealtimeError,
   negotiateVisualTransport, SERVER_BUSY, stripDataUrlPrefix, supportsDuplexVideoFrames,
@@ -13,14 +13,15 @@ import { PATIENT_PAUSE_MS, PTT_TAIL_MS, speakerGate } from './speaker_gate.mjs';
 // The live session only tells when the user speaks unless +gamePlay enables declared duplex act calls.
 export function sessionUpdate(model, sampleRate, task) {
   const gamePlay = task?.fixes?.gamePlay === true;
-  const caps = gamePlay ? (resolveAdapterForModel?.(model) ?? activeModel())?.capabilities : null;
+  const autoResponse = Boolean(gamePlay && (resolveAdapterForModel?.(model) ?? activeModel())?.capabilities?.supportsModelNativeTurnPolicy);
   return {
     type: 'session.update',
     session: {
       model, modalities: ['text'], ...(gamePlay && { tools: [GAMEPLAY_DUPLEX_ACT_TOOL] }),
+      ...(autoResponse && { instructions: live.DUPLEX_GAMEPLAY, overlap_policy: 'barge_in_on_speech' }),
       input_audio_format: 'pcm16', sample_rate_hz: sampleRate,
-      turn_detection: { type: 'server_vad', create_response: false },
-      extra_body: { auto_response: Boolean(gamePlay && caps?.supportsModelNativeTurnPolicy) },
+      turn_detection: autoResponse ? { type: 'server_vad' } : { type: 'server_vad', create_response: false },
+      extra_body: { auto_response: autoResponse },
     },
   };
 }
@@ -199,9 +200,12 @@ export class Listening {
         this.note('speech_stopped', { ms: event.audio_end_ms });
         if (!this.#nativeTurnPolicy && !this.isDuplexActActive) this.send({ type: 'input_audio_buffer.clear' });
         break;
-      case 'error':
-        this.end(this.endingOf(errorOf(event), event));
+      case 'error': {
+        const err = errorOf(event), nonFatalDuplex = this.isDuplexActActive && (err.code === 'invalid_tool_call' || err.code === 'response_already_active');
+        if (nonFatalDuplex) { this.#respGuard.tombstone(event.response_id); this.note?.('error', err); break; }
+        this.end(this.endingOf(err, event));
         break;
+      }
     }
   }
 

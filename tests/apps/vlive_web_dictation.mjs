@@ -510,3 +510,25 @@ test('late transcript from cancellation-insensitive adapter after stop writes 0 
   await pending;
   assert.deepEqual(localScreen.files['todo.txt'], before);
 });
+
+test('dictationCommand instructions enforce ordinary-task negative boundary and createSessionCommandOf strips self-echoed rest/words', async () => {
+  const { dictationCommand } = await import('../../apps/vlive/web/models/index.mjs');
+  const { createSessionCommandOf } = await import('../../apps/vlive/web/runtime/dictation.mjs');
+  const req = dictationCommand('Schedule the release review for Thursday at 10am');
+  assert.equal(req.instructions.includes('MUST be classified as "literal"'), true);
+  assert.equal(req.instructions.includes('NEVER copy the start command itself'), true);
+
+  const cmdOf = createSessionCommandOf({}, {}, { hasDictation: true }, async (parts) => {
+    const txt = parts?.after?.[0]?.text ?? '';
+    if (txt === '开始听写') return JSON.stringify({ command: 'start_dictation', uncertain: false, has_embedded_command: false, language: 'Chinese', rest: '开始听写' });
+    if (txt === '停止听写') return JSON.stringify({ command: 'stop_dictation', uncertain: false, has_embedded_command: false, words: '停止听写', rest: '停止听写' });
+    return JSON.stringify({ command: 'literal', uncertain: false, has_embedded_command: false });
+  });
+  const startRes = await cmdOf('开始听写');
+  assert.equal(startRes.command, 'start_dictation');
+  assert.equal(startRes.rest, '');
+  const stopRes = await cmdOf('停止听写');
+  assert.equal(stopRes.command, 'stop_dictation');
+  assert.equal(stopRes.words, '');
+  assert.equal(stopRes.rest, '');
+});

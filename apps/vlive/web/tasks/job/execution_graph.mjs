@@ -255,16 +255,20 @@ function checkQuantityAndCoverage(intent, graph, allDecs, latestObs) {
   const okEntries = allDecs.filter((d) => d.verdict === 'authorized' && d.operation?.idempotency === 'non_idempotent' && evOf(d).receipt?.status === 'ok').map((d) => ({
     d, ctrl: findControlStrictIdFirst(evOf(d).sourceObs?.controls ?? [], String(d.operation?.targetSpec?.localControlId ?? ''), d.operation?.step?.on, { allowOrdinal: true }),
   }));
-  if (okEntries.some((e) => isNegCtrl(e.ctrl))) return 'Acted on an excluded item.';
+  const coveredEntries = allDecs.filter((d) => d.verdict === 'authorized' && (d.operation?.idempotency === 'non_idempotent' || d.operation?.actionKind === 'type' || d.operation?.actionKind === 'dictate') && evOf(d).receipt?.status === 'ok').map((d) => ({
+    d, ctrl: findControlStrictIdFirst(evOf(d).sourceObs?.controls ?? [], String(d.operation?.targetSpec?.localControlId ?? ''), d.operation?.step?.on, { allowOrdinal: true }),
+  }));
+  if (coveredEntries.some((e) => isNegCtrl(e.ctrl))) return 'Acted on an excluded item.';
   const obsCtrls = (latestObs?.controls ?? []).filter((c) => c && c.n !== 0 && !Object.hasOwn(NON_TARGET_KINDS, String(c.kind ?? '').toLowerCase()));
   const matchesRef = (c, r) => !isNegCtrl(c) && ((r.anchorId != null && c?.id != null && String(r.anchorId) === String(c.id)) || (Boolean(r.hint) && normalizeTokens(r.hint).every((t) => normalizeTokens(`${c?.name ?? ''} ${c?.of ?? ''}`).includes(t))));
   const matchedRefs = structRefs.filter((r) => obsCtrls.some((c) => matchesRef(c, r)));
   if (matchedRefs.length > 0) {
     for (const r of matchedRefs) {
-      const [need, got] = [r.quantitySource === 'explicit_structured' && Number(r.quantity) >= 1 ? Number(r.quantity) : 1, okEntries.filter((e) => e.ctrl && matchesRef(e.ctrl, r)).length];
+      const need = r.quantitySource === 'explicit_structured' && Number(r.quantity) >= 1 ? Number(r.quantity) : 1;
+      const got = (need > 1 ? okEntries : coveredEntries).filter((e) => e.ctrl && matchesRef(e.ctrl, r)).length;
       if (got < need) return `Unsatisfied quantity: ${got} of ${need} confirmed.`;
     }
-    const subjCount = okEntries.filter((e) => e.ctrl && matchedRefs.some((r) => matchesRef(e.ctrl, r))).length;
+    const subjCount = (intent.requestedQuantity > 1 ? okEntries : coveredEntries).filter((e) => e.ctrl && matchedRefs.some((r) => matchesRef(e.ctrl, r))).length;
     return intent.requestedQuantity > 1 && subjCount < intent.requestedQuantity ? `Unsatisfied quantity: ${subjCount} of ${intent.requestedQuantity} confirmed.` : null;
   }
   if (!(intent.requestedQuantity > 1)) return null;
@@ -390,8 +394,11 @@ export function verifyGoal({ intent: explicitIntent = null, graph, latestObs: ex
     for (let i = 0; i < allDecs.length; i += 1) {
       const d = allDecs[i], op = d.operation, txt = String(op?.step?.text ?? '').trim(), lid = String(op?.targetSpec?.localControlId ?? op?.step?.on ?? '');
       if (d.verdict !== 'authorized' || op?.isCommit || op?.actionKind !== 'type' || !txt || txt.includes('\n') || txt.includes('\r') || !lid || evOf(d).receipt?.status !== 'ok') continue;
-      if ((op?.targetSpec?.surfaceKey && latestObs.surfaceKey && op.targetSpec.surfaceKey !== latestObs.surfaceKey) || allDecs.slice(i + 1).some((x) => x.verdict === 'authorized' && (x.operation?.isCommit || (x.operation?.actionKind === 'type' && String(x.operation?.targetSpec?.localControlId ?? x.operation?.step?.on ?? '') === lid)))) continue;
-      const live = findControlStrictIdFirst(latestObs.controls ?? [], lid, op?.step?.on, { allowOrdinal: true }), liveVal = live && !live.redacted ? String(live.value ?? (live.now && live.now !== 'empty' ? live.now : '')).trim() : '';
+      const sameDoc = !(op?.targetSpec?.docGeneration && latestObs.docGeneration && Number(op.targetSpec.docGeneration) !== Number(latestObs.docGeneration)) && !(evOf(d).sourceObs?.url && latestObs.url && evOf(d).sourceObs.url !== latestObs.url);
+      if (!sameDoc || (op?.targetSpec?.surfaceKey && latestObs.surfaceKey && op.targetSpec.surfaceKey !== latestObs.surfaceKey) || allDecs.slice(i + 1).some((x) => x.verdict === 'authorized' && (x.operation?.isCommit || (x.operation?.actionKind === 'type' && String(x.operation?.targetSpec?.localControlId ?? x.operation?.step?.on ?? '') === lid)))) continue;
+      const srcCtrl = findControlStrictIdFirst(evOf(d).sourceObs?.controls ?? [], lid, op?.step?.on, { allowOrdinal: true });
+      const live = findControlStrictIdFirst(latestObs.controls ?? [], lid, op?.step?.on, { allowOrdinal: true }), isLiveTypable = Boolean(live && (!srcCtrl?.kind || live.kind === srcCtrl.kind));
+      const liveVal = isLiveTypable && !live.redacted ? String(live.value ?? (live.now && live.now !== 'empty' ? live.now : '')).trim() : '';
       if (liveVal && !compareFieldValues(liveVal, txt) && !liveVal.toLowerCase().includes(txt.toLowerCase()) && !(digitsOf(txt) && digitsOf(liveVal) === digitsOf(txt))) return verdict(VERIFICATION_STATUS.CONFIRMED_FAILURE, [], cIds, [], `Target control reverted to "${liveVal}" instead of "${txt}".`);
     }
   }

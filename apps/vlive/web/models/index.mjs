@@ -216,8 +216,8 @@ const openAiJsonCodec = {
       return {
         model, temperature: 0, max_tokens: ctx.maxTokens ?? 160,
         messages: [
-          { role: 'system', content: 'Verify the proposed browser action. Reply with JSON: {"verdict":"approve"|"revise"|"reject","issues":["..."],"suggestedPlan":null}.' },
-          { role: 'user', content: JSON.stringify({ goal: ir.jobText, proposal: ir.proposals?.[0], controls: (ir.controls ?? []).map(({ n, kind, name }) => ({ id: n, kind, name })) }) },
+          { role: 'system', content: 'Verify whether the proposed browser action matches the user goal and targets the right listed control (host policy handles confirmation and payment holds separately; approve when the action accurately executes what the user asked). Reply with JSON: {"verdict":"approve"|"revise"|"reject","issues":["..."],"suggestedPlan":null}.' },
+          { role: 'user', content: JSON.stringify({ goal: ir.jobText, proposal: ((p) => p && { op: p.op, ...(p.targetId != null && { targetId: p.targetId }), ...(p.targetLabel && { targetLabel: p.targetLabel }), ...(p.text && { text: p.text }), ...(p.key && { key: p.key }), ...(p.point && { point: p.point }) })(ir.proposals?.[0]), controls: (ir.controls ?? []).filter((c) => c.n && !c.out).map(({ n, kind, name, now, value }) => ({ id: n, kind, name, ...(now && { now }), ...(value && { value }) })) }) },
         ],
       };
     }
@@ -254,7 +254,8 @@ const openAiJsonCodec = {
     const ops = buildJsonPlannerOps(ir, ctx), hasTabs = ops.includes('open_tab');
     const payload = {
       goal: ir.jobText,
-      controls: (ir.controls ?? []).filter((c) => c.n && !c.out).map(({ n, kind, name, x, y }) => ({ id: n, kind, name, x, y })),
+      controls: (ir.controls ?? []).filter((c) => c.n && !c.out).map(({ n, kind, name, now, value, x, y }) => ({ id: n, kind, name, ...(now && { now }), ...(value && { value }), x, y })),
+      ...((ir.controls ?? []).some((c) => !c.n && c.kind === 'text' && !c.out && c.name) && { texts: (ir.controls ?? []).filter((c) => !c.n && c.kind === 'text' && !c.out && c.name).slice(0, 12).map((c) => c.name) }),
       proposals: (ir.proposals ?? []).map((p) => {
         const pt = convertPeerPointToAdapterSpace(p, 'view', ir);
         return { op: p.op, targetId: p.targetId, targetLabel: p.targetLabel, text: p.text, ...(pt && { point: pt, coordSpace: 'view' }) };

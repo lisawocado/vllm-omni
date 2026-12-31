@@ -81,11 +81,15 @@ export function normalizeActionStep(rawStep) {
 }
 
 export function resolveNavProtectedCommit(step, target, controls, canPressFn, targetsOfFn) {
-  const hit = target ?? (canPressFn(step, controls) ? (targetsOfFn(step, controls)[0] ?? controls.find((c) => Boolean(c.isFocused) || String(c.now ?? '').split(';')[0].trim() === 'has the cursor')) : null);
+  const presses = canPressFn(step, controls);
+  const hit = target ?? (presses ? (targetsOfFn(step, controls)[0] ?? controls.find((c) => Boolean(c.isFocused) || String(c.now ?? '').split(';')[0].trim() === 'has the cursor')) : null);
   if (!hit) return null;
-  const [cType, fMethod, kind] = [String(hit.controlType ?? hit.type ?? '').toLowerCase(), String(hit.formMethod ?? '').toLowerCase(), String(hit.kind ?? '').toLowerCase()];
-  const formSubmit = (cType === 'submit' || fMethod === 'post' || (hit.inForm === true && kind.startsWith('button') && cType !== 'button' && cType !== 'reset')) && hit.asks !== false && hit.enter !== 'shows' && fMethod !== 'get' && String(hit.formRole ?? '').toLowerCase() !== 'search';
-  return (hit.asks === true || formSubmit || (canPressFn(step, controls) && (hit.enter === 'asks' || hit.inForm === true))) ? hit : null;
+  const [cType, fMethod, kind, headKind] = [String(hit.controlType ?? hit.type ?? '').toLowerCase(), String(hit.formMethod ?? '').toLowerCase(), String(hit.kind ?? '').toLowerCase(), normalizeTokens(hit.kind ?? '')[0] ?? ''];
+  const isField = kind.includes('field') || kind === 'dropdown' || kind === 'list' || kind === 'checkbox' || kind === 'radio' || kind === 'radio button' || kind === 'slider';
+  const explicitAsks = hit.asks === true && hit.defaultAsks !== true;
+  if (step?.do === 'type' && !presses) return explicitAsks ? hit : null;
+  const formSubmit = !isField && (cType === 'submit' || (fMethod === 'post' && (headKind === 'button' || cType === 'image') && cType !== 'button' && cType !== 'reset') || (hit.inForm === true && headKind === 'button' && cType !== 'button' && cType !== 'reset')) && hit.asks !== false && hit.enter !== 'shows' && fMethod !== 'get' && String(hit.formRole ?? '').toLowerCase() !== 'search';
+  return (explicitAsks || formSubmit || (presses && (hit.enter === 'asks' || hit.inForm === true))) ? hit : null;
 }
 
 export const letterFor = (n) =>

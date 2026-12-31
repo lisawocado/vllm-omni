@@ -38,11 +38,11 @@ const isPureDigitsOrTime = (s) => {
 const keyTail = (key = '') => { const s = String(key); const at = s.lastIndexOf('+'); return (at >= 0 ? s.slice(at + 1) : s).toLowerCase(); };
 
 const isBigThing =
-  (strict = false) =>
+  (strict = false, allowGameUi = false) =>
   (ctrl = {}) => {
     const { kind = '', name, of, now, asks } = ctrl;
     if (ctrl.personal === true || ctrl.isPersonal === true || HIGH_CONTROL_RISKS.has(ctrl.risk)) return true;
-    if (asks !== undefined) return Boolean(asks);
+    if (asks !== undefined) return Boolean(asks && !(allowGameUi && ctrl.defaultAsks === true && !ctrl.inForm && !ctrl.leaves));
     if (!kind.includes('field') && HIGH_CONTROL_RISKS.has(structuralControlRisk(ctrl))) return true;
     if (ctrl.elementId !== undefined && kind.startsWith('button') && !['safe_ui', 'cart_or_draft'].includes(ctrl.risk)) {
       return !isPureDigitsOrTime(name);
@@ -65,8 +65,8 @@ export function canPress(step, controls) {
   return step.do === 'key' && ENTER_KEYS.has(keyTail(step.key));
 }
 
-export function whatIsBig(step, controls, strict = false) {
-  const bigThing = isBigThing(strict);
+export function whatIsBig(step, controls, strict = false, allowGameUi = false) {
+  const bigThing = isBigThing(strict, allowGameUi);
   if (HIGH_CONTROL_RISKS.has(step?.risk)) {
     const hit = targetsOf(step, controls)[0] ?? (canPress(step, controls) || (step.do === 'key' && SPACE_KEYS.has(keyTail(step.key))) ? controls.find(hasCursor) : undefined);
     return hit ?? { kind: 'this page' };
@@ -343,7 +343,7 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
     }
     return { ends: FINISHED, isDone: true };
   }
-  const verifiedNonCommit = Boolean(u?.explicitRisk && (u.risk === 'safe_ui' || u.risk === 'cart_or_draft') && !target?.leaves && target?.asks !== true && u?.control?.asks !== true);
+  const verifiedNonCommit = Boolean(u?.explicitRisk && (u.risk === 'safe_ui' || u.risk === 'cart_or_draft') && !target?.leaves && !(target?.asks === true && target?.defaultAsks !== true) && !(u?.control?.asks === true && u?.control?.defaultAsks !== true));
   if (verifiedNonCommit) return null;
   const authCtx = u?.turnIntent && u?.explicitRisk && !job.declinedButtons?.size ? { ...ctx, fixes: { ...fixes, unasked: false, leaves: false, strictSend: false } } : ctx;
   const effectiveStep = u?.explicitRisk && u?.needsConfirm ? { ...step, risk: u.risk } : step;

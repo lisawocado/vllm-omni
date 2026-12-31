@@ -9,7 +9,7 @@ import { recordConfirmationIntent } from './execution_graph.mjs';
 import { fastFirstListen, fastFirstWritten } from './fast_first.mjs';
 import { bindDuplexHeldQuestion } from './guard.mjs';
 import { detectWritingScripts, digits, inferLanguageFromScripts, isChineseScript, isOtherScript, isSameLanguage } from './spoken.mjs';
-import { told } from './steps.mjs';
+import { normalizeActionStep, told } from './steps.mjs';
 import { goesOn, hasTrailingContinuationPunct, isUnfinished, pointsBack } from './talk.mjs';
 import { normalizeCodeSwitchedWritten } from './universal_intent.mjs';
 import { mapTurnActToTalkKind, parseTurnIntent, queryTurnIntent, withPriorTurnContext } from './words.mjs';
@@ -128,6 +128,18 @@ export function recordBurstSubsteps(ctx, job, burstOut, controls, fixes, noteFn)
     job.past.push({ said: subSaid, result: resText, held }); noteFn?.(held ? 'held' : 'step', { does: `${subSaid} (${resText})` }); added += 1;
   }
   return { added, askWords: '' };
+}
+
+export function recordDuplexActOutcome(ctx, job, call, out, controls, fixes, noteFn) {
+  const askedQ = bindDuplexHeldQuestion(job, ctx, out, noteFn);
+  const raw = typeof call?.argsJson === 'string' ? (() => { try { return JSON.parse(call.argsJson); } catch { return null; } })() : (call?.arguments ?? call);
+  const step = raw?.do ? normalizeActionStep({ ...raw, ...(raw.k !== undefined && { key: raw.k }), ...(raw.ms !== undefined && { holdMs: raw.ms }), ...(raw.btn !== undefined && { button: raw.btn }) }) : null;
+  if (step && !askedQ && out?.result !== 'aborted') {
+    const [said, held, res] = [told(step, controls ?? [], fixes), out?.ok === false || out?.status === 'refused' || out?.status === 'held', String(out?.result ?? out?.status ?? 'ok')];
+    if (!held) job.acted ||= ['click', 'type', 'key', 'hover', 'drag'].includes(step.do);
+    job.past.push({ said, result: res, held }); noteFn?.(held ? 'held' : 'step', { does: `${said} (${res})` });
+  }
+  return askedQ;
 }
 
 export function routeSpokenScript(asSaid = '', inEnglish = asSaid) {

@@ -42,7 +42,8 @@ export class Ordering {
     // A wish that may be none is asked about, just like “that's everything”.
     const isAsked = !isNoWish && !isAgreed && (isFinished || (isMaybe && answer.kind === 'send'));
     const how = { ...((isReply || isAgreed) && { isReply: true }), ...(isOpen && { isOpen }), ...(isAsked && { isFinished: true }) };
-    this.note('request', { asks: kind, error: answer.error, ...how, ms: Math.round(performance.now() - asked) });
+    const cleanErr = answer.error && answer.error !== 'chat_completions_unsupported' ? answer.error : undefined;
+    this.note('request', { asks: kind, ...(cleanErr && { error: cleanErr }), ...how, ms: Math.round(performance.now() - asked) });
     this.agent.understoodSend({ ...answer, kind, ...how });
   }
 
@@ -94,7 +95,7 @@ export class Ordering {
       said: sure,
       ...(once.length > 1 && { alone: once }),
       ...(again.some(Boolean) && { again }),
-      error,
+      ...(error && error !== 'chat_completions_unsupported' && { error }),
       ms: Math.round(performance.now() - asked),
     });
     this.agent.recalled(sure);
@@ -107,7 +108,8 @@ export class Ordering {
     const all = await Promise.all((await sentences.wishes()).map((wish) => sentences.transcript(wish)));
     if (signal.aborted) return;
     const words = all.map(({ heard = null }) => heard);
-    this.note('transcribed', { sentences: words, error: all.find(({ error }) => error)?.error, ms: Math.round(performance.now() - asked) });
+    const trErr = all.find(({ error: e }) => e && e !== 'chat_completions_unsupported')?.error;
+    this.note('transcribed', { sentences: words, ...(trErr && { error: trErr }), ms: Math.round(performance.now() - asked) });
     this.agent.transcribed(words);
   }
 

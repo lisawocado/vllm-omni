@@ -170,7 +170,7 @@ canvas {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 10px;
+  margin-top: 2px;
   align-items: center;
   min-width: 0;
 }
@@ -179,6 +179,7 @@ canvas {
   flex: 1 1 130px;
   width: auto;
   min-width: 0;
+  max-width: 100%;
 }
 
 #ptt-talk[data-holding='true'],

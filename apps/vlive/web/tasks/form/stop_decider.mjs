@@ -153,8 +153,8 @@ export class Stopping {
     if (signal.aborted) return false;
     this.#settled = Math.max(this.#settled, sentence);
     if (answer.kind === 'stop' && sentence === this.#settled) this.#forget(open);
-    const { kind, ...rest } = answer;
-    this.note('request', { asks: kind, ...rest, ms: Math.round(performance.now() - asked) });
+    const { kind, error, ...rest } = answer;
+    this.note('request', { asks: kind, ...(error && error !== 'chat_completions_unsupported' && { error }), ...rest, ms: Math.round(performance.now() - asked) });
     if (sentence === this.#sentences) {
       this.isStopped = kind === 'stop';
       agent.understood(answer);

@@ -2162,6 +2162,8 @@ globalThis.vlive ??= (() => {
     return fits(element, OPENS) || controlsCollapsedTarget(element) || isNumericOrTimeChoice(name);
   }
 
+  const HIGH_RISK_DATA = new Set(['commit', 'irreversible_commit', 'destructive_delete', 'security_bypass']);
+
   // What job_check.mjs has to know. A box in a form does nothing before the form is sent, but Enter in it sends the form.
   function guardOf(one, name) {
     const { element, kind, isBack } = one;
@@ -2176,7 +2178,18 @@ globalThis.vlive ??= (() => {
     if (SELECT_KINDS.has(kind) && formEl && autoSubmits(element) && !isSearch(formEl)) {
       return { asks: true, ...enter };
     }
-    return isField(kind) || kind === 'scroll area' ? enter : { asks: !isBack && !onlyShows(element, name, one) };
+    if (isField(kind) || kind === 'scroll area') return enter;
+    const asks = !isBack && !onlyShows(element, name, one);
+    if (!asks) return { asks: false };
+    const explicitAttr =
+      attrOf(element, 'data-asks').toLowerCase() === 'true' ||
+      attrOf(element, 'data-requires-confirmation').toLowerCase() === 'true' ||
+      attrOf(element, 'data-is-purchase').toLowerCase() === 'true' ||
+      Boolean(attrOf(element, 'data-price-amount').trim()) ||
+      HIGH_RISK_DATA.has(attrOf(element, 'data-risk').toLowerCase());
+    const words = [name, clean(element?.ariaLabel ?? attrOf(element, 'aria-label')), attrOf(element, 'title')].filter(Boolean);
+    const defaultAsks = !explicitAttr && !elementActsByStructure(element) && !hasCurrencySymbol(words);
+    return defaultAsks ? { asks: true, defaultAsks: true } : { asks: true };
   }
 
   // The model needs seconds for its answer, and the page doesn't wait.
@@ -2530,12 +2543,20 @@ globalThis.vlive ??= (() => {
     return hasClockTime(txt) || (isPureAsciiDigits(txt) && Number(txt) < 60);
   }
 
+  function confirmRowOf(c) {
+    const cleanNow = withoutCursor(c.now);
+    const sensitive = Boolean(c.isPersonal || c.redacted || isPanOrMaskedSecret(c.value) || isPanOrMaskedSecret(cleanNow) || isPanOrMaskedSecret(c.full));
+    const hasSecret = sensitive && Boolean(c.now === 'redacted' || c.value || (cleanNow && cleanNow !== 'empty') || c.full);
+    return sensitive
+      ? `${c.kind}|${c.name ?? ''}||${hasSecret ? 'redacted' : ''}||${c.textSig ?? ''}|${c.formSig ?? ''}`
+      : `${c.kind}|${c.name ?? ''}|${c.value ?? ''}|${cleanNow}|${c.full ?? ''}|${c.textSig ?? ''}|${c.formSig ?? ''}`;
+  }
+
   function computeConfirmSigFromList(plainList, pressedId = 0) {
     const rows = [];
     for (const c of plainList) {
       if (!c || c.kind === 'page' || c.kind === 'scroll area' || isRestlessClockItem(c, pressedId)) continue;
-      const cleanNow = withoutCursor(c.now);
-      rows.push(`${c.kind}|${c.name ?? ''}|${c.value ?? ''}|${cleanNow}|${c.full ?? ''}|${c.textSig ?? ''}|${c.formSig ?? ''}`);
+      rows.push(confirmRowOf(c));
     }
     return fnvSig(rows.join('\u001d'));
   }
