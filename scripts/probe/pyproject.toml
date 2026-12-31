@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "l03-probe"
+version = "1.0"
+description = "Reads memory and live cache entries inside each server process"
+
+[project.entry-points."vllm.general_plugins"]
+l03_probe = "l03_probe:install"
+
+[project.entry-points."vllm_omni.general_plugins"]
+l03_probe = "l03_probe:install"
+
+[tool.setuptools]
+packages = ["l03_probe"]

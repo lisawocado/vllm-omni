@@ -1,0 +1,170 @@
+diff --git a/docs/design/fullduplex.md b/docs/design/fullduplex.md
+index 81368f49..1cf295d1 100644
+--- a/docs/design/fullduplex.md
++++ b/docs/design/fullduplex.md
+@@ -3184,8 +3184,9 @@ With `tts_causal_cuda_graphs` enabled, the worker captures recurring
+ Flow and causal HiFT shapes and processes up to 50 mel frames per internal
+ HiFT block. The vocoder still receives fresh codes and keeps its original
+ lookahead and final flush. Graph replay owns private copies of the returned
+-state. The causal graph path bypasses the eager TorchDynamo wrapper on
+-the StepAudio2 chunk encoder to avoid retracing live input shapes.
++state. With or without causal graphs, the worker bypasses the eager
++TorchDynamo wrapper on the StepAudio2 chunk encoder to avoid retracing
++live input shapes.
+ In the causal backend each stream owns its pitch history, source offsets
+ and HiFT counters. Warmup runs three complete units after a partial first
+ flush to fill both 100-frame histories before testing the final length.
+diff --git a/tests/model_executor/models/minicpmo_5_5/test_code2wav.py b/tests/model_executor/models/minicpmo_5_5/test_code2wav.py
+index e243f3d4..80c916c4 100644
+--- a/tests/model_executor/models/minicpmo_5_5/test_code2wav.py
++++ b/tests/model_executor/models/minicpmo_5_5/test_code2wav.py
+@@ -7,6 +7,7 @@ from types import SimpleNamespace
+ import pytest
+ import torch
+ 
++from vllm_omni.model_executor.models.minicpmo_5_5 import causal_graphs
+ from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import SILENCE_CODE, CausalVocoder
+ 
+ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+@@ -18,7 +19,7 @@ class _Decoder:
+     def __init__(self):
+         self.prefix_wave_notch = None
+         self.cache = {}
+-        self.flow = SimpleNamespace(pre_lookahead_len=3)
++        self.flow = SimpleNamespace(pre_lookahead_len=3, encoder=SimpleNamespace())
+         self.bounded_vocoder = SimpleNamespace()
+ 
+     def set_stream_cache(self, prompt):
+@@ -54,6 +55,37 @@ def test_flow_cache_only_allocates_active_solver_steps(monkeypatch, tmp_path, pr
+         assert buffer.untyped_storage().nbytes() == buffer.numel() * buffer.element_size()
+ 
+ 
++@pytest.mark.parametrize("cuda_graphs", [False, True])
++def test_new_chunk_shapes_are_not_traced(monkeypatch, tmp_path, cuda_graphs):
++    traces = []
++
++    def record(graph, example_inputs):
++        traces.append(graph)
++        return graph
++
++    class Encoder(torch.nn.Module):
++        @torch.compile(dynamic=True, backend=record)
++        def forward_chunk(self, xs, last_chunk=False, cache=None):
++            xs = xs if cache is None else torch.cat((cache, xs), dim=1)
++            return xs.sum(1) if last_chunk else xs * 2
++
++    class Decoder(_Decoder):
++        def __init__(self, path, *, float16, n_timesteps):
++            super().__init__()
++            self.n_timesteps = n_timesteps
++            self.flow.encoder = Encoder()
++            self.flow.decoder = SimpleNamespace(cnn_cache_buffer=torch.zeros(1), att_cache_buffer=torch.zeros(1))
++
++    monkeypatch.setitem(sys.modules, "stepaudio2", SimpleNamespace(Token2wav=Decoder))
++    monkeypatch.setattr(causal_graphs, "enable_causal_graphs", lambda *args, **kwargs: None)
++    encoder = CausalVocoder(tmp_path, cuda_graphs=cuda_graphs).decoder.flow.encoder
++    xs = torch.ones(1, 13, 4)
++    assert torch.equal(encoder.forward_chunk(xs), xs * 2)
++    assert torch.equal(encoder.forward_chunk(xs, cache=xs), torch.cat((xs, xs), dim=1) * 2)
++    assert torch.equal(encoder.forward_chunk(xs, last_chunk=True), xs.sum(1))
++    assert not traces
++
++
+ def test_interleaved_causal_streams():
+     backend = CausalVocoder.__new__(CausalVocoder)
+     backend.decoder = _Decoder()
+diff --git a/vllm_omni/model_executor/models/minicpmo_5_5/causal_graphs.py b/vllm_omni/model_executor/models/minicpmo_5_5/causal_graphs.py
+index 56adaaef..22f3739b 100644
+--- a/vllm_omni/model_executor/models/minicpmo_5_5/causal_graphs.py
++++ b/vllm_omni/model_executor/models/minicpmo_5_5/causal_graphs.py
+@@ -8,7 +8,7 @@ import torch
+ import torch.nn.functional as F
+ from torch.nn.utils import parametrize
+ 
+-from ..minicpmo_4_5.code2wav.token2wav import _timestep_frequencies, _undecorate_dynamo
++from ..minicpmo_4_5.code2wav.token2wav import _timestep_frequencies
+ from .graphs import UnitGraphs
+ 
+ 
+@@ -35,7 +35,6 @@ class _Flow:
+ 
+     def install(self, decoder) -> None:
+         """Prepare Step-Audio2 once and wrap only its streaming inference call."""
+-        _undecorate_dynamo(self.flow.encoder, "forward_chunk")
+         embedder = self.flow.decoder.estimator.t_embedder
+         freqs = _timestep_frequencies(embedder.frequency_embedding_size).to(decoder.device)
+ 
+diff --git a/vllm_omni/model_executor/models/minicpmo_5_5/code2wav.py b/vllm_omni/model_executor/models/minicpmo_5_5/code2wav.py
+index 45e61db5..c016eb2e 100644
+--- a/vllm_omni/model_executor/models/minicpmo_5_5/code2wav.py
++++ b/vllm_omni/model_executor/models/minicpmo_5_5/code2wav.py
+@@ -9,7 +9,10 @@ from pathlib import Path
+ import torch
+ from vllm.utils.torch_utils import set_default_torch_dtype
+ 
+-from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2WavState
++from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
++    BatchedToken2WavState,
++    _undecorate_dynamo,
++)
+ from vllm_omni.model_executor.models.minicpmo_4_5.config import read_bool_flag
+ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
+     MiniCPMO45Code2Wav,
+@@ -77,6 +80,7 @@ class CausalVocoder:
+         if not hasattr(self.decoder, "prefix_wave_notch"):
+             raise ValueError("MiniCPM-o 5.5 speech synthesis requires minicpmo-utils[tts]>=2.0.2")
+         self.decoder.prefix_wave_notch = (6, 1.5) if silence_prefix else None
++        _undecorate_dynamo(self.decoder.flow.encoder, "forward_chunk")
+         self._size_solver_workspace()
+         if cuda_graphs:
+             from .causal_graphs import enable_causal_graphs
+diff --git a/vllm_omni/engine/duplex/session/engine_session.py b/vllm_omni/engine/duplex/session/engine_session.py
+index c08d79c6..73795601 100644
+--- a/vllm_omni/engine/duplex/session/engine_session.py
++++ b/vllm_omni/engine/duplex/session/engine_session.py
+@@ -461,13 +461,19 @@ class DuplexEngineSession:
+         }
+         return stale
+ 
+-    def release_resources_for_request_ids(self, request_ids: Iterable[str]) -> list[str]:
+-        """Drop bindings for these request ids, whichever fence they sit on.
++    def move_requests_to_fence(self, request_ids: Iterable[str], fence: DuplexFence) -> None:
++        """Bind these requests to ``fence``, so cancelling it cleans them up too.
+ 
+-        Fence-scoped cancellation only releases the fence being cancelled.
+-        Overlapped draining output stages belong to an older turn fence and
+-        would otherwise stay until the session closes.
++        Draining output stages, and the resident request between a finished
++        turn and the next append, still belong to an older turn fence.
+         """
++        wanted = set(request_ids)
++        for resource in self.request_resources.values():
++            if resource.request_id in wanted:
++                resource.fence = fence
++
++    def release_resources_for_request_ids(self, request_ids: Iterable[str]) -> list[str]:
++        """Drop bindings for these request ids, whichever fence they sit on."""
+         wanted = {request_id for request_id in request_ids if isinstance(request_id, str) and request_id}
+         if not wanted:
+             return []
+diff --git a/vllm_omni/engine/duplex/session/runner.py b/vllm_omni/engine/duplex/session/runner.py
+index dcfc9864..30f6bc92 100644
+--- a/vllm_omni/engine/duplex/session/runner.py
++++ b/vllm_omni/engine/duplex/session/runner.py
+@@ -3652,15 +3652,8 @@ class DuplexSessionRunner:
+         # The epoch bump is the atomic part: from here on every model output
+         # and append of the old epoch is dropped by the stale-epoch filter in
+         # ``emit`` / the append tail, whatever the awaits below interleave with.
+-        # ``cancel_fence`` only drops the fence being cancelled, and that is
+-        # what tells the orchestrator to cleanup(abort=True). Releasing those
+-        # ids here first leaves the stage request in ``request_states``.
+-        # Draining output stages sit on an older turn fence, so drop only those.
+         abort_ids = [request_id for request_id in (old_request_id, *draining_ids) if request_id]
+-        cancelled_ids = set(session.resource_request_ids(session.fence))
+-        older_abort_ids = [request_id for request_id in abort_ids if request_id not in cancelled_ids]
+-        if older_abort_ids:
+-            session.release_resources_for_request_ids(older_abort_ids)
++        session.move_requests_to_fence(abort_ids, session.fence)
+         if self.run.closing and session.actions is not None and session.actions.has_open_scope:
+             session.actions.seal_for_close()
+         new_epoch, old_playback, retired = self._advance_epoch()

@@ -1,0 +1,18 @@
+click_blue|Keep clicking the blue square every time it moves.
+now_blue|Now click the blue square instead.
+click_red|Keep clicking the red square every time it moves.
+now_red|Now click the red square instead.
+click_green|Keep clicking the green square every time it moves.
+now_green|Now click the green square instead.
+click_yellow|Keep clicking the yellow square every time it moves.
+now_yellow|Now click the yellow square instead.
+story_0|Stop clicking for now. Tell me a story about a lighthouse keeper, in about eight sentences.
+story_1|Stop clicking for now. Tell me a story about a baker and a goose, in about eight sentences.
+story_2|Stop clicking for now. Tell me a story about a lost umbrella, in about eight sentences.
+story_3|Stop clicking for now. Tell me a story about a train in the mountains, in about eight sentences.
+story_4|Stop clicking for now. Tell me a story about a piano on a boat, in about eight sentences.
+story_5|Stop clicking for now. Tell me a story about a snowman in July, in about eight sentences.
+story_6|Stop clicking for now. Tell me a story about two foxes and a drum, in about eight sentences.
+story_7|Stop clicking for now. Tell me a story about a clock that ran backwards, in about eight sentences.
+fresh|What is the capital of France? Answer in one short sentence.
+after_cancel|What colour is a ripe banana? Answer in one short sentence.
