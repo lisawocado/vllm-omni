@@ -3,10 +3,13 @@
 
 // Authentic allenai/molmoweb2_9B (allenai/molmoweb 9c1b1c0) & Molmo <point/> mimicry adapter (zero RegExp).
 // Supports typed `<select>` dropdown option selection (`control.options` / `OutcomeIR.options`), `MODIFIER_SELECT_ALL`, and range slider hints.
+import { isSensitiveControl } from '../lib/observation_store.mjs';
+import { turnIntentToIntentIR } from './fast_asr.mjs';
 import {
-  asIntent, asPlan, asSpeech, cleanSpokenJobLine, decodeVerifierText, isExtraOpAdvertised,
-  isSensitiveControl, matchDropdownOption, normalizePointToView, parseJsonLoose,
-  PERSONAL_REFUSAL, resolvePointToControl, UNSUPPORTED_DRAG_RESULT, VIEW_BOX,
+  asIntent, asPlan, asSpeech, cleanSpokenJobLine, decodeVerifierText, hasDuplicateDecodedJsonKeys,
+  isConfirmedIntentSafe, isConfirmPhase, isExtraOpAdvertised, matchDropdownOption, normalizePointToView,
+  parseJsonLoose, PERSONAL_REFUSAL, resolvePointToControl as rawResolvePointToControl,
+  UNSUPPORTED_DRAG_RESULT, VALID_INTENT_ACTIONS, VIEW_BOX,
 } from './ir.mjs';
 import {
   extractHistory, formatMolmoExecutionHistory, formatPeerPlan, getDropdownInfo,
@@ -16,10 +19,7 @@ import {
 
 const [CLICK_ACTS, MOVE_ACTS] = [new Set(['click', 'left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'tap']), new Set(['mouse_move', 'move', 'hover', 'cursor_move'])];
 const TYPABLE_KINDS = new Set(['text field', 'number field', 'date field', 'time field', 'search field', 'field', 'dropdown', 'list', 'slider']);
-const PLACEHOLDER_OPTS = new Set(['', 'nothing', 'select', 'select...', 'select…', 'choose', 'choose...', 'choose…', '请选择']);
-const LEAD_VERBS = ['click ', 'press ', 'tap ', 'select ', 'open ', 'type ', 'scroll ', 'find '];
-const QUESTION_PUNCT = ['?', '？', '؟', '¿', ';', '՞', '፧', '︖', '﹖'];
-const CJK_NEG_CHARS = new Set(['不', '未', '无', '無', '非', '没', '沒', '勿', '莫', '否']);
+const QUESTION_PUNCT = ['?', '？', '؟', '¿', ';', '՞'];
 const KEYS = { enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight', home: 'Home', end: 'End', pageup: 'PageUp', page_up: 'PageUp', pgup: 'PageUp', pagedown: 'PageDown', page_down: 'PageDown', pgdn: 'PageDown', space: 'Space', ' ': 'Space' };
 
 function collapseSpaces(raw) {
@@ -27,31 +27,35 @@ function collapseSpaces(raw) {
   for (const ch of String(raw ?? '')) if (ch <= ' ') { if (!sp) { out += ' '; sp = true; } } else { out += ch; sp = false; }
   return out.trim();
 }
-function stripTagCi(raw, tag) {
+function stripTagCi(raw, tagName) {
   let s = String(raw ?? '');
-  for (let i = s.toLowerCase().indexOf(tag); i !== -1; i = s.toLowerCase().indexOf(tag)) s = `${s.slice(0, i)} ${s.slice(i + tag.length)}`;
+  for (let i = s.toLowerCase().indexOf(tagName); i !== -1; i = s.toLowerCase().indexOf(tagName)) s = `${s.slice(0, i)} ${s.slice(i + tagName.length)}`;
   return s;
 }
 const clean = (s, max = 200) => collapseSpaces(stripTagCi(stripTagCi(s, '<thought>'), '</thought>')).slice(0, max);
 const norm = (s) => collapseSpaces(String(s ?? '').normalize('NFKC')).toLowerCase();
 const detectScale = (x, y) => (x > 100 || y > 100 ? 'norm1000' : 'norm100');
 const isAsciiAlnum = (c) => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-const isTypableKind = (k = '') => TYPABLE_KINDS.has(k) || String(k).includes('field');
+const isFieldKind = (k = '') => { const kind = String(k ?? ''); return kind.includes('field'); };
+const isTypableKind = (k = '') => TYPABLE_KINDS.has(k) || isFieldKind(k);
 const hasQuestionPunct = (s = '') => QUESTION_PUNCT.some((q) => String(s).includes(q));
+const isQuestionIr = (ir) => Boolean(
+  ir?.expectsAnswer === true ||
+  (ir?.turnIntent
+    ? (ir.turnIntent.expects_answer === true || ir.turnIntent.goal_kind === 'answer_question')
+    : hasQuestionPunct(ir?.jobText ?? '')),
+);
 const unquote = (s) => { const t = String(s ?? '').trim(); return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1) : t; };
 const firstQuoted = (s) => { const a = s.indexOf('"'), b = a !== -1 ? s.indexOf('"', a + 1) : -1; return a !== -1 && b > a ? s.slice(a + 1, b) : ''; };
 
-function hasWord(hayUpper, wordUpper) {
-  for (let pos = 0, i = hayUpper.indexOf(wordUpper, 0); i !== -1; pos = i + wordUpper.length, i = hayUpper.indexOf(wordUpper, pos)) {
-    if (!isAsciiAlnum(i > 0 ? hayUpper[i - 1].toLowerCase() : '') && !isAsciiAlnum(hayUpper[i + wordUpper.length]?.toLowerCase() ?? '')) return true;
-  }
-  return false;
+function isPlaceholderOpt(opt) {
+  const s = norm(opt);
+  return !s || s.endsWith('...') || s.endsWith('…') || (s.startsWith('<') && s.endsWith('>')) || (s.startsWith('--') && s.endsWith('--'));
 }
 
 function containsBounded(hayNorm, optNorm) {
   if (!hayNorm || !optNorm) return false;
   for (let pos = 0, i = hayNorm.indexOf(optNorm, 0); i !== -1; pos = i + 1, i = hayNorm.indexOf(optNorm, pos)) {
-    if (i > 0 && CJK_NEG_CHARS.has(hayNorm[i - 1]) && !CJK_NEG_CHARS.has(optNorm[0])) continue;
     const end = i + optNorm.length;
     if ((!isAsciiAlnum(optNorm[0]) || i === 0 || !isAsciiAlnum(hayNorm[i - 1])) && (!isAsciiAlnum(optNorm.at(-1)) || end === hayNorm.length || !isAsciiAlnum(hayNorm[end]))) return true;
   }
@@ -61,12 +65,17 @@ function containsBounded(hayNorm, optNorm) {
 function pickUniqueOption(options, chosen, text) {
   const hay = norm(text);
   if (!hay || !options.length) return null;
-  const hits = options.filter((o) => !PLACEHOLDER_OPTS.has(norm(o)) && containsBounded(hay, norm(o)));
+  const hits = options.filter((o) => !isPlaceholderOpt(o) && containsBounded(hay, norm(o)));
   if (!hits.length) return null;
   const fresh = chosen ? hits.filter((o) => norm(o) !== norm(chosen)) : hits;
   if (chosen && !fresh.length) return null;
   const pool = [...new Map(fresh.map((o) => [norm(o), o])).values()].sort((a, b) => norm(b).length - norm(a).length);
   return pool.length === 1 || pool.slice(1).every((sub) => norm(pool[0]).includes(norm(sub))) ? pool[0] : null;
+}
+
+function resolvePointToControl(pt, controls) {
+  const h = rawResolvePointToControl(pt, controls);
+  return { control: h.control, sensitive: Boolean(h.sensitive || (h.control && isSensitiveControl(h.control))) };
 }
 
 function snapDropdownOption(rawText, control) {
@@ -81,9 +90,11 @@ function parseToolCall(raw) {
   const s = String(raw ?? ''), low = s.toLowerCase(), i = low.indexOf('<tool_call>');
   if (i === -1) return null;
   const j = low.indexOf('</tool_call>', i + 11), body = (j === -1 ? s.slice(i + 11) : s.slice(i + 11, j)).trim();
-  if (!body) return null;
+  if (!body || hasDuplicateDecodedJsonKeys(body)) return null;
   try {
-    const parsed = JSON.parse(body), inner = parsed?.arguments ?? parsed, args = typeof inner === 'string' ? JSON.parse(inner) : inner;
+    const parsed = JSON.parse(body), inner = parsed?.arguments ?? parsed;
+    if (typeof inner === 'string' && hasDuplicateDecodedJsonKeys(inner)) return null;
+    const args = typeof inner === 'string' ? JSON.parse(inner) : inner;
     return args && typeof args === 'object' ? { ...(parsed?.name && { _tool: String(parsed.name) }), ...args } : null;
   } catch { return null; }
 }
@@ -108,9 +119,9 @@ function readTagAttr(tagBody, name) {
 function parsePoint(raw) {
   const s = String(raw ?? ''), pIdx = s.toLowerCase().indexOf('<point');
   if (pIdx !== -1) {
-    const end = s.indexOf('>', pIdx), tag = end === -1 ? s.slice(pIdx) : s.slice(pIdx, end);
-    const [xs, ys] = [readTagAttr(tag, 'x') ?? readTagAttr(tag, 'x1'), readTagAttr(tag, 'y') ?? readTagAttr(tag, 'y1')];
-    if (xs !== null && ys !== null && Number.isFinite(Number(xs)) && Number.isFinite(Number(ys))) return { point: [Number(xs), Number(ys)], coordSpace: detectScale(Number(xs), Number(ys)), label: readTagAttr(tag, 'alt') ?? '' };
+    const end = s.indexOf('>', pIdx), tagStr = end === -1 ? s.slice(pIdx) : s.slice(pIdx, end);
+    const [xs, ys] = [readTagAttr(tagStr, 'x') ?? readTagAttr(tagStr, 'x1'), readTagAttr(tagStr, 'y') ?? readTagAttr(tagStr, 'y1')];
+    if (xs !== null && ys !== null && Number.isFinite(Number(xs)) && Number.isFinite(Number(ys))) return { point: [Number(xs), Number(ys)], coordSpace: detectScale(Number(xs), Number(ys)), label: readTagAttr(tagStr, 'alt') ?? '' };
   }
   return null;
 }
@@ -148,20 +159,24 @@ function encode(role, ir = {}, ctx = {}) {
       : role === 'speaker' ? `Say in one short natural sentence (${ir.language || 'en'}): ${ir.text ?? ''}` : `Classify user intent (new, change, stop, continue, aside): ${ir.transcript ?? ir.jobText ?? ''}`;
     return { model, messages: [{ role: 'user', content: [...imgParts, ...extraParts, { type: 'text', text }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 160 };
   }
-  const rawTarget = cleanSpokenJobLine(ir.targetQuery || ir.targetLabel || ir.jobText || ''), lowTarget = rawTarget.toLowerCase();
-  const order = role === 'grounder' && !LEAD_VERBS.some((v) => lowTarget.startsWith(v)) ? `Click ${rawTarget}` : rawTarget;
+  const rawTarget = cleanSpokenJobLine(ir.targetQuery || ir.targetLabel || ir.jobText || '');
+  const order = role === 'grounder' && Boolean(ir.targetQuery || ir.targetLabel) ? `Click ${rawTarget}` : rawTarget;
   const peers = (ir.proposals ?? []).length ? `\nHint: Peer ideas: ${ir.proposals.map((p) => formatPeerPlan(p, 'norm1000', ir)).join(' | ')}` : '';
   const notes = (ir.critiques ?? []).length ? `\nHint: ${ir.critiques.flatMap((c) => c.issues).join('; ')}` : '';
   const hintRefs = (ir.hints ?? []).length ? `\nHint: Reference targets: ${ir.hints.map((h) => `${h.kind ?? 'ref'}:${h.targetId ?? h.label ?? ''}`).join(', ')}` : '';
   const opHint = role === 'planner' ? formatMolmoOpHints(ir, ctx) : '';
-  const verbatim = String(ctx?.formattedMoment ?? '').includes('these words do not stand on the page') || (ir.past ?? []).some((s) => String(s?.result ?? '').includes('these words do not stand on the page'))
+  const hist = role === 'planner' ? extractHistory(ir, ctx) : [];
+  const hasHeldTell = role === 'planner' && hist.some((s) => s?.outcome?.code === 'UNGROUNDED_TELL' ||
+    (String(s?.said ?? '').toLowerCase().split(' ')[0] === 'tell' && String(s?.result ?? '').toLowerCase().split(' ')[0] === 'not'));
+  const encodeWantsTell = isQuestionIr(ir) || (!ir?.turnIntent && Boolean(ctx?.instructions && String(ctx.instructions).includes('"tell"')));
+  const verbatim = hasHeldTell
     ? '\nHint: Reply with ONLY the exact requested words from the page, no extra intro or completion summary.'
-    : role === 'planner' && (ir.expectsAnswer === true || ir.turnIntent?.expects_answer === true || ir.turnIntent?.goal_kind === 'answer_question' || (ctx?.instructions ? String(ctx.instructions).includes('"tell"') : hasQuestionPunct(order)))
+    : role === 'planner' && encodeWantsTell
       ? '\nHint: In terminate/answer, give ONLY the exact requested answer or verbatim passage from the page (do not append unrequested totals or side metrics).'
       : '';
-  const [hint, hist] = [`${peers}${notes}${hintRefs}${opHint}${verbatim}`, role === 'planner' ? extractHistory(ir, ctx) : []];
+  const hint = `${peers}${notes}${hintRefs}${opHint}${verbatim}`;
   if (!hist.length) {
-    if (role === 'planner') resolveMolmoSession(order, []);
+    if (role === 'planner') resolveMolmoSession(order, [], false, ir, ctx);
     return { model, messages: [{ role: 'system', content: 'molmoweb' }, { role: 'user', content: [...imgParts, { type: 'text', text: `\n${order}${hint}` }] }], temperature: 0, max_tokens: ctx.maxTokens ?? 600 };
   }
   const { steps, trimmed, tailNote } = formatMolmoExecutionHistory(order, ir, ctx, hist);
@@ -172,12 +187,14 @@ function encode(role, ir = {}, ctx = {}) {
 }
 
 function lastClickedDropdown(hist, controls) {
-  const last = hist.at(-1), low = String(last?.said ?? '').toLowerCase();
-  if (!last || (!low.startsWith('click dropdown ') && last.outcome?.code !== 'SELECT_NEEDS_VALUE')) return null;
+  const last = hist.at(-1), sToks = String(last?.said ?? '').toLowerCase().split(' ');
+  const wasDropClick = (sToks[0] === 'click' && sToks[1] === 'dropdown') || last?.outcome?.code === 'SELECT_NEEDS_VALUE' || last?.do === 'click';
+  if (!last || !wasDropClick) return null;
   if (last.on != null) {
     const byOn = controls.find((c) => c.kind === 'dropdown' && (c.n === last.on || c.tag === last.on || c.id === last.on));
     if (byOn) return byOn;
   }
+  if (last.outcome?.code !== 'SELECT_NEEDS_VALUE' && !(sToks[0] === 'click' && sToks[1] === 'dropdown')) return null;
   const named = firstQuoted(last.said ?? '').toLowerCase();
   return named ? controls.find((c) => c.kind === 'dropdown' && String(c.name ?? '').toLowerCase() === named) ?? null : null;
 }
@@ -193,7 +210,7 @@ function resolveTypeTarget(viewPt, hit, ir, ctx, thought = '') {
   }
   const hist = extractHistory(ir, ctx), openDrop = lastClickedDropdown(hist, typable);
   if (openDrop) return { control: openDrop, sensitive: isSensitiveControl(openDrop) };
-  const focused = controls.find((c) => c.n > 0 && (c.isFocused || String(c.now ?? '').includes('has the cursor')));
+  const focused = controls.find((c) => c.n > 0 && Boolean(c.isFocused || c.focused));
   if (focused) return { control: focused, sensitive: isSensitiveControl(focused) };
   const lastRef = hist.at(-1)?.on;
   if (lastRef != null) {
@@ -204,9 +221,9 @@ function resolveTypeTarget(viewPt, hit, ir, ctx, thought = '') {
   const lastHit = lastName ? typable.find((c) => String(c.name ?? '').toLowerCase() === lastName) : null;
   if (lastHit) return { control: lastHit, sensitive: isSensitiveControl(lastHit) };
   const cue = norm(`${thought} ${ir.jobText ?? ''}`);
-  const byCue = cue ? typable.map((c) => ({ c, score: norm(`${c.name ?? ''} ${c.of ?? ''}`).split(' ').filter((w) => w.length >= 2 && cue.includes(w)).length + (String(c.kind ?? '').includes('field') ? 0.25 : 0) })).filter((r) => r.score >= 1).sort((a, b) => b.score - a.score) : [];
+  const byCue = cue ? typable.map((c) => ({ c, score: norm(`${c.name ?? ''} ${c.of ?? ''}`).split(' ').filter((w) => w.length >= 2 && cue.includes(w)).length + (isFieldKind(c.kind) ? 0.25 : 0) })).filter((r) => r.score >= 1).sort((a, b) => b.score - a.score) : [];
   if (byCue.length) return { control: byCue[0].c, sensitive: isSensitiveControl(byCue[0].c) };
-  const fields = typable.filter((c) => String(c.kind ?? '').includes('field'));
+  const fields = typable.filter((c) => isFieldKind(c.kind));
   const sole = fields.length === 1 ? fields[0] : (fields.length === 0 && typable.length === 1 ? typable[0] : null);
   return { control: sole, sensitive: isSensitiveControl(sole) };
 }
@@ -218,9 +235,9 @@ function resolveClickOrDropdown(viewPt, hit, ir, thought, hintName = '') {
     if (matches.length === 1) [pt, h] = [[matches[0].x, matches[0].y], { control: matches[0], sensitive: isSensitiveControl(matches[0]) }];
   }
   if (!pt) return asPlan({ op: 'wait', rationale: thought, needsGrounding: true });
-  if (!h.sensitive && h.control?.kind === 'dropdown' && !String(h.control.now ?? '').startsWith('switched off')) {
+  if (!h.sensitive && h.control?.kind === 'dropdown' && !h.control.disabled && h.control.ariaDisabled !== true) {
     const { options, chosen } = getDropdownInfo(h.control);
-    const matched = pickUniqueOption(options, chosen, thought) ?? pickUniqueOption(options, chosen, ir.jobText);
+    const matched = pickUniqueOption(options, chosen, thought);
     if (matched) return asPlan({ op: 'type', targetId: h.control.n, point: [Math.round(pt[0]), Math.round(pt[1])], coordSpace: 'view', text: matched, rationale: thought });
   }
   return asPlan({ op: 'click', targetId: h.control?.n ?? null, point: [Math.round(pt[0]), Math.round(pt[1])], coordSpace: 'view', rationale: thought, blockedReason: h.sensitive ? PERSONAL_REFUSAL : '' });
@@ -230,6 +247,34 @@ function decodeVerifier(vtxt, viewPt, hit) {
   return decodeVerifierText(vtxt, {
     parseSuggested: () => (viewPt ? asPlan({ op: 'click', targetId: hit.control?.n ?? null, point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view' }) : null),
   });
+}
+
+function decodeListener(text, ir = {}, ctx = {}) {
+  const lang = ir.language || 'en', confirm = isConfirmPhase(ir, ctx);
+  const midJob = Boolean(confirm || ctx?.midJob || (ctx?.turnPhase && ctx.turnPhase !== 'initial'));
+  const failClosed = () => asIntent({ action: confirm ? 'agree_no' : 'unclear', transcript: confirm ? 'not_yes' : '', language: lang, confidence: 0, urgent: false });
+  if (!text) return failClosed();
+  const obj = parseJsonLoose(text);
+  if (obj?.turn_act) {
+    const mapped = turnIntentToIntentIR(obj, obj.transcript ?? text, lang);
+    return confirm && !isConfirmedIntentSafe(mapped, ctx?.parts?.requiredCommitScope ?? ir?.requiredCommitScope) ? failClosed() : mapped;
+  }
+  if (obj?.answer === 'yes' || obj?.answer === 'not_yes') {
+    const cand = asIntent({ ...obj, action: obj.answer === 'yes' ? 'agree_yes' : 'agree_no', transcript: obj.answer, language: lang, urgent: false });
+    return cand.action === 'agree_yes' && !isConfirmedIntentSafe(cand, ctx?.parts?.requiredCommitScope ?? ir?.requiredCommitScope) ? failClosed() : cand;
+  }
+  if (obj) {
+    if (!obj.action || !VALID_INTENT_ACTIONS.has(obj.action) || obj.action === 'unclear') return failClosed();
+    const cand = asIntent({ language: lang, ...obj });
+    if (confirm) return cand.action === 'agree_yes' && isConfirmedIntentSafe(cand, ctx?.parts?.requiredCommitScope ?? ir?.requiredCommitScope) ? cand : failClosed();
+    return cand;
+  }
+  const low = text.toLowerCase();
+  if (low === 'stop' || low === 'stop!') return asIntent({ action: 'stop', transcript: text, language: lang });
+  if (confirm) return low === 'yes' ? asIntent({ action: 'agree_yes', transcript: text, language: lang, urgent: false }) : failClosed();
+  if (low === 'change') return asIntent({ action: 'change', transcript: text, language: lang });
+  if (midJob) return failClosed();
+  return asIntent({ action: 'new', transcript: text, language: lang });
 }
 
 function decode(role, rawText, ir = {}, ctx = {}) {
@@ -242,7 +287,7 @@ function decode(role, rawText, ir = {}, ctx = {}) {
     const rawPt = callArgs.coordinate ?? callArgs.coordinates ?? callArgs.point ?? callArgs.start_coordinate ?? (callArgs.x != null && callArgs.y != null ? [callArgs.x, callArgs.y] : null);
     const coord = Array.isArray(rawPt) && rawPt.length >= 2 ? [Number(rawPt[0]), Number(rawPt[1])] : null;
     const viewPt = coord && coord.every(Number.isFinite) ? normalizePointToView(coord, 'norm1000', view) : null;
-    if (ir.jobText && viewPt) recordMolmoLastPoint(ir.jobText, [Math.round(viewPt[0]), Math.round(viewPt[1])]);
+    if (ir.jobText && viewPt) recordMolmoLastPoint(ir.jobText, [Math.round(viewPt[0]), Math.round(viewPt[1])], ir, ctx);
     const hit = viewPt ? resolvePointToControl(viewPt, controls) : { control: null, sensitive: false };
     if (role === 'grounder') return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: ir.targetQuery || ir.targetLabel || '', point: viewPt ? [Math.round(viewPt[0]), Math.round(viewPt[1])] : null, coordSpace: 'view', rationale: thought, needsGrounding: !viewPt, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
     if (role === 'verifier') {
@@ -252,17 +297,19 @@ function decode(role, rawText, ir = {}, ctx = {}) {
     }
     if (CLICK_ACTS.has(act) || (MOVE_ACTS.has(act) && (hit?.control || !viewPt))) return { ...resolveClickOrDropdown(viewPt, hit, ir, thought, String(callArgs.text ?? callArgs.target ?? '')), ...riskOpt };
     if (act === 'type') {
-      if (callArgs.text === undefined) return asPlan({ op: 'invalid', rationale: thought, ...riskOpt, needsGrounding: true });
+      if (callArgs.text == null) return asPlan({ op: 'invalid', rationale: thought, ...riskOpt, needsGrounding: true });
       const resolved = resolveTypeTarget(viewPt, hit, ir, ctx, thought);
       return asPlan({ op: 'type', targetId: resolved.control?.n ?? null, ...(viewPt && { point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view' }), text: snapDropdownOption(String(callArgs.text ?? ''), resolved.control), rationale: thought, ...riskOpt, needsGrounding: !resolved.control && !viewPt, blockedReason: resolved.sensitive ? PERSONAL_REFUSAL : '' });
     }
     if (act === 'key') {
       const chord = [callArgs.keys ?? callArgs.key ?? []].flat().map(String).join('+').trim(), lower = chord.toLowerCase();
-      const hist = extractHistory(ir, ctx), prevNote = getMolmoSelectNote(`${ir.jobText}|${hist.length - 1}`), prevSaid = String(hist.at(-1)?.said ?? '').toLowerCase();
-      const lastAll = prevNote?.type === 'select_all' || hist.at(-1)?.outcome?.code === 'MODIFIER_SELECT_ALL' || (prevSaid.startsWith('press ') && SELECT_ALL_CHORDS.has(prevSaid.slice(6).trim()));
+      const hist = extractHistory(ir, ctx), prevStep = hist.at(-1), prevNote = getMolmoSelectNote(`${ir.jobText}|${hist.length - 1}`, ir, ctx);
+      const prevToks = String(prevStep?.said ?? '').toLowerCase().split(' ');
+      const lastAll = prevNote?.type === 'select_all' || prevStep?.outcome?.code === 'MODIFIER_SELECT_ALL' ||
+        ((prevStep?.do === 'key' || prevToks[0] === 'press') && SELECT_ALL_CHORDS.has(String(prevStep?.key || prevToks.slice(1).join(' ')).trim().toLowerCase()));
       if (SELECT_ALL_CHORDS.has(lower)) {
         if (!lastAll && ir.fixes?.structuredIO) return asPlan({ op: 'key', key: 'ControlOrMeta+a', rationale: thought, ...riskOpt });
-        recordMolmoSelectNote(`${ir.jobText}|${hist.length}`, { type: 'select_all', chord: chord || 'ControlOrMeta+a' });
+        recordMolmoSelectNote(`${ir.jobText}|${hist.length}`, { type: 'select_all', chord: chord || 'ControlOrMeta+a' }, ir, ctx);
         return asPlan({ op: 'wait', rationale: thought, ...riskOpt });
       }
       const mapped = KEYS[lower];
@@ -278,31 +325,46 @@ function decode(role, rawText, ir = {}, ctx = {}) {
       return asPlan({ op: 'wait', rationale: thought, ...riskOpt });
     }
     if (act === 'scroll') {
-      const n = Number(callArgs.pixels) || 0, up = callArgs.direction ? String(callArgs.direction).toLowerCase().includes('up') : n > 0;
+      const n = Number(callArgs.pixels) || 0, dir = String(callArgs.direction ?? '').trim().toLowerCase();
+      const up = dir ? (dir === 'up' || dir === 'u' || dir === 'north') : n > 0;
       const mag = Math.round((Math.abs(n) / 1000) * view.height) || 240;
       return asPlan({ op: 'scroll', dy: up ? -mag : mag, rationale: thought, ...riskOpt });
     }
     if (act === 'wait') return asPlan({ op: 'wait', rationale: thought, ...riskOpt });
     if (act === 'terminate' || act === 'done' || act === 'answer') {
-      const ans = String(callArgs.answer ?? callArgs.text ?? '').trim(), fm = String(ctx?.formattedMoment ?? ''), isFail = callArgs.status === 'failure';
-      const heldTell = fm.includes('the job asks to be told something') || (ir.past ?? []).some((s) => String(s?.result ?? '').includes('the job asks to be told something'));
-      const allowTell = act === 'answer' || heldTell || ir.expectsAnswer === true || ir.turnIntent?.expects_answer === true || ir.turnIntent?.goal_kind === 'answer_question' ||
-        (ctx?.instructions ? String(ctx.instructions).includes('"tell"') : hasQuestionPunct(ir.jobText ?? ''));
-      if (allowTell && ans && !isFail) return asPlan({ op: 'tell', text: ans, rationale: thought, ...riskOpt });
-      return asPlan({ op: 'done', ...(ans && { text: ans }), ...(isFail && { failed: true, text: ans || thought }), rationale: ans || thought, ...riskOpt });
+      const ans = String(callArgs.answer ?? callArgs.text ?? '').trim(), isFail = callArgs.status === 'failure';
+      if (isFail) return asPlan({ op: 'done', ...((ans || thought) && { text: ans || thought }), failed: true, rationale: ans || thought, ...riskOpt });
+      const heldTell = !ir?.turnIntent && extractHistory(ir, ctx).some((s) => {
+        if (s?.outcome?.code === 'NOT_TOLD' || s?.outcome?.code === 'NEEDS_TELL') return true;
+        const rToks = String(s?.result ?? '').toLowerCase().replaceAll(',', '').split(' ');
+        return rToks.some((w, idx) => w === 'told' && rToks[idx - 1] === 'be' && rToks[idx - 2] === 'to');
+      });
+      const allowTell = act === 'answer' || isQuestionIr(ir) || heldTell;
+      if (allowTell && ans) return asPlan({ op: 'tell', text: ans, rationale: thought, ...riskOpt });
+      return asPlan({ op: 'done', ...(ans && { text: ans }), rationale: ans || thought, ...riskOpt });
     }
     const badAct = act || (callArgs._tool && callArgs._tool !== 'computer_use' ? String(callArgs._tool).toLowerCase() : '');
-    if (badAct || callArgs.url) recordMolmoSelectNote(`${ir.jobText}|${extractHistory(ir, ctx).length}`, { type: 'no_goto', act: badAct || 'goto', url: String(callArgs.url ?? '') });
+    if (badAct || callArgs.url) recordMolmoSelectNote(`${ir.jobText}|${extractHistory(ir, ctx).length}`, { type: 'no_goto', act: badAct || 'goto', url: String(callArgs.url ?? '') }, ir, ctx);
     return asPlan({ op: 'wait', rationale: thought, ...riskOpt, needsGrounding: true });
   }
 
   if (role !== 'grounder' && text.toLowerCase().includes('<tool_call>')) return asPlan({ op: 'wait', rationale: clean(text), needsGrounding: true });
-  const pt = parsePoint(text), viewPt = pt ? normalizePointToView(pt.point, pt.coordSpace, view) : null;
+  const pt = parsePoint(text);
+  let viewPt = pt ? normalizePointToView(pt.point, pt.coordSpace, view) : null;
+  const jsonObj = !viewPt ? parseJsonLoose(text) : null;
+  if (!viewPt && role === 'grounder' && jsonObj) {
+    const rawGPt = Array.isArray(jsonObj.point ?? jsonObj.at ?? jsonObj.coordinate)
+      ? (jsonObj.point ?? jsonObj.at ?? jsonObj.coordinate)
+      : (jsonObj.x != null && jsonObj.y != null && Number.isFinite(Number(jsonObj.x)) && Number.isFinite(Number(jsonObj.y)) ? [Number(jsonObj.x), Number(jsonObj.y)] : null);
+    if (rawGPt && rawGPt.length >= 2 && Number.isFinite(Number(rawGPt[0])) && Number.isFinite(Number(rawGPt[1]))) {
+      viewPt = normalizePointToView([Number(rawGPt[0]), Number(rawGPt[1])], jsonObj.coordSpace || detectScale(Number(rawGPt[0]), Number(rawGPt[1])), view);
+    }
+  }
   const hit = viewPt ? resolvePointToControl(viewPt, controls) : { control: null, sensitive: false };
-  if (role === 'grounder') return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: pt?.label || ir.targetQuery || ir.targetLabel || '', point: viewPt ? [Math.round(viewPt[0]), Math.round(viewPt[1])] : null, coordSpace: 'view', needsGrounding: !viewPt, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
+  if (role === 'grounder') return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: jsonObj?.targetLabel || pt?.label || ir.targetQuery || ir.targetLabel || '', point: viewPt ? [Math.round(viewPt[0]), Math.round(viewPt[1])] : null, coordSpace: 'view', needsGrounding: !viewPt, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
   if (role === 'verifier') return decodeVerifier(text, viewPt, hit);
   if (role === 'speaker') return asSpeech({ text, language: ir.language || 'en' });
-  if (role === 'listener') { const up = text.toUpperCase(); return asIntent({ action: hasWord(up, 'STOP') ? 'stop' : hasWord(up, 'CHANGE') ? 'change' : 'new', transcript: text }); }
+  if (role === 'listener') return decodeListener(text, ir, ctx);
   if (extractCallArg(text, 'done') !== null) return asPlan({ op: 'done', rationale: text });
   if (extractCallArg(text, 'drag') !== null) return asPlan({ op: 'drag', rationale: text, unsupported: true, blockedReason: UNSUPPORTED_DRAG_RESULT });
   const [tellArg, keyArg, scrollArg, typeArg] = ['tell', 'key', 'scroll', 'type'].map((fn) => extractCallArg(text, fn));
@@ -315,19 +377,26 @@ function decode(role, rawText, ir = {}, ctx = {}) {
     return asPlan({ op: 'type', targetId: resolved.control?.n ?? null, targetLabel: pt?.label ?? '', ...(viewPt && { point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view' }), text: val, rationale: text, needsGrounding: !resolved.control && !viewPt, blockedReason: resolved.sensitive ? PERSONAL_REFUSAL : '' });
   }
   if (viewPt) { const plan = resolveClickOrDropdown(viewPt, hit, ir, text); return pt?.label ? { ...plan, targetLabel: pt.label } : plan; }
-  const jsonObj = parseJsonLoose(text);
-  if (jsonObj && jsonObj.name === 'click' && Number.isFinite(Number(jsonObj.x)) && Number.isFinite(Number(jsonObj.y))) {
+  if (jsonObj && jsonObj.name === 'click' && jsonObj.x != null && jsonObj.y != null && Number.isFinite(Number(jsonObj.x)) && Number.isFinite(Number(jsonObj.y))) {
     const jPt = normalizePointToView([Number(jsonObj.x), Number(jsonObj.y)], detectScale(Number(jsonObj.x), Number(jsonObj.y)), view);
     const jHit = jPt ? resolvePointToControl(jPt, controls) : { control: null, sensitive: false };
     return asPlan({ op: 'click', targetId: jHit.control?.n ?? null, point: jPt ? [Math.round(jPt[0]), Math.round(jPt[1])] : null, coordSpace: 'view', rationale: text.split('{')[0].trim(), blockedReason: jHit.sensitive ? PERSONAL_REFUSAL : '' });
   }
   if (jsonObj && (jsonObj.do || jsonObj.op)) {
+    const jOp = jsonObj.do || jsonObj.op || 'wait';
+    if (jOp === 'type' && jsonObj.text == null) return asPlan({ op: 'invalid', rationale: text.split('{')[0].trim(), needsGrounding: true });
     const rawOn = jsonObj.on ?? jsonObj.targetId;
     const ctrl = rawOn != null ? controls.find((c) => c.n === rawOn || String(c.tag ?? '').toLowerCase() === String(rawOn).toLowerCase()) : null;
+    const rawJPt = Array.isArray(jsonObj.point ?? jsonObj.at) ? (jsonObj.point ?? jsonObj.at) : null;
+    const jVp = rawJPt ? normalizePointToView(rawJPt, jsonObj.coordSpace || 'view', view) : null;
+    const jHit = jVp ? resolvePointToControl(jVp, controls) : { control: null, sensitive: false };
+    const sens = Boolean((ctrl && isSensitiveControl(ctrl)) || jHit.sensitive);
     return asPlan({
-      op: jsonObj.do || jsonObj.op || 'wait', targetId: ctrl?.n ?? (typeof rawOn === 'number' ? rawOn : null),
+      op: jOp, targetId: ctrl?.n ?? jHit.control?.n ?? (typeof rawOn === 'number' ? rawOn : null),
+      ...(jVp && { point: [Math.round(jVp[0]), Math.round(jVp[1])], coordSpace: 'view' }),
       text: jsonObj.text ?? '', key: jsonObj.key ?? '', keys: jsonObj.keys, url: jsonObj.url ?? '', surfaceId: jsonObj.surfaceId ?? '',
-      ...(jsonObj.to != null && { to: jsonObj.to }), ...(typeof jsonObj.risk === 'string' && jsonObj.risk && { risk: jsonObj.risk }), rationale: text.split('{')[0].trim(),
+      ...(jsonObj.to != null && { to: jsonObj.to }), ...(typeof jsonObj.risk === 'string' && jsonObj.risk && { risk: jsonObj.risk }),
+      rationale: text.split('{')[0].trim(), blockedReason: sens ? PERSONAL_REFUSAL : '',
     });
   }
   return asPlan({ op: 'wait', rationale: text, needsGrounding: true });

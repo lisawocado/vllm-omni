@@ -6,28 +6,45 @@
 import { createTargetSpec, validateCoordinateTransform, VERIFICATION_STATUS } from '../lib/records.mjs';
 import { bare, segmentWords } from '../lib/text.mjs';
 import {
-  canonicalizePointStep, deriveRoutingContext, FALSIFIED_CODES, hasCjkCodepoint,
+  canonicalizePointStep, deriveRoutingContext, FALSIFIED_CODES,
   isDragDecoderInstalled, normalizePointToView, outcomeCodeOf, parseMomentResults,
   resolveEnvironmentCapabilities, resolvePointToControl, unsupportedOpResult, VIEW_BOX,
 } from './ir_base.mjs';
 import { canonicalBurstSignature } from './verifier_envelope.mjs';
 
-const CJK_NEG_CHARS = new Set(['不', '未', '无', '無', '非', '没', '沒', '勿', '莫', '否']);
-const WORD_NEG_TOKENS = new Set(['not', 'no', 'non', 'never', 'none', 'without', 'sin', 'sans', 'kein', 'keine', 'nicht']);
-const META_TERMINAL_OPS = new Set(['done', 'tell']);
-const EXACT_TEXT_OPS = new Set(['type', 'dictate']);
+const [META_TERMINAL_OPS, EXACT_TEXT_OPS] = [new Set(['done', 'tell']), new Set(['type', 'dictate'])];
 const EXPECTED_IR_KIND = { listener: 'intent', planner: 'plan', grounder: 'plan', verifier: 'verify', speaker: 'speech' };
-// Template headers are matched only where a prompt template places them: at the start of a line, never inside quoted/user text.
+export const VALID_INTENT_ACTIONS = new Set(['new', 'change', 'stop', 'continue', 'aside', 'agree_yes', 'agree_no', 'unclear']);
+const [VALID_COMMIT_SCOPES, LISTENER_SCHEMAS] = [new Set(['none', 'cart_or_draft', 'submit_or_pay']), new Set(['turn_intent', 'vlive_turn_intent', 'confirm_choice'])];
 const VERIFIER_CUES = ['What does the job ask for, and what have the steps made of the page', 'One of these two sentences is true:', 'Which parts does a job have?', 'What was done for each of them', 'Where on this website is that done:', 'The words that can be selected:', 'Not done:', 'Set: '];
 const GROUNDER_CUES = ['What color is the square?', 'Locate every small square block'];
 const startsAnyLine = (txt, cues) => txt.split('\n').some((line) => { const l = line.trimStart(); return cues.some((cue) => l.startsWith(cue)); });
 const schemaPropsOf = (input) => input?.schema?.properties ?? input?.response_format?.json_schema?.schema?.properties ?? null;
-const LISTENER_SCHEMAS = new Set(['turn_intent', 'vlive_turn_intent', 'confirm_choice']);
+const isTruthyHold = (v) => v === true || v === 'true' || v === 1 || v === '1';
+const isFalsyAllow = (v) => v === false || v === 'false' || v === 0 || v === '0';
 
 export const isConfirmPhase = (ir, ctx) => Boolean(
   ir?.turnPhase === 'confirm' || ctx?.turnPhase === 'confirm' || ctx?.awaitingConfirm ||
-  ctx?.parts?.turnPhase === 'confirm' || String(ctx?.parts?.form ?? '').includes('yes'),
+  ctx?.parts?.turnPhase === 'confirm' || String(ctx?.parts?.form ?? '').includes('not_yes'),
 );
+
+export function isConfirmedIntentSafe(intent, rawReqScope = 'submit_or_pay') {
+  if (!intent || typeof intent !== 'object') return false;
+  const [ti, reqScope] = [intent.turnIntent && typeof intent.turnIntent === 'object' ? intent.turnIntent : null, rawReqScope || 'submit_or_pay'];
+  const checkConf = (o) => !o || !Object.hasOwn(o, 'confidence') || o.confidence === undefined || (typeof o.confidence === 'number' && Number.isFinite(o.confidence) && o.confidence >= 0.6);
+  if (!checkConf(intent) || !checkConf(ti)) return false;
+  for (const o of [intent, ti]) {
+    if (o && (isTruthyHold(o.uncertain) || isTruthyHold(o.withholds_commit) || isTruthyHold(o.withholdsCommit) || isTruthyHold(o.stopBeforeCommit) ||
+      isTruthyHold(o.permissions?.stopBeforeCommit) || isFalsyAllow(o.confirmed) || isFalsyAllow(o.allowCommit) || isFalsyAllow(o.permissions?.allowCommit))) return false;
+  }
+  if (ti || Object.hasOwn(intent, 'turn_act')) {
+    const src = ti ?? intent;
+    if (src.turn_act !== 'confirm_yes' || !VALID_COMMIT_SCOPES.has(src.authorized_commit) || typeof src.withholds_commit !== 'boolean' || typeof src.uncertain !== 'boolean') return false;
+  }
+  if ((ti?.authorized_commit ?? intent.authorized_commit) === 'cart_or_draft' && reqScope !== 'cart_or_draft') return false;
+  const act = intent.action || ti?.turn_act || '';
+  return act === 'agree_yes' || act === 'confirm_yes';
+}
 
 export function verifyRoleOutput(role, out) {
   if (role === 'speaker' && out && typeof out === 'object' && !out.irKind && ('text' in out || 'sound' in out)) {
@@ -40,15 +57,16 @@ export function verifyRoleOutput(role, out) {
 
 export function classifyRawRole(input = {}, opts = {}) {
   if (opts.role || input?.graphRole) return opts.role || input.graphRole;
-  if (Array.isArray(input?.modalities) && input.modalities.includes('audio')) return 'speaker';
+  if (Array.isArray(input?.modalities) && input.modalities.some((m) => m === 'audio')) return 'speaker';
   if (opts.mode === 'transcribe' || opts.mode === 'answer' || Boolean(input?.transcribeWav)) return 'listener';
   const isBody = Array.isArray(input?.messages), schemaName = input?.response_format?.json_schema?.name ?? '';
   const allParts = isBody ? [] : [...(input?.before ?? []), ...(input?.after ?? [])];
   const hasAudioIn = isBody
     ? input.messages.some((m) => Array.isArray(m?.content) && m.content.some((c) => c?.type === 'input_audio'))
     : Boolean(!input?.silent && input?.sound?.length);
-  const [beg, frm] = [String(input?.begins ?? ''), String(input?.form ?? '')];
-  if (hasAudioIn || input?.turnPhase === 'confirm' || LISTENER_SCHEMAS.has(schemaName) || frm.includes('yes') || frm.includes('stop_request') || beg.startsWith('The speaker') || beg.startsWith('The job is now')) return 'listener';
+  const [bToks, frm] = [String(input?.begins ?? '').trim().toLowerCase().split(' '), String(input?.form ?? '')];
+  const isTalkBeg = bToks[0] === 'the' && (bToks[1] === 'speaker' || (bToks[1] === 'job' && bToks[2] === 'is'));
+  if (hasAudioIn || input?.turnPhase === 'confirm' || LISTENER_SCHEMAS.has(schemaName) || frm.includes('not_yes') || frm.includes('stop_request') || isTalkBeg) return 'listener';
   if (schemaName === 'control_risk') return 'verifier';
   const txt = isBody
     ? input.messages.map((m) => (typeof m?.content === 'string' ? m.content : Array.isArray(m?.content) ? m.content.filter((c) => c?.type === 'text').map((c) => c.text).join('\n') : '')).join('\n')
@@ -68,26 +86,25 @@ export function reduceListeners(res = [], errs = [], ir = {}, ctx = {}) {
   const noHit = res.find((r) => r?.action === 'agree_no' || r?.turnIntent?.turn_act === 'confirm_no');
   if (noHit) return noHit;
   if (isConfirmPhase(ir, ctx)) {
-    if ((errs?.length ?? 0) > 0 || !res.length) return { irKind: 'intent', action: 'agree_no', transcript: 'not_yes', language: ir?.language || 'en', confidence: 1, urgent: false, turnIntent: null };
-    const reqScope = ctx?.parts?.requiredCommitScope;
-    const allYes = res.every((r) => {
-      const ti = r?.turnIntent;
-      const scopeBad = ti?.authorized_commit === 'cart_or_draft' && reqScope && reqScope !== 'cart_or_draft';
-      return (r?.action === 'agree_yes' || ti?.turn_act === 'confirm_yes') && !ti?.withholds_commit && !ti?.uncertain && !scopeBad;
-    });
-    return allYes ? [...res].sort((a, b) => (b?.confidence ?? 0) - (a?.confidence ?? 0))[0] : { irKind: 'intent', action: 'agree_no', transcript: 'not_yes', language: ir?.language || 'en', confidence: 1, urgent: false, turnIntent: null };
+    const deny = { irKind: 'intent', action: 'agree_no', transcript: 'not_yes', language: ir?.language || 'en', confidence: 0, urgent: false, turnIntent: null };
+    if ((errs?.length ?? 0) > 0 || !res.length) return deny;
+    const reqScope = ctx?.parts?.requiredCommitScope ?? ir?.requiredCommitScope ?? 'submit_or_pay';
+    return res.every((r) => isConfirmedIntentSafe(r, reqScope)) ? [...res].sort((a, b) => (b?.confidence ?? 0) - (a?.confidence ?? 0))[0] : deny;
   }
-  const valid = res.filter((r) => r?.action && r.action !== 'unclear');
+  const valid = res.filter((r) => r?.action && VALID_INTENT_ACTIONS.has(r.action) && r.action !== 'unclear');
   if (!valid.length) return { irKind: 'intent', action: 'unclear', transcript: '', language: ir?.language || 'en', confidence: 0, urgent: false, turnIntent: null };
   return valid.find((r) => r?.urgent !== false && Boolean(r?.urgent || r?.action === 'stop' || r?.action === 'agree_yes')) ?? [...valid].sort((a, b) => (b?.confidence ?? 0) - (a?.confidence ?? 0))[0];
 }
 
 export function extractLegacyJobText(txts = '') {
-  const idx = txts.indexOf('The job: ');
-  if (idx === -1) return txts.slice(0, 200);
-  const tail = txts.slice(idx + 9);
-  const stops = ['\n\nSteps so far', '\nSteps so far', '\n\nWhat can be seen', '\nWhat can be seen'].map((m) => tail.indexOf(m)).filter((p) => p >= 0);
-  return (stops.length ? tail.slice(0, Math.min(...stops)) : tail.split('\n')[0]).trim() || txts.slice(0, 200);
+  for (const line of String(txts ?? '').split('\n')) {
+    const sep = line.indexOf(':');
+    if (sep > 0 && line.slice(0, sep).trim().toLowerCase() === 'the job') {
+      const val = line.slice(sep + 1).trim();
+      if (val) return val;
+    }
+  }
+  return String(txts ?? '').slice(0, 200);
 }
 
 export function hydrateObservation(asObservationFn, raw = {}, screen = null, extra = {}) {
@@ -107,38 +124,35 @@ export function hydrateObservation(asObservationFn, raw = {}, screen = null, ext
 
 function collapseWs(raw = '') {
   let [out, sp] = ['', true];
-  for (const ch of String(raw ?? '')) {
-    if (ch <= ' ') { if (!sp) { out += ' '; sp = true; } } else { out += ch; sp = false; }
-  }
+  for (const ch of String(raw ?? '')) if (ch <= ' ') { if (!sp) { out += ' '; sp = true; } } else { out += ch; sp = false; }
   return out.trim();
 }
 
 function parseAtPoint(said = '') {
-  const idx = said.lastIndexOf(' at '), parts = idx === -1 ? [] : said.slice(idx + 4).split(',');
-  if (parts.length < 2) return null;
-  const [x, y] = [Number(parts[0].trim()), Number(parts[1].trim().split(' ')[0])];
-  return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+  const toks = String(said ?? '').trim().split(' ');
+  for (let i = toks.length - 2; i >= 0; i -= 1) {
+    if (toks[i] !== 'at') continue;
+    const parts = toks.slice(i + 1).join(' ').split(',');
+    if (parts.length < 2) return null;
+    const [x, y] = [Number(parts[0].trim()), Number(parts[1].trim().split(' ')[0])];
+    return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+  }
+  return null;
 }
 
-const firstQuotedText = (s = '') => {
-  const a = s.indexOf('"'), b = a !== -1 ? s.indexOf('"', a + 1) : -1;
-  return a !== -1 && b > a ? s.slice(a + 1, b) : '';
-};
+const firstQuotedText = (s = '') => { const a = s.indexOf('"'), b = a !== -1 ? s.indexOf('"', a + 1) : -1; return a !== -1 && b > a ? s.slice(a + 1, b) : ''; };
 
 function endpointSig(target, toOn, coordSpace, controls) {
   if (toOn !== undefined && toOn !== null && toOn !== '') return `ctrl:${toOn}`;
   if (Array.isArray(target) && target.length >= 2) {
-    const vp = normalizePointToView(target, coordSpace || 'view');
-    const hit = vp ? resolvePointToControl(vp, controls).control?.n : null;
+    const vp = normalizePointToView(target, coordSpace || 'view'), hit = vp ? resolvePointToControl(vp, controls).control?.n : null;
     return hit != null ? `ctrl:${hit}` : vp ? `${Math.round(vp[0])},${Math.round(vp[1])}` : String(target);
   }
   if (typeof target === 'number' && Number.isFinite(target)) return `ctrl:${target}`;
-  if (target !== undefined && target !== null && target !== '') return String(target).trim();
-  return '';
+  return target !== undefined && target !== null && target !== '' ? String(target).trim() : '';
 }
 
-const KEY_ALIAS = { ctrl: 'control', cmd: 'meta', command: 'meta', option: 'alt', esc: 'escape', return: 'enter' };
-const MOD_NAMES = new Set(['alt', 'control', 'meta', 'shift']);
+const [KEY_ALIAS, MOD_NAMES] = [{ ctrl: 'control', cmd: 'meta', command: 'meta', option: 'alt', esc: 'escape', return: 'enter' }, new Set(['alt', 'control', 'meta', 'shift'])];
 function resolvePlanKeyChord(plan) {
   const normKey = (k) => (k === ' ' ? 'Space' : String(k ?? '').trim());
   const raw = Array.isArray(plan?.keys) && plan.keys.length ? plan.keys.map(normKey).filter(Boolean).join('+') : normKey(plan?.key);
@@ -152,8 +166,7 @@ function burstSignatureOf(plan, controls = []) {
   if (!Array.isArray(plan?.burst) || !plan.burst.length) return '';
   const resolveEndpoint = (val, sub) => {
     if (!Array.isArray(val) || val.length < 2) return null;
-    const vp = normalizePointToView(val, sub?.coordSpace || plan?.coordSpace || 'view');
-    const hit = vp ? resolvePointToControl(vp, controls).control?.n : null;
+    const vp = normalizePointToView(val, sub?.coordSpace || plan?.coordSpace || 'view'), hit = vp ? resolvePointToControl(vp, controls).control?.n : null;
     return hit != null ? `ctrl:${hit}` : vp ? [Math.round(vp[0]), Math.round(vp[1])] : val;
   };
   try { return canonicalBurstSignature(plan.burst, { resolveEndpoint }); } catch { return JSON.stringify(plan.burst); }
@@ -193,48 +206,31 @@ export function isPlanFalsified(p, failed = [], controls = [], view = VIEW_BOX) 
   const tid = p.targetId ?? (vp ? resolvePointToControl(vp, controls).control?.n ?? null : null);
   const ctrl = tid != null ? controls.find((c) => c.n === tid) : null;
   return failed.some((f) => {
-    const [said, low] = [String(f?.said ?? ''), String(f?.said ?? '').toLowerCase()];
+    const [said, low] = [String(f?.said ?? ''), String(f?.said ?? '').toLowerCase()], sToks = low.split(' ');
     if (p.op === 'wait' && (low === 'wait' || f?.do === 'wait' || (f?.do === 'scroll' && Math.abs(Number(f?.dy)) < 1)) && outcomeCodeOf(f) === 'NO_CHANGE') return true;
     const fPt = parseAtPoint(said);
     if (p.op === 'click' && vp && fPt && Math.hypot(vp[0] - fPt[0], vp[1] - fPt[1]) <= 16) return true;
-    if (p.op === 'scroll' && low.startsWith(p.dy < 0 ? 'scroll up' : 'scroll down')) return true;
-    if (p.op === 'tell') return low.startsWith('tell ') && bare(p.text) === bare(firstQuotedText(said));
-    if (p.op === 'type' && low.startsWith('type ') && collapseWs(p.text).toLowerCase() === collapseWs(firstQuotedText(said)).toLowerCase() &&
+    if (p.op === 'scroll' && sToks[0] === 'scroll' && sToks[1] === (p.dy < 0 ? 'up' : 'down')) return true;
+    if (p.op === 'tell') return sToks[0] === 'tell' && bare(p.text) === bare(firstQuotedText(said));
+    if (p.op === 'type' && sToks[0] === 'type' && collapseWs(p.text).toLowerCase() === collapseWs(firstQuotedText(said)).toLowerCase() &&
       ((f?.on != null && tid != null && f.on === tid) || !ctrl?.name || bare(said).includes(bare(ctrl.name)))) return true;
     if (p.value !== undefined || p.text) return false;
     if (f?.on != null && tid != null && f.on === tid && (f.do ?? p.op) === p.op) return true;
     const qName = firstQuotedText(said);
-    return Boolean(low.startsWith(`${p.op} `) && ctrl?.name && qName && bare(ctrl.name) === bare(qName) && !fPt);
+    return Boolean(sToks[0] === p.op && ctrl?.name && qName && bare(ctrl.name) === bare(qName) && !fPt);
   });
-}
-
-function hasUnnegatedCjkToken(pageRaw, token, wantRaw) {
-  for (let pos = 0, idx = pageRaw.indexOf(token, 0); idx !== -1; pos = idx + 1, idx = pageRaw.indexOf(token, pos)) {
-    const prev = idx > 0 ? pageRaw[idx - 1] : '';
-    if (!CJK_NEG_CHARS.has(prev) || wantRaw.includes(`${prev}${token}`)) return true;
-  }
-  return false;
 }
 
 function isTellOnPage(text, ctrls) {
   const want = bare(text ?? '');
   if (!want) return false;
   const rawPage = collapseWs(ctrls.map((c) => `${c.full ?? c.name ?? ''} ${c.now ?? ''} ${c.value ?? ''}`).join(' ')).toLowerCase();
-  const page = ` ${bare(rawPage)} `;
-  const toks = want.split(' ').filter(Boolean);
-  const nums = toks.filter((t) => [...t].some((c) => c >= '0' && c <= '9'));
-  if (nums.some((n) => !page.includes(` ${n} `))) return false;
-  if (hasCjkCodepoint(want)) {
-    const rawWant = collapseWs(text).toLowerCase();
-    if (hasUnnegatedCjkToken(rawPage, rawWant, rawWant)) return true;
-    const words = segmentWords(rawWant).filter((w) => w.trim());
-    return words.length > 1 && words.filter((w) => hasUnnegatedCjkToken(rawPage, w, rawWant)).length * 2 > words.length;
-  }
-  if (page.includes(` ${want} `)) {
-    const pToks = page.trim().split(' ').filter(Boolean);
-    const idx = pToks.findIndex((_, i) => toks.every((t, k) => pToks[i + k] === t));
-    if (idx >= 0 && (idx === 0 || !WORD_NEG_TOKENS.has(pToks[idx - 1]) || toks.includes(pToks[idx - 1]))) return true;
-  }
+  const page = ` ${bare(rawPage)} `, toks = want.split(' ').filter(Boolean);
+  if (toks.filter((t) => [...t].some((c) => c >= '0' && c <= '9')).some((n) => !page.includes(` ${n} `))) return false;
+  const rawWant = collapseWs(text).toLowerCase();
+  if (rawWant && rawPage.includes(rawWant)) return true;
+  const segs = segmentWords(rawWant).filter((w) => w.trim());
+  if (segs.length > 1) return segs.filter((w) => rawPage.includes(w)).length * 2 >= segs.length;
   return toks.length > 0 && toks.filter((t) => page.includes(` ${t} `)).length * 2 >= toks.length;
 }
 
@@ -256,10 +252,7 @@ export function rankCouncilPlans(plans = [], ir = {}, ctx = {}) {
   const base = unfalsified.length ? unfalsified : cleanPlans;
   const pool = sigs.size > 1 && base.some((p) => p.op !== 'done') ? base.filter((p) => p.op !== 'done') : base;
   const counts = new Map();
-  for (const p of pool) {
-    const sig = planSignature(p, ctrls);
-    counts.set(sig, (counts.get(sig) ?? 0) + 1);
-  }
+  for (const p of pool) { const sig = planSignature(p, ctrls); counts.set(sig, (counts.get(sig) ?? 0) + 1); }
   let [best, top, bestKey] = [null, -1, ''];
   for (const p of pool) {
     const vp = p.point ? normalizePointToView(p.point, p.coordSpace || 'view', view) : null;
@@ -267,8 +260,7 @@ export function rankCouncilPlans(plans = [], ir = {}, ctx = {}) {
     const onCv = Boolean(vp && ctrls.some((c) => !c.out && (c.kind === 'drawing' || c.kind === 'canvas') && (p.targetId === c.n || (Math.abs(vp[0] - c.x) <= c.w / 2 && Math.abs(vp[1] - c.y) <= c.h / 2))));
     const [isPix, ungroundedTell] = [Boolean(p.pixelGrounder ?? p.capabilities?.pixelGrounder), p.op === 'tell' && !isTellOnPage(p.text, ctrls)];
     const rank = p.needsGrounding ? 0 : (p.value !== undefined || (p.op === 'type' && tid != null) || (!stuck && onCv && isPix)) ? 3 : (p.op === 'wait' || ungroundedTell || (vp && tid == null && ctrls.length && !onCv)) ? 1 : 2;
-    const votes = counts.get(planSignature(p, ctrls)) ?? 1;
-    const [score, key] = [votes * 10 + rank, canonicalPlanKey(p, ctrls)];
+    const [score, key] = [(counts.get(planSignature(p, ctrls)) ?? 1) * 10 + rank, canonicalPlanKey(p, ctrls)];
     if (score > top || (score === top && key > bestKey)) [top, best, bestKey] = [score, p, key];
   }
   return best ? { ...best, allProposals: plans, consensus: sigs.size <= 1 } : null;
@@ -342,9 +334,7 @@ function validateAndMapTargetSpec(rawSpec, transform, activeObsId, plan, extras 
     targetSpec: rawSpec, ...(plan.risk && { risk: String(plan.risk) }), ...(plan.rationale && { why: plan.rationale }),
   });
   if (!Number.isFinite(rawSpec.x) || !Number.isFinite(rawSpec.y)) return fail('non_finite_target_coordinates');
-  if (rawSpec.kind === 'region' && (!Number.isFinite(rawSpec.w) || !Number.isFinite(rawSpec.h) || rawSpec.w <= 0 || rawSpec.h <= 0)) {
-    return fail('invalid_region_bounds');
-  }
+  if (rawSpec.kind === 'region' && (!Number.isFinite(rawSpec.w) || !Number.isFinite(rawSpec.h) || rawSpec.w <= 0 || rawSpec.h <= 0)) return fail('invalid_region_bounds');
   if (activeObsId && (!rawSpec.frameObsId || rawSpec.frameObsId !== activeObsId)) return fail('stale_or_missing_frame_obs_id');
   if (activeObsId && transform && transform.frameObsId !== activeObsId) return fail('stale_or_missing_frame_obs_id');
   if (!transform) {
@@ -393,14 +383,11 @@ export function planToJobStep(plan, obsOrControls = [], opts = {}) {
   const guardUnsupported = (step) => (!isOpSupported(plan.op, obs, opts)
     ? { ...step, do: plan.op, unsupported: true, blockedReason: step.blockedReason || unsupportedOpResult(plan.op) }
     : step);
-  if (plan.op === 'key' || plan.op === 'hotkey') {
-    const key = resolvePlanKeyChord(plan);
-    if (!key) {
-      return guardUnsupported({
-        do: plan.op, blockedReason: 'nothing was done: missing_key', verificationStatus: VERIFICATION_STATUS.REFUSED,
-        ...(plan.risk && { risk: String(plan.risk) }), ...(plan.rationale && { why: plan.rationale }),
-      });
-    }
+  if ((plan.op === 'key' || plan.op === 'hotkey') && !resolvePlanKeyChord(plan)) {
+    return guardUnsupported({
+      do: plan.op, blockedReason: 'nothing was done: missing_key', verificationStatus: VERIFICATION_STATUS.REFUSED,
+      ...(plan.risk && { risk: String(plan.risk) }), ...(plan.rationale && { why: plan.rationale }),
+    });
   }
   const extras = gameplayStepExtras(plan, obsOrControls, opts);
   const transform = opts?.coordinateTransform ?? opts?.coordTransform ?? obs?.coordinateTransform ?? obs?.coordTransform ?? null;
@@ -408,9 +395,7 @@ export function planToJobStep(plan, obsOrControls = [], opts = {}) {
   const rawSpec = plan.targetSpec ?? (transform && plan.targetId == null && Array.isArray(plan.point)
     ? createTargetSpec({ kind: 'point', x: plan.point[0], y: plan.point[1], coordSpace: plan.coordSpace || transform.fromSpace || 'view', frameObsId: activeObsId || transform.frameObsId || '' })
     : null);
-  if (rawSpec && (rawSpec.kind === 'point' || rawSpec.kind === 'region')) {
-    return guardUnsupported(validateAndMapTargetSpec(rawSpec, transform, activeObsId, plan, extras));
-  }
+  if (rawSpec && (rawSpec.kind === 'point' || rawSpec.kind === 'region')) return guardUnsupported(validateAndMapTargetSpec(rawSpec, transform, activeObsId, plan, extras));
   const keepPoint = plan.targetId == null || plan.op === 'zoom' || plan.op === 'key' || plan.op === 'hover' || controls.find((c) => c.n === plan.targetId)?.kind === 'slider';
   const resolvedKey = (plan.op === 'key' || plan.op === 'hotkey') ? resolvePlanKeyChord(plan) : '';
   const step = canonicalizePointStep({

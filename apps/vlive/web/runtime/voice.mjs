@@ -4,7 +4,7 @@
 // Unified voice output for vLive: "Read aloud" (verbatim page words) and "Talk freely" (model commentary gated by the
 // page's own ground-truth record). Reuses runtime/transport.mjs (Questions.complete) with local 0.05ms language detection.
 import { LOST_ACK_MESSAGE, VERIFICATION_STATUS } from '../lib/records.mjs';
-import { containsTokenSequence, detectWritingScripts, normalizeTokens, segmentSentences, wordTokens } from '../lib/text.mjs';
+import { detectWritingScripts, normalizeTokens, segmentSentences, wordTokens } from '../lib/text.mjs';
 import { live } from '../models/index.mjs';
 import { audioPart } from '../models/request.mjs';
 import { BARGE_IN_CONSECUTIVE, BLEED_GUARD_CHUNKS, computeRms, inPieces, isShort, SPEECH_RMS_FLOOR, VoicePlayer } from './voice_player.mjs';
@@ -15,26 +15,17 @@ export { BARGE_IN_CONSECUTIVE, BLEED_GUARD_CHUNKS, computeRms, inPieces, SPEECH_
 const hasUnicodeLetter = (str) => detectWritingScripts(str).size > 0 || [...str].some((ch) => ch.toLowerCase() !== ch.toUpperCase());
 function isSilenceReply(raw) {
   const s = String(raw ?? '');
-  if (!hasUnicodeLetter(s) || wordTokens(s).includes('SILENCE')) return true;
+  if (!hasUnicodeLetter(s) || wordTokens(s).some((w) => w === 'SILENCE')) return true;
   const lastWords = wordTokens(segmentSentences(s).at(-1) ?? s);
   return lastWords.length === 1 && (lastWords[0] === 'Silence' || lastWords[0] === 'silence');
 }
 export const SILENCE = Object.freeze({ test: isSilenceReply });
 
 const [HEAD_START_MS, TIMEOUT_MS, WORKING_MS, MAX_TURNS, MOST_STEPS, MOST_NAMED] = [400, 20_000, 9_000, 8, 8, 3];
-const VERBATIM_PHRASES = [
-  'original', 'word for word', 'verbatim', 'exact words', 'exact text', 'exact wording', 'as it is written',
-  'as it s written', 'wortlich', 'wort fur wort', 'mot a mot', 'mot pour mot', 'palabra por palabra', 'parola per parola',
-];
-const [VERBATIM_CJK, READ_WORDS, READ_CJK, QUESTION_MARKS, MARKUP_CHARS] = [['原文', '原话', '逐字'], new Set(['read', 'aloud']), ['读', '念', '讀', '唸'], new Set(['?', '？', '؟', ';']), new Set(['<', '>', '{', '}'])];
-const wantsVerbatim = (job, s) => Boolean(s?.asItStands || s?.verbatim) || VERBATIM_PHRASES.some((p) => containsTokenSequence(job, p)) || VERBATIM_CJK.some((sub) => String(job ?? '').includes(sub));
-const wantsReadAloud = (job, s) => Boolean(s?.readAloud) || normalizeTokens(job).some((t) => READ_WORDS.has(t)) || containsTokenSequence(job, 'out loud') || READ_CJK.some((ch) => String(job ?? '').includes(ch));
+const MARKUP_CHARS = new Set(['<', '>', '{', '}']);
+const wantsVerbatim = (_job, s) => Boolean(s?.asItStands || s?.verbatim || s?.turnIntent?.verbatim === true);
+const wantsReadAloud = (_job, s) => Boolean(s?.readAloud || s?.turnIntent?.readAloud === true);
 const splitListItems = (body) => String(body ?? '').split('、').flatMap((chunk) => chunk.split(', '));
-function isQuestion(text) {
-  const s = String(text ?? '');
-  for (let i = s.length - 1; i >= 0; i -= 1) if (QUESTION_MARKS.has(s[i])) return true; else if (hasUnicodeLetter(s[i])) return false;
-  return false;
-}
 
 export class Voice {
   #player; #turns = []; #turn = null; #kind = null; #isFirst = true; #told = ''; #rest = null;
@@ -334,9 +325,9 @@ export class Voice {
     const about = voice.toCompareLeft(job, plainSteps(workedSteps(steps)));
     if (this.#compared.about !== about) {
       const text = await this.#askText([{ role: 'system', content: voice.LEFT_CHECK }, { role: 'user', content: about }], 60, signal);
-      const low = text.toLowerCase();
-      const idx = low.indexOf('not done:');
-      const body = idx !== -1 && !normalizeTokens(text.slice(0, idx)).length ? text.slice(idx + 9).trimStart() : text;
+      const col = text.indexOf(':');
+      const headToks = col > 0 ? normalizeTokens(text.slice(0, col)) : [];
+      const body = headToks.length === 2 && headToks[0] === 'not' && headToks[1] === 'done' ? text.slice(col + 1).trimStart() : text;
       const parts = splitListItems(body);
       this.#compared = { about, left: parts.filter((part) => isNamed(part) && !isInSteps(part, workedSteps(steps))).join(', ') };
     }
@@ -354,10 +345,11 @@ export class Voice {
     if (claimIssue) return claimIssue === 'incomplete claim readout' ? formatVoiceFacts({ moment, record, left, stands: voice.STANDS }) : claimIssue;
     if (moment === 'asked' || this.task.guards) return '';
     const setLine = String(says ?? '').split('\n').find((line) => {
-      const i = line.indexOf('Set: ');
-      return i !== -1 && !normalizeTokens(line.slice(0, i)).length;
+      const col = line.indexOf(':');
+      const headToks = col > 0 ? normalizeTokens(line.slice(0, col)) : [];
+      return headToks.length === 1 && headToks[0] === 'set';
     });
-    const values = setLine ? splitListItems(setLine.slice(setLine.indexOf('Set: ') + 5).replaceAll('"', '').replaceAll('“', '').replaceAll('”', '')) : [];
+    const values = setLine ? splitListItems(setLine.slice(setLine.indexOf(':') + 1).trimStart().replaceAll('"', '').replaceAll('“', '').replaceAll('”', '')) : [];
     const others = values.filter((value) => isNamed(value) && !isInSteps(value, workedSteps(record.steps)));
     if (!others.length) return '';
     const raw = await this.#askText([{ role: 'system', content: voice.WHERE_CHECK }, { role: 'user', content: voice.toFindValues(plainSteps(workedSteps(record.steps)), others) }], 80, signal);

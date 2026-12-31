@@ -31,19 +31,52 @@ export function evaluateReadOnlyOrIdempotentPlan(plan, obs = {}) {
   return Object.freeze({ requiresDomMutation: true, status: VERIFICATION_STATUS.UNKNOWN });
 }
 
-export const ROUTE_PRED_KEYS = new Set([
-  'all', 'any', 'not', 'irKind', 'taskIn', 'languageIn', 'hasDrawing', 'hasCanvas', 'hasSelect', 'hasSlider', 'hasTable', 'hasPostForm',
-  'pageCaps', 'turnPhase', 'turnPhaseIn', 'stepState', 'minConsecutiveNoops', 'consecutiveNoopsMin', 'minSteps', 'totalStepsMin',
-  'lastOutcomeCode', 'lastOutcomeIn', 'needsGrounding', 'minControls', 'opIn', 'envKindIn', 'osIn', 'coverageIn',
-  'hasAccessibilityTree', 'canPixelGround', 'requiresMediaIn', 'targetKindIn',
-]);
+const ROUTE_PRED_SCHEMA = {
+  all: 1, any: 1, not: 1, irKind: 1, taskIn: 1, languageIn: 1, hasDrawing: 1, hasCanvas: 1, hasSelect: 1, hasSlider: 1,
+  hasTable: 1, hasPostForm: 1, pageCaps: 1, turnPhase: 1, turnPhaseIn: 1, stepState: 1, minConsecutiveNoops: 1,
+  consecutiveNoopsMin: 1, minSteps: 1, totalStepsMin: 1, lastOutcomeCode: 1, lastOutcomeIn: 1, needsGrounding: 1,
+  minControls: 1, opIn: 1, envKindIn: 1, osIn: 1, coverageIn: 1, hasAccessibilityTree: 1, canPixelGround: 1,
+  requiresMediaIn: 1, targetKindIn: 1,
+};
+export const ROUTE_PRED_KEYS = new Set(Object.keys(ROUTE_PRED_SCHEMA));
+
+export function hasDuplicateDecodedJsonKeys(text) {
+  if (typeof text !== 'string') return false;
+  const stack = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '{') { stack.push(new Set()); continue; }
+    if (ch === '}') { stack.pop(); continue; }
+    if (ch !== '"') continue;
+    const start = i;
+    for (i += 1; i < text.length && text[i] !== '"'; i += 1) if (text[i] === '\\') i += 1;
+    if (i >= text.length) return false;
+    let p = i + 1;
+    while (p < text.length && text[p] <= ' ') p += 1;
+    if (text[p] === ':' && stack.length) {
+      let key = text.slice(start + 1, i);
+      try { key = JSON.parse(text.slice(start, i + 1)); } catch {}
+      if (stack.at(-1).has(key)) return true;
+      stack.at(-1).add(key);
+      i = p;
+    }
+  }
+  return false;
+}
 
 export function parseJsonLoose(raw) {
   const txt = String(raw ?? '').trim(), i = txt.indexOf('{'), j = txt.lastIndexOf('}');
   if (i < 0 || j <= i) return null;
+  const slice = txt.slice(i, j + 1);
+  if (hasDuplicateDecodedJsonKeys(slice)) return null;
   try {
-    const obj = JSON.parse(txt.slice(i, j + 1));
-    return obj?.arguments && typeof obj.arguments === 'object' ? obj.arguments : typeof obj?.arguments === 'string' ? JSON.parse(obj.arguments) : obj;
+    const obj = JSON.parse(slice);
+    if (obj?.arguments && typeof obj.arguments === 'object') return obj.arguments;
+    if (typeof obj?.arguments === 'string') {
+      if (hasDuplicateDecodedJsonKeys(obj.arguments)) return null;
+      return JSON.parse(obj.arguments);
+    }
+    return obj;
   } catch {
     return null;
   }

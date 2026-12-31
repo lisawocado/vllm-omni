@@ -25,32 +25,38 @@ export const isRetryableRealtimeError = (errObj = {}, event = null) =>
     || RETRYABLE_REALTIME_CODES.has(String(errObj?.code ?? event?.error?.code ?? event?.code ?? '').trim().toLowerCase()));
 export function supportsDuplexVideoFrames(capabilities = {}) {
   if (!capabilities || typeof capabilities !== 'object') return false;
-  return capabilities.supports_video_input === true || [...(capabilities.optional_input_modalities ?? []), ...(capabilities.required_input_modalities ?? [])].includes('video');
+  return capabilities.supports_video_input === true || [...(capabilities.optional_input_modalities ?? []), ...(capabilities.required_input_modalities ?? [])].some((m) => m === 'video');
 }
 export function negotiateVisualTransport(capabilities = {}, adapterCaps = null) {
-  const [requiresVideo, hasVideo] = [Boolean(capabilities?.required_input_modalities?.includes?.('video')), supportsDuplexVideoFrames(capabilities)];
+  const [requiresVideo, hasVideo] = [Boolean(capabilities?.required_input_modalities?.some?.((m) => m === 'video')), supportsDuplexVideoFrames(capabilities)];
   const serverOrder = requiresVideo ? (hasVideo ? ['audio_paired_video_frames'] : []) : [...(capabilities?.supports_image_input === true ? ['still_image'] : []), ...(hasVideo ? ['audio_paired_video_frames'] : [])];
   if (!serverOrder.length) return 'none';
   const caps = adapterCaps ?? activeModel()?.capabilities ?? null;
   if (Array.isArray(caps?.visualTransports) && caps.visualTransports.length) return serverOrder.find((t) => caps.visualTransports.includes(t)) ?? 'none';
-  const adapterHasVideo = Boolean(caps?.mediaIn?.includes?.('video'));
+  const adapterHasVideo = Boolean(caps?.mediaIn?.some?.((m) => m === 'video'));
   return requiresVideo && !adapterHasVideo ? 'none' : (serverOrder.includes('still_image') && !adapterHasVideo ? 'still_image' : serverOrder[0]);
 }
 export const stripDataUrlPrefix = (raw = '') => { const str = String(raw ?? '').trim(), comma = str.startsWith('data:') ? str.indexOf(',') : -1; return comma >= 0 ? str.slice(comma + 1) : str; };
 export function createDuplexResponseGuard({ maxCancelled = 256 } = {}) {
   const cap = Math.max(1, Number(maxCancelled) || 256);
   const [cancelled, plans, seenCalls, controllers, callNames] = [new Set(), new Map(), new Set(), new Map(), new Map()];
-  let [activeId, sawTagged, untaggedOpen, epoch, untaggedCtrl] = ['', false, false, 0, new AbortController()];
+  let [activeId, lastId, sawTagged, untaggedOpen, epoch, untaggedCtrl] = ['', '', false, false, 0, new AbortController()];
   const evict = (col, has) => { if (col.size >= cap && !has) col.delete(col.keys().next().value); };
+  const markCancelled = (k) => { if (k) { evict(cancelled, cancelled.has(k)); cancelled.add(k); } };
   const abortId = (id) => { const ctrl = controllers.get(id); if (ctrl) { ctrl.abort(); controllers.delete(id); } };
   function tombstone(rawId = undefined) {
     const [abortAll, id] = [rawId === undefined, String((rawId === undefined ? activeId : rawId) ?? '')];
     epoch += 1;
-    if (abortAll) { for (const c of controllers.values()) c.abort(); controllers.clear(); untaggedCtrl.abort(); untaggedCtrl = new AbortController(); }
-    else if (id) abortId(id);
-    else { untaggedCtrl.abort(); untaggedCtrl = new AbortController(); }
-    if (id) { evict(cancelled, cancelled.has(id)); cancelled.add(id); }
-    if (!id || id === activeId || abortAll) [activeId, untaggedOpen] = ['', false];
+    if (abortAll) {
+      for (const c of controllers.values()) c.abort();
+      for (const k of new Set([activeId, lastId, ...plans.keys(), ...controllers.keys()])) markCancelled(k);
+      controllers.clear(); plans.clear(); untaggedCtrl.abort(); untaggedCtrl = new AbortController();
+      [activeId, lastId, untaggedOpen] = ['', '', false];
+      return;
+    }
+    if (id) { abortId(id); plans.delete(id); markCancelled(id); } else { untaggedCtrl.abort(); untaggedCtrl = new AbortController(); }
+    if (!id || id === activeId) [activeId, untaggedOpen] = ['', false];
+    if (id && id === lastId) lastId = '';
   }
   return {
     get activeResponseId() { return activeId; },
@@ -67,24 +73,19 @@ export function createDuplexResponseGuard({ maxCancelled = 256 } = {}) {
     },
     noteCall(callId = '', name = '') { const [k, n] = [String(callId ?? ''), String(name ?? '')]; if (k && n) { evict(callNames, callNames.has(k)); callNames.set(k, n); } },
     toolName: (callId = '') => callNames.get(String(callId ?? '')) ?? '',
-    markCall(callId = '') {
-      const key = String(callId ?? '');
-      if (key && seenCalls.has(key)) return false;
-      if (key) { evict(seenCalls, false); seenCalls.add(key); }
-      return true;
-    },
+    markCall(callId = '') { const key = String(callId ?? ''); if (key && seenCalls.has(key)) return false; if (key) { evict(seenCalls, false); seenCalls.add(key); } return true; },
     adoptIfUninitialized(rawId = '') {
       const nextId = typeof rawId === 'string' ? rawId : '';
       if (nextId && !sawTagged && !plans.size && !cancelled.has(nextId)) {
-        [activeId, sawTagged] = [nextId, true];
+        [activeId, lastId, sawTagged] = [nextId, nextId, true];
         if (!controllers.has(nextId)) { evict(controllers, false); controllers.set(nextId, new AbortController()); }
       }
     },
     openResponse(rawId = '', planId = true) {
       const nextId = typeof rawId === 'string' ? rawId : '';
       [sawTagged, untaggedOpen] = [sawTagged || Boolean(nextId), !nextId];
-      if (activeId && nextId && nextId !== activeId) tombstone(activeId);
-      activeId = nextId;
+      for (const prev of new Set([activeId, lastId])) if (prev && nextId && nextId !== prev) tombstone(prev);
+      [activeId, lastId] = [nextId, nextId];
       if (nextId) { evict(plans, plans.has(nextId)); plans.set(nextId, planId); abortId(nextId); evict(controllers, false); controllers.set(nextId, new AbortController()); }
       else untaggedCtrl = new AbortController();
       return nextId;
@@ -98,12 +99,12 @@ export function createDuplexResponseGuard({ maxCancelled = 256 } = {}) {
       if (isAborted) tombstone(did || priorActive); else if (did && did === priorActive) activeId = '';
       return { status, isAborted, responseId: did, priorActive, matchesActive: !(did && priorActive && did !== priorActive), knownPlan };
     },
-    isStale: (rawId = '') => { const id = String(rawId ?? ''); return !id ? (sawTagged && !untaggedOpen) : (cancelled.has(id) || (activeId ? id !== activeId : plans.size > 0 && !plans.has(id))); },
+    isStale: (rawId = '') => { const id = String(rawId ?? ''); return !id ? (sawTagged && !untaggedOpen) : (cancelled.has(id) || (sawTagged && (activeId ? id !== activeId : !(lastId && id === lastId)))); },
     reset() {
       for (const c of controllers.values()) c.abort();
       [cancelled, plans, seenCalls, controllers, callNames].forEach((c) => c.clear());
       untaggedCtrl.abort();
-      [activeId, sawTagged, untaggedOpen, epoch, untaggedCtrl] = ['', false, false, epoch + 1, new AbortController()];
+      [activeId, lastId, sawTagged, untaggedOpen, epoch, untaggedCtrl] = ['', '', false, false, epoch + 1, new AbortController()];
     },
   };
 }
