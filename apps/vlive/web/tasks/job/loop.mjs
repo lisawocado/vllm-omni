@@ -52,7 +52,7 @@ export class Agent extends Listening {
   get sessionHistory() { return this.#sessionHistory; }
   get lastVerification() { return this.#job?.verification ?? null; }
   get asking() { return Boolean(this.#job?.asks); }
-  resetEpisodicGraph() { this.#episodicGraph.reset(); }
+  resetEpisodicGraph() { this.#episodicGraph.reset(); } setCapabilities(c, a) { this.capabilities = c; super.setCapabilities(c, a); }
   stop() {
     this.#prefetched = null; this.#frameStore.clear();
     if (this.#job?.gameplay) void this.#job.gameplay.stop(() => this.screen?.releaseHeldInputs?.());
@@ -140,7 +140,7 @@ export class Agent extends Listening {
     bindAgentPlanSource(this, () => this.#job);
     const screen = controlsOverride ? new Proxy(this.screen, { get: (t, k) => (k === 'controls' ? controlsOverride : typeof t[k] === 'function' ? t[k].bind(t) : t[k]), set: (t, k, v) => ((t[k] = v), true) }) : this.screen;
     return {
-      screen, task: this.task, fixes: this.task.fixes, hasChat: this.#canChat(), episodicGraph: this.#episodicGraph, executionGraph: this.#job?.executionGraph ?? null,
+      screen, task: this.task, fixes: this.task.fixes, hasChat: this.#canChat(), capabilities: this.capabilities, listenerCapabilities: this.listenerCapabilities, episodicGraph: this.#episodicGraph, executionGraph: this.#job?.executionGraph ?? null,
       sessionHistory: this.#sessionHistory, note: (kind, fields) => this.note(kind, fields), put: (parts, signal) => this.#put(parts, signal),
       inWriting: (job) => this.#inWriting(job), asSeen, namesOn, clearSaid: () => (this.#said = null),
       work: (job, signal, opts) => this.#lease(job, signal, opts), start: (job, signal, words) => this.#start(job, signal, words),

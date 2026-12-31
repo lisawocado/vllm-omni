@@ -200,9 +200,22 @@ test('ExecutionGraph-backed ledger, 35/35 active memory, lifetime ordinal evicti
   const prompts = [];
   let qSteps = [];
   const hScreen = { controls: pairCtrls, cells: [], heard() {}, look: async () => hScreen.controls, shown: () => 'data:image/png;base64,AAAA', take: async () => ({ result: 'the page changed' }) };
+  let isPriorRecallTurn = false;
   const hAgent = new Agent({
-    screen: hScreen, task: { ...job, fixes: { ...job.fixes, relational: true, sure: false, talk: false } },
-    recorded: () => [], send() {}, note() {}, end() {}, ask: async (p) => { prompts.push(p); return JSON.stringify(qSteps.shift() ?? { do: 'done' }); },
+    screen: hScreen, task: { ...job, fixes: { ...job.fixes, relational: true, universalIntent: true, sure: false, talk: false } },
+    recorded: () => [], send() {}, note() {}, end() {},
+    ask: async (p) => {
+      if (p?.response_format?.json_schema?.name === 'turn_intent') {
+        return JSON.stringify({
+          turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
+          authorized_delete: false, references_prior_turn: isPriorRecallTurn, goal_kind: 'filter_or_view',
+          requirements: [], requested_quantity: 1, uncertain: false,
+          references: isPriorRecallTurn ? [{ refId: 'r_prev', kind: 'job', scope: 'session_history', relation: 'previous', ordinal: -2 }] : [],
+        });
+      }
+      prompts.push(p);
+      return JSON.stringify(qSteps.shift() ?? { do: 'done' });
+    },
   });
   for (const [name, tag] of [['Ana', 'A'], ['Ben', 'B']]) {
     qSteps = [{ do: 'click', on: tag }, { do: 'done' }];
@@ -211,6 +224,7 @@ test('ExecutionGraph-backed ledger, 35/35 active memory, lifetime ordinal evicti
   hScreen.controls = [{ ...pairCtrls[0], id: 990, n: 9, tag: 'I', name: 'Home' }];
   prompts.length = 0;
   qSteps = [{ do: 'done' }];
+  isPriorRecallTurn = true;
   await hAgent.typed('Actually, go back to the one before that');
   const promptDump = JSON.stringify(prompts);
   assert.equal(promptDump.includes('I (button \\"Home\\")'), false, 'must never project coordinate-matched Home as previous session target');

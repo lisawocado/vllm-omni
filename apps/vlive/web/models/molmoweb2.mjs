@@ -3,8 +3,9 @@
 
 // Authentic allenai/molmoweb2_9B (allenai/molmoweb 9c1b1c0) & Molmo <point/> mimicry adapter (zero RegExp).
 // Supports typed `<select>` dropdown option selection (`control.options` / `OutcomeIR.options`), `MODIFIER_SELECT_ALL`, and range slider hints.
+import { parseTurnIntent } from '../lib/intent_cues.mjs';
 import { isSensitiveControl } from '../lib/observation_store.mjs';
-import { turnIntentToIntentIR } from './fast_asr.mjs';
+import { inferLanguageFromScripts } from '../lib/text.mjs';
 import {
   asIntent, asPlan, asSpeech, cleanSpokenJobLine, decodeVerifierText, hasDuplicateDecodedJsonKeys,
   isConfirmedIntentSafe, isConfirmPhase, isExtraOpAdvertised, matchDropdownOption, normalizePointToView,
@@ -20,6 +21,14 @@ import {
 const [CLICK_ACTS, MOVE_ACTS] = [new Set(['click', 'left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'tap']), new Set(['mouse_move', 'move', 'hover', 'cursor_move'])];
 const TYPABLE_KINDS = new Set(['text field', 'number field', 'date field', 'time field', 'search field', 'field', 'dropdown', 'list', 'slider']);
 const QUESTION_PUNCT = ['?', '？', '؟', '¿', ';', '՞'];
+const ACT_TO_INTENT = { stop: 'stop', confirm_no: 'agree_no', confirm_yes: 'agree_yes', modify: 'change', aside: 'aside', task: 'new' };
+function turnIntentToIntentIR(tiRaw, transcript = '', language = '') {
+  const [lang, ti] = [language || inferLanguageFromScripts(transcript, 'en'), parseTurnIntent(tiRaw, { strict: false, rejectBadConfirm: true })];
+  if (!ti) return { irKind: 'intent', action: (tiRaw?.turn_act === 'confirm_yes' || String(tiRaw ?? '').includes('confirm_yes')) ? 'agree_no' : 'unclear', transcript, inEnglish: transcript, language: lang, urgent: false, confidence: 0, uncertain: true, turnIntent: null };
+  const [act, defer] = [ACT_TO_INTENT[ti.turn_act] || 'new', ti.uncertain === true];
+  const conf = defer && ti.turn_act !== 'aside' ? 0.65 : ti.turn_act === 'stop' ? 0.99 : (ti.turn_act === 'confirm_yes' || ti.turn_act === 'confirm_no') ? 0.98 : ti.turn_act === 'aside' ? 0.92 : 0.9;
+  return { irKind: 'intent', action: act, transcript, inEnglish: transcript, language: lang, urgent: !defer && (ti.turn_act === 'stop' || ti.turn_act === 'confirm_no'), confidence: conf, ...(defer && { uncertain: true }), turnIntent: ti };
+}
 const KEYS = { enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight', home: 'Home', end: 'End', pageup: 'PageUp', page_up: 'PageUp', pgup: 'PageUp', pagedown: 'PageDown', page_down: 'PageDown', pgdn: 'PageDown', space: 'Space', ' ': 'Space' };
 
 function collapseSpaces(raw) {

@@ -145,7 +145,8 @@ function createFormHarness({ asksOnSend = true, noopSend = false, initialVolume 
         const fnIdx = scripted.findIndex((x) => typeof x === 'function');
         if (fnIdx >= 0) return scripted.splice(fnIdx, 1)[0](parts);
       }
-      const next = scripted.shift();
+      const strIdx = fixes.universalIntent ? scripted.findIndex((x) => typeof x !== 'function') : 0;
+      const next = strIdx >= 0 ? scripted.splice(strIdx, 1)[0] : scripted.shift();
       return typeof next === 'function' ? next(parts) : (next ?? 'Done.\n{"do":"done"}');
     },
   });

@@ -81,11 +81,20 @@ test('Zero-regex TURN_INTENT_SCHEMA classifier maps stop, modify, confirm_yes/no
   assert.equal(stopIr.language, 'zh');
 
   const yesIr = classifyFastUtterance(
-    JSON.stringify({ turn_act: 'confirm_yes', expects_answer: false, authorized_commit: true, withholds_commit: false, authorized_delete: true, references_prior_turn: false, goal_kind: 'commit_action' }),
+    JSON.stringify({
+      turn_act: 'confirm_yes', expects_answer: false, authorized_commit: 'submit_or_pay',
+      withholds_commit: false, authorized_delete: true, references_prior_turn: false,
+      goal_kind: 'commit_action', requirements: [], requested_quantity: 1, uncertain: false,
+    }),
     { transcript: '是的 确认' },
   );
   assert.equal(yesIr.action, 'agree_yes');
   assert.equal(yesIr.urgent, false, 'confirm_yes must keep urgent=false so onUrgentStop does not self-abort confirmation');
+  const incompleteYesIr = classifyFastUtterance(
+    JSON.stringify({ turn_act: 'confirm_yes', expects_answer: false, authorized_commit: true, withholds_commit: false, authorized_delete: true, references_prior_turn: false, goal_kind: 'commit_action' }),
+    { transcript: '是的 确认' },
+  );
+  assert.equal(incompleteYesIr.action, 'agree_no', 'incomplete pre-v2.4 confirm_yes must fail closed to agree_no');
 
   const noIr = classifyFastUtterance('No, leave it.', {
     awaitingConfirm: true,

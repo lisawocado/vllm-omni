@@ -608,7 +608,8 @@ test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader e
   assert.equal(normalizeCodeSwitchedWritten('字幕开CC，导出PDF', 'Turn on CC and export PDF'), '字幕开CC，导出PDF');
   assert.equal(normalizeCodeSwitchedWritten('帮我把那个 blue slippers remove 掉', 'Remove the blue slippers'), 'Remove the blue slippers');
   assert.ok(buildControlRiskRequest({ kind: 'button', name: '1 成人' }, '远山机票').after[0].text.includes('"1 成人"'));
-  assert.equal(structuralControlRisk({ kind: 'button', name: '回收站', inNav: true }), 'safe_ui', 'HTML5 <nav> landmark buttons without asks=true resolve to safe_ui structurally');
+  assert.equal(structuralControlRisk({ kind: 'link', name: '回收站', inNav: true, href: '/trash' }), 'safe_ui', 'HTML5 <nav> same-site links with href resolve to safe_ui structurally');
+  assert.equal(structuralControlRisk({ kind: 'button', name: '回收站', inNav: true }), null, 'Opaque <nav> buttons without href defer to model ControlRisk uniformly across languages');
   assert.equal(structuralControlRisk({ kind: 'button', name: 'Sign out', inNav: true, asks: true }), null, 'asks=true button inside <nav> must NOT fast-path to safe_ui');
   assert.equal(structuralControlRisk({ kind: 'button', name: '退出登录', inNav: true, asks: true }), null, 'asks=true button inside <nav> must NOT fast-path to safe_ui');
   assert.ok(buildControlRiskRequest({ kind: 'button', name: '清空回收站', hasClosedDialog: true }, '文件').after[0].text.includes('in_dialog=false, page_has_closed_dialog=true'));
