@@ -257,14 +257,14 @@ export class Session {
     if (epochRevoked || this.screen?.coverage === 'access_denied' || parts?.ir?.coverage === 'access_denied') {
       return parts?.directPlan ? { do: 'wait', blockedReason: 'nothing was done: coverage_access_denied' } : '{"do":"wait"}';
     }
-    const runAdapter = !worker ? modelRegistry.resolveAdapterForModel?.(this.run?.model) : null;
-    const adapterId = worker?.adapter || (runAdapter && runAdapter.id !== activeModel()?.id ? runAdapter.id : '');
+    const effWorker = !worker && this.#questions?.chatUnsupported && this.#worker?.questions ? this.#worker : worker;
+    const runAdapter = modelRegistry.resolveAdapterForModel?.(effWorker ? effWorker.model : this.run?.model);
+    const adapterId = effWorker?.adapter || (runAdapter && runAdapter.id !== activeModel()?.id ? runAdapter.id : '');
     const build = (adapterId && modelRegistry.modelFor?.(adapterId)?.question) || question;
-    const target = !worker && this.#questions?.chatUnsupported && this.#worker?.questions ? this.#worker.questions : (worker ? worker.questions : this.#questions);
-    const model = target === this.#worker?.questions ? this.#worker.model : (worker ? worker.model : this.run.model);
+    const [target, model] = effWorker ? [effWorker.questions, effWorker.model] : [this.#questions, this.run.model];
     const body = build(model, parts, parts.silent ? [] : (parts.sound ?? this.#recording.said), SAMPLE_RATE);
     const text = await target.ask(body, signal, parts.patience ?? LIST_TIMEOUT_MS).catch((error) => {
-      if (!worker && target === this.#questions && this.#worker?.questions && (error?.status === 404 || error?.status === 405 || String(error?.message ?? '').includes('404') || String(error?.message ?? '').includes('405') || String(error?.message ?? '').includes('chat_completions_unsupported'))) { this.#questions.chatUnsupported = true; return this.#askList(parts, signal, this.#worker); }
+      if (!effWorker && target === this.#questions && this.#worker?.questions && (error?.status === 404 || error?.status === 405 || String(error?.message ?? '').includes('404') || String(error?.message ?? '').includes('405') || String(error?.message ?? '').includes('chat_completions_unsupported'))) { this.#questions.chatUnsupported = true; return this.#askList(parts, signal, this.#worker); }
       if (error.unreachedOrigin) this.end(`The server takes no questions from this page. Start it with ${location.origin} in --allowed-origins.`);
       throw error;
     });

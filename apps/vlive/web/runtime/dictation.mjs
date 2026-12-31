@@ -10,6 +10,8 @@ const QUOTE_SPANS = [['"', '"'], ['“', '”'], ['„', '“'], ['„', '”'],
 const CLAUSE_PUNCT = new Set(['.', ',', ';', ':', '!', '?', '。', '，', '、', '；', '：', '！', '？', '…']);
 const COMMA_PUNCT = new Set([',', '，', '、']);
 const VALID_COMMANDS = new Set(['start_dictation', 'stop_dictation', 'undo', 'newline', 'paragraph', 'literal']);
+const PHRASE_COMMANDS = new Set(['stop_dictation', 'undo', 'newline', 'paragraph']);
+const LANG_DISPLAY = new Intl.DisplayNames(['en'], { type: 'language' });
 
 function findQuotedEnd(src, idx) {
   for (const [open, close] of QUOTE_SPANS) {
@@ -44,23 +46,10 @@ function parseStructuredEnvelope(raw) {
   }
 }
 
-function matchStopPrefix(toks) {
-  if (!toks.length) return '';
-  if ((toks[0] === 'stop' || toks[0] === 'end') && toks[1] === 'dictation') {
-    if (toks.length === 2 || toks[2] === 'and' || toks[2] === 'then') return `${toks[0]} dictation`;
-  }
-  return '';
+function wireCommandOf(toks) {
+  const wire = toks.join('_');
+  return VALID_COMMANDS.has(wire) && wire !== 'literal' ? wire : '';
 }
-
-function isStartTokens(toks) {
-  if (!toks.length) return false;
-  if ((toks[0] === 'start' || toks[0] === 'begin') && toks[1] === 'dictation' && toks.length === 2) return true;
-  if ((toks[0] === 'start' || toks[0] === 'begin') && toks[1] === 'the' && toks[2] === 'dictation' && toks.length === 3) return true;
-  return toks.length === 2 && toks[0] === 'dictation' && toks[1] === 'on';
-}
-
-const isStopAloneTokens = (toks) =>
-  toks.length > 0 && (toks.every((t) => t === 'stop') || (toks.length === 1 && toks[0] === 'dictation'));
 
 export const createDictationCommandClassifier = (classifyFn) => async (segment, signal) => {
   if (typeof classifyFn !== 'function' || hasQuotedPhrase(segment)) return { command: 'literal', uncertain: false };
@@ -80,25 +69,19 @@ export const createDictationCommandClassifier = (classifyFn) => async (segment, 
     : null;
 };
 
-export function classifyDictationCommand(segment, { alone = false, structured = null } = {}) {
+export function classifyDictationCommand(segment, { alone: _alone = false, structured = null } = {}) {
   if (hasQuotedPhrase(segment)) return { command: 'literal', phrase: '', matchedStop: '' };
   const env = structured && typeof structured === 'object' ? structured : parseStructuredEnvelope(segment);
   if (env && VALID_COMMANDS.has(env.command)) {
     const toks = normalizeTokens(env === structured ? segment : (env.text ?? ''));
     const phrase = toks.join(' ');
     if (env.uncertain === true && env.command !== 'stop_dictation') return { command: 'literal', phrase, matchedStop: '' };
-    return { command: env.command, phrase, matchedStop: env.command === 'stop_dictation' ? (matchStopPrefix(toks) || phrase) : '' };
+    return { command: env.command, phrase, matchedStop: env.command === 'stop_dictation' ? phrase : '' };
   }
   const toks = normalizeTokens(segment), phrase = toks.join(' ');
   if (!phrase) return { command: 'empty', phrase: '', matchedStop: '' };
-  if (alone && isStopAloneTokens(toks)) return { command: 'stop_dictation', phrase, matchedStop: phrase };
-  const matchedStop = matchStopPrefix(toks);
-  if (matchedStop) return { command: 'stop_dictation', phrase, matchedStop };
-  if (phrase === 'newline' || (toks.length === 2 && toks[0] === 'new' && toks[1] === 'line')) return { command: 'newline', phrase, matchedStop: '' };
-  if (toks.length === 2 && toks[0] === 'new' && toks[1] === 'paragraph') return { command: 'paragraph', phrase, matchedStop: '' };
-  if ((toks.length === 1 && toks[0] === 'undo') || (toks.length === 2 && (toks[0] === 'undo' || toks[0] === 'scratch') && toks[1] === 'that')) {
-    return { command: 'undo', phrase, matchedStop: '' };
-  }
+  const wire = wireCommandOf(toks);
+  if (wire) return { command: wire, phrase, matchedStop: wire === 'stop_dictation' ? phrase : '' };
   return { command: 'literal', phrase, matchedStop: '' };
 }
 
@@ -115,25 +98,25 @@ function partsOf(rawText) {
 
 const trimTrailingSpaces = (str) => { let end = str.length; while (end > 0 && str[end - 1] === ' ') end -= 1; return str.slice(0, end); };
 
-export function dictatedIn(text, structured = null) {
+function runDictatedIn(text, wholeEnv = null, partEnvs = null, fromClassifier = false) {
   let [words, courtesy, unsays] = ['', '', 0];
-  const wholeDecision = classifyDictationCommand(text, { alone: true, structured });
-  if (wholeDecision.command === 'stop_dictation' && !structured && !hasQuotedPhrase(text) && isStopAloneTokens(normalizeTokens(text))) {
-    return { words, unsays, isOver: true, rest: '' };
-  }
-  if (structured && typeof structured === 'object' && !hasQuotedPhrase(text)) {
-    if (wholeDecision.command === 'stop_dictation') return { words, unsays, isOver: true, rest: String(structured.rest ?? '') };
+  if (wholeEnv && typeof wholeEnv === 'object' && !hasQuotedPhrase(text)) {
+    const wholeDecision = classifyDictationCommand(text, { alone: true, structured: wholeEnv });
+    if (wholeDecision.command === 'stop_dictation') return { words: trimTrailingSpaces(String(wholeEnv.words ?? '')), unsays, isOver: true, rest: String(wholeEnv.rest ?? '') };
     if (wholeDecision.command === 'undo') return { words: '', unsays: 1, isOver: false, rest: '' };
     if (wholeDecision.command === 'newline') return { words: '\n', unsays: 0, isOver: false, rest: '' };
     if (wholeDecision.command === 'paragraph') return { words: '\n\n', unsays: 0, isOver: false, rest: '' };
-    if (wholeDecision.command === 'literal') return { words: trimTrailingSpaces(String(structured.text ?? text ?? '')), unsays: 0, isOver: false, rest: '' };
+    if (wholeDecision.command === 'literal' && (!fromClassifier || wholeEnv.text !== undefined)) {
+      return { words: trimTrailingSpaces(String(wholeEnv.text ?? text ?? '')), unsays: 0, isOver: false, rest: '' };
+    }
   }
   const parts = partsOf(text);
   let isText = true;
   for (const [at, part] of parts.entries()) {
-    const { command, phrase, matchedStop } = classifyDictationCommand(part);
+    const pEnv = partEnvs?.[at] ?? null;
+    const { command, phrase, matchedStop } = classifyDictationCommand(part, { structured: pEnv });
     if (command === 'stop_dictation') {
-      const rest = parts.slice(matchedStop === phrase ? at + 1 : at).join('');
+      const rest = pEnv?.rest !== undefined ? String(pEnv.rest) : parts.slice(matchedStop === phrase ? at + 1 : at).join('');
       return { words: words.trimEnd(), unsays, isOver: true, rest: phraseOf(rest) && rest.trim() };
     }
     if (command === 'empty') {
@@ -151,7 +134,20 @@ export function dictatedIn(text, structured = null) {
   return { words: trimTrailingSpaces(words + courtesy), unsays, isOver: false, rest: '' };
 }
 
-const isPhrase = (text) => ['stop_dictation', 'undo', 'newline', 'paragraph'].includes(classifyDictationCommand(text).command);
+export function dictatedIn(text, structured = null, signal = undefined) {
+  if (typeof structured !== 'function') return runDictatedIn(text, structured);
+  const parts = partsOf(text);
+  const whole = hasQuotedPhrase(text) ? null : structured(text, signal);
+  const finish = (wEnv) => {
+    if (wEnv && PHRASE_COMMANDS.has(wEnv.command)) return runDictatedIn(text, wEnv, null, true);
+    if (parts.length <= 1) return runDictatedIn(text, wEnv, parts.length === 1 ? [wEnv] : null, true);
+    const mapped = parts.map((p) => (hasQuotedPhrase(p) || wireCommandOf(normalizeTokens(p)) ? null : structured(p, signal)));
+    return mapped.some((m) => m && typeof m.then === 'function')
+      ? Promise.all(mapped).then((pEnvs) => runDictatedIn(text, wEnv, pEnvs, true))
+      : runDictatedIn(text, wEnv, mapped, true);
+  };
+  return whole && typeof whole.then === 'function' ? whole.then(finish) : finish(whole);
+}
 
 function firstOf(text) {
   const parts = partsOf(text);
@@ -165,15 +161,33 @@ function isUnspacedScript(sample) {
   return scripts.has('Han') || scripts.has('Hiragana') || scripts.has('Katakana') || scripts.has('Thai');
 }
 
+function isCjkPunctScript(sample) {
+  const scripts = detectWritingScripts(sample);
+  return scripts.has('Han') || scripts.has('Hiragana') || scripts.has('Katakana');
+}
+
 function apart(words) {
   if (!words) return ' ';
   return words[0] === '\n' || isUnspacedScript(words[0]) ? words : ` ${words}`;
 }
 
-function resolveStartLanguage(sample, hint = '') {
-  if (hint) return hint;
+const isPrimarySubtag = (s) => s.length >= 2 && s.length <= 3 && [...s].every((c) => c >= 'a' && c <= 'z');
+function displayLanguageOf(tag) {
+  const primary = String(tag ?? '').trim().replaceAll('_', '-').split('-')[0].toLowerCase();
+  if (!isPrimarySubtag(primary) || primary === 'und') return '';
+  try {
+    const name = LANG_DISPLAY.of(primary);
+    return name && name.toLowerCase() !== primary ? name : '';
+  } catch {
+    return '';
+  }
+}
+
+export function resolveStartLanguage(sample, hint = '') {
+  const rawHint = String(hint ?? '').trim();
+  if (rawHint) return displayLanguageOf(rawHint) || rawHint;
   const code = inferLanguageFromScripts(sample, 'en');
-  return code === 'zh' ? 'Chinese' : 'English';
+  return displayLanguageOf(code) || code;
 }
 
 const [START_CHUNKS, PHRASE_CHUNKS, PAUSE_CHUNKS, QUIET] = [94, 62, 5, 0.08];
@@ -288,10 +302,12 @@ class Dictation {
 
   typed(text) {
     if (!this.#language) return this.#agent.typed(text);
-    const { isOver, rest } = dictatedIn(text);
-    const job = isOver ? rest : text;
-    return this.#next(() => {
-      if (this.#session.signal.aborted) return;
+    return this.#next(async () => {
+      const { signal } = this.#session;
+      if (signal.aborted) return;
+      const { isOver, rest } = await dictatedIn(text, this.#parts.commandOf ?? null, signal);
+      if (signal.aborted) return;
+      const job = isOver ? rest : text;
       this.#end();
       if (job) this.#agent.typed(job);
     });
@@ -308,6 +324,15 @@ class Dictation {
     return this.#turn;
   }
 
+  async #resolveCommand(segment, toks, signal) {
+    if (!phraseOf(segment) || hasQuotedPhrase(segment)) return null;
+    const parsed = parseStructuredEnvelope(segment);
+    if (parsed) return parsed;
+    const wire = wireCommandOf(toks);
+    if (wire) return { command: wire, uncertain: false };
+    return typeof this.#parts.commandOf === 'function' ? this.#parts.commandOf(segment, signal) : null;
+  }
+
   async #hear(sound, isDictated, signal = this.#session.signal) {
     if (signal?.aborted) return undefined;
     if (this.#language) {
@@ -319,14 +344,9 @@ class Dictation {
     const beginning = await this.#written(sound.slice(0, START_CHUNKS), undefined, signal);
     if (signal?.aborted) return undefined;
     const first = firstOf(beginning);
-    let startLang = '';
-    if (!hasQuotedPhrase(first.part)) {
-      const env = parseStructuredEnvelope(first.part)
-        ?? (!isStartTokens(first.toks) && typeof this.#parts.commandOf === 'function' ? await this.#parts.commandOf(first.part, signal) : null);
-      if (signal?.aborted) return undefined;
-      if (env?.command === 'start_dictation' && !env.uncertain) startLang = resolveStartLanguage(beginning, env.language);
-      else if (isStartTokens(first.toks)) startLang = resolveStartLanguage(beginning);
-    }
+    const env = await this.#resolveCommand(first.part, first.toks, signal);
+    if (signal?.aborted) return undefined;
+    const startLang = env?.command === 'start_dictation' && !env.uncertain ? resolveStartLanguage(beginning, env.language) : '';
     if (!startLang) return undefined;
     this.#agent.stop();
     this.#agent = this.#fresh();
@@ -334,12 +354,9 @@ class Dictation {
     const text = sound.length > START_CHUNKS ? await this.#dictated(sound, startLang, signal) : beginning;
     if (signal?.aborted) return undefined;
     const fullFirst = firstOf(text);
-    const envFull = sound.length > START_CHUNKS
-      ? (parseStructuredEnvelope(fullFirst.part)
-        ?? (!isStartTokens(fullFirst.toks) && typeof this.#parts.commandOf === 'function' ? await this.#parts.commandOf(fullFirst.part, signal) : null))
-      : { command: 'start_dictation', uncertain: false };
+    const envFull = sound.length > START_CHUNKS ? await this.#resolveCommand(fullFirst.part, fullFirst.toks, signal) : env;
     if (signal?.aborted) return undefined;
-    const started = (envFull?.command === 'start_dictation' && !envFull.uncertain) || isStartTokens(fullFirst.toks);
+    const started = envFull?.command === 'start_dictation' && !envFull.uncertain;
     const words = started ? fullFirst.rest : text;
     if (words || !text) return this.#type(words, signal);
     if (signal?.aborted) return undefined;
@@ -353,17 +370,25 @@ class Dictation {
     const alone = pieces.map((piece) => (isShortPiece(piece) ? this.#written(piece, language, signal) : ''));
     const [text, ...heard] = await Promise.all([whole, ...alone]);
     if (signal?.aborted) return '';
-    const isMissing = (words) => isPhrase(words) && !holds(plain(text), phraseOf(words));
-    if (!heard.some(isMissing)) return text;
+    const flags = await Promise.all(
+      heard.map(async (words) => {
+        const env = await this.#resolveCommand(words, normalizeTokens(words), signal);
+        return PHRASE_COMMANDS.has(classifyDictationCommand(words, { structured: env }).command);
+      }),
+    );
+    if (signal?.aborted) return '';
+    const inWhole = (words) => (isUnspacedScript(words) ? plain(text).includes(phraseOf(words)) : holds(plain(text), phraseOf(words)));
+    if (!heard.some((words, at) => flags[at] && !inWhole(words))) return text;
     const parts = [[]];
     for (const [at, piece] of pieces.entries()) {
-      if (isPhrase(heard[at])) parts.push(heard[at], []);
+      if (flags[at]) parts.push(heard[at], []);
       else parts.at(-1).push(...piece);
     }
     const said = parts.filter(({ length }) => length);
     const texts = await Promise.all(said.map((part) => (Array.isArray(part) ? this.#written(part, language, signal) : part)));
     if (signal?.aborted || texts.includes('')) return '';
-    const [end, space] = language === 'Chinese' || isUnspacedScript(texts[0] ?? '') ? ['。', ''] : ['.', ' '];
+    const cjkEnd = language === displayLanguageOf('zh') || language === displayLanguageOf('ja') || isCjkPunctScript(texts[0] ?? '');
+    const [end, space] = cjkEnd ? ['。', ''] : ['.', ' '];
     return texts.map((words) => (CLAUSE_PUNCT.has(words.trimEnd().at(-1) ?? '') ? words : words + end)).join(space);
   }
 
@@ -384,9 +409,9 @@ class Dictation {
 
   async #type(text, signal = this.#session.signal) {
     if (signal?.aborted || !this.#language) return undefined;
-    const { screen, note, commandOf } = this.#parts, structured = typeof commandOf === 'function' ? await commandOf(text, signal) : null;
+    const { screen, note, commandOf } = this.#parts;
+    const { words, unsays, isOver, rest } = await dictatedIn(text, commandOf ?? null, signal);
     if (signal?.aborted || !this.#language) return undefined;
-    const { words, unsays, isOver, rest } = dictatedIn(text, structured);
     const steps = Array(unsays).fill(['take back the last words', () => screen.unsay()]);
     if (words) steps.push([words.trim() ? `write “${words.trim()}”` : 'begin a new line', () => screen.dictate(apart(words))]);
     let place = text ? null : { refused: 'the last sentence did not get through. Please say it again' };

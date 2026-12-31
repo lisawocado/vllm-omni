@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 
 import { computer } from '../../apps/vlive/web/tasks/computer/task.mjs';
-import { classifyDictationCommand, dictatedIn, piecesOf, withDictation } from '../../apps/vlive/web/runtime/dictation.mjs';
+import { normalizeTokens } from '../../apps/vlive/web/lib/text.mjs';
+import { classifyDictationCommand, dictatedIn, piecesOf, resolveStartLanguage, withDictation } from '../../apps/vlive/web/runtime/dictation.mjs';
 import * as jobLoop from '../../apps/vlive/web/tasks/job/loop.mjs';
 import { Computer } from '../../apps/vlive/web/tasks/computer/world.mjs';
 
@@ -27,16 +28,27 @@ const VALID_BEGINS_SUFFIXES = [
   '这段音频的原始内容是："',
   '这段音频的原始内容是：“',
 ];
-const mockDictationCommandOf = async (segment) => {
+const syncMockCommandOf = (segment) => {
   const s = String(segment ?? '').trim();
-  if (s === '开始听写' || s === '开始听写。' || s === 'Start the dictation, please.') return { command: 'start_dictation', uncertain: false };
-  if (s.includes('停止听写')) {
-    const idx = s.indexOf('停止听写');
-    const pre = s.slice(0, idx).trim();
-    return pre ? null : { command: 'stop_dictation', uncertain: false };
+  const phrase = normalizeTokens(s).join(' ');
+  if (['开始听写', '开始听写。', '音声入力を開始。', '받아쓰기 시작.'].includes(s) || ['start dictation', 'start the dictation', 'start the dictation please'].includes(phrase)) {
+    return { command: 'start_dictation', uncertain: false };
+  }
+  if (['停止听写', '停止听写。', '停。', '音声入力を停止', '받아쓰기 중지'].includes(s) || ['stop', 'stop please', 'stop stop', 'stop dictation', 'end dictation', 'dictation', 'bitte diktat beenden', 'arretez la dictee', 'fin del dictado', 'para el dictado'].includes(phrase)) {
+    return { command: 'stop_dictation', uncertain: false };
+  }
+  if (['换行', '改行', '새 줄'].includes(s) || ['new line', 'new line please', 'nouvelle ligne', 'nueva linea', 'neue zeile'].includes(phrase)) {
+    return { command: 'newline', uncertain: false };
+  }
+  if (['另起一段', '新しい段落', '새 단락'].includes(s) || ['new paragraph', 'nuevo parrafo', 'nouveau paragraphe', 'neuer absatz'].includes(phrase)) {
+    return { command: 'paragraph', uncertain: false };
+  }
+  if (['撤销', '取り消し', '방금 취소'].includes(s) || ['undo', 'undo that', 'scratch that', 'scratch that please', 'deshaz eso', 'annule ca', 'mach das ruckgangig'].includes(phrase)) {
+    return { command: 'undo', uncertain: false };
   }
   return null;
 };
+const mockDictationCommandOf = async (segment) => syncMockCommandOf(segment);
 
 const made = (Agent, view, task) =>
   new Agent({
@@ -83,17 +95,18 @@ for (const [said, words, more = {}, structured = null] of [
   ['Please stop by at five.', 'Please stop by at five.'],
   ["Don't stop, the bus stops at the next stop.", "Don't stop, the bus stops at the next stop."],
   ['Okay, now the plan.', 'Okay, now the plan.'],
-  ['Stop.', '', { isOver: true }],
+  ['Stop.', '', { isOver: true }, { command: 'stop_dictation' }],
   ['Stop, please.', '', { isOver: true }, { command: 'stop_dictation' }],
-  ['Stop, stop!', '', { isOver: true }],
+  ['Stop, stop!', '', { isOver: true }, { command: 'stop_dictation' }],
   ['停。', '', { isOver: true }, { command: 'stop_dictation' }],
   ['See you at five. Stop dictation.', 'See you at five.', { isOver: true }],
-  ['Das war alles, bitte Diktat beenden.', '', { isOver: true }, { command: 'stop_dictation' }],
+  ['Das war alles, bitte Diktat beenden.', 'Das war alles,', { isOver: true }, syncMockCommandOf],
+  ['我们五点见。停止听写。', '我们五点见。', { isOver: true }, syncMockCommandOf],
   ['停止听写。', '', { isOver: true }, { command: 'stop_dictation' }],
   ['Arrêtez la dictée.', '', { isOver: true }, { command: 'stop_dictation' }],
   ['Fin del dictado.', '', { isOver: true }, { command: 'stop_dictation' }],
-  ['End dictation.', '', { isOver: true }],
-  ['Dictation.', '', { isOver: true }],
+  ['End dictation.', '', { isOver: true }, { command: 'stop_dictation' }],
+  ['Dictation.', '', { isOver: true }, { command: 'stop_dictation' }],
   ['I like singing, and dictation.', 'I like singing, and dictation.'],
   ['Stop dictating to me what I should do.', 'Stop dictating to me what I should do.'],
   ['Para el dictado.', '', { isOver: true }, { command: 'stop_dictation' }],
@@ -101,16 +114,16 @@ for (const [said, words, more = {}, structured = null] of [
   ['Para el dictado de mañana, trae un lápiz.', 'Para el dictado de mañana, trae un lápiz.'],
   ['结束听写后我们去吃饭。', '结束听写后我们去吃饭。'],
   ['Stop dictation. Now press save.', '', { isOver: true, rest: 'Now press save.' }],
-  ['Stop dictation and send it.', '', { isOver: true, rest: 'Stop dictation and send it.' }],
-  ['Dear Tom, new line, thank you.', 'Dear Tom,\nthank you.'],
-  ['Bye. New paragraph. Olga', 'Bye.\n\nOlga'],
-  ['We sell a new line of chairs.', 'We sell a new line of chairs.'],
-  ['See you at six. Scratch that. See you at seven.', 'See you at seven.'],
-  ['Scratch that. Scratch that. Bye.', 'Bye.', { unsays: 2 }],
+  ['Stop dictation and send it.', '', { isOver: true, rest: 'Stop dictation and send it.' }, { command: 'stop_dictation', rest: 'Stop dictation and send it.' }],
+  ['Dear Tom, new line, thank you.', 'Dear Tom,\nthank you.', {}, syncMockCommandOf],
+  ['Bye. New paragraph. Olga', 'Bye.\n\nOlga', {}, syncMockCommandOf],
+  ['We sell a new line of chairs.', 'We sell a new line of chairs.', {}, syncMockCommandOf],
+  ['See you at six. Scratch that. See you at seven.', 'See you at seven.', {}, syncMockCommandOf],
+  ['Scratch that. Scratch that. Bye.', 'Bye.', { unsays: 2 }, syncMockCommandOf],
   ['Scratch that, please.', '', { unsays: 1 }, { command: 'undo' }],
-  ['New line. Eggs, please.', '\nEggs, please.'],
-  ['Dear Tom. New line. So, how are you?', 'Dear Tom.\nSo, how are you?'],
-  ['My cat likes to scratch that chair.', 'My cat likes to scratch that chair.'],
+  ['New line. Eggs, please.', '\nEggs, please.', {}, syncMockCommandOf],
+  ['Dear Tom. New line. So, how are you?', 'Dear Tom.\nSo, how are you?', {}, syncMockCommandOf],
+  ['My cat likes to scratch that chair.', 'My cat likes to scratch that chair.', {}, syncMockCommandOf],
   ['It costs 3.50, right?', 'It costs 3.50, right?'],
   ['deshaz eso', '', { unsays: 1 }, { command: 'undo' }],
   ['annule ça', '', { unsays: 1 }, { command: 'undo' }],
@@ -249,7 +262,7 @@ test('a phrase after a pause is text when the whole sentence has it as text', as
 test('in Chinese the words before a missing phrase end as Chinese does', async () => {
   await say('开始听写。');
   await later();
-  await sayInPieces([40, 40], '亲爱的汤姆。', '亲爱的汤姆', 'Stop dictation.', '亲爱的汤姆');
+  await sayInPieces([40, 40], '亲爱的汤姆。', '亲爱的汤姆', '停止听写。', '亲爱的汤姆');
   assert.deepEqual(lines(), ['亲爱的汤姆。']);
   assert.ok(told().startsWith('Dictation is off'));
 });
@@ -268,6 +281,13 @@ test('the language of the start phrase is the one in which the words are written
   assert.deepEqual(asked.at(-1), ['Transcribe the Chinese audio into text.', SHORT]);
   await say('我明天到北京。');
   assert.deepEqual(lines(), ['你几点下班？', '我明天到北京。']);
+  assert.equal(resolveStartLanguage('音声入力を開始。'), 'Japanese');
+  assert.equal(resolveStartLanguage('받아쓰기 시작.'), 'Korean');
+  assert.equal(resolveStartLanguage('Начать диктовку.'), 'Russian');
+  assert.equal(resolveStartLanguage('ابدأ الإملاء'), 'Arabic');
+  assert.equal(resolveStartLanguage('श्रुतलेख शुरू करें'), 'Hindi');
+  assert.equal(resolveStartLanguage('เริ่มพิมพ์ตามคำบอก'), 'Thai');
+  assert.equal(resolveStartLanguage('Commencer la dictée.', 'fr-FR'), 'French');
 });
 
 test('sentences are typed in their order, also while the user goes on speaking', async () => {
@@ -431,21 +451,26 @@ test('a typed job ends the dictation, but what was said before is still typed', 
 });
 
 test('multilingual classifyDictationCommand routes EN/ZH/ES/FR/DE/JA/KO commands via structured envelope and preserves quoted literals', () => {
-  assert.equal(classifyDictationCommand('stop dictation').command, 'stop_dictation');
-  for (const s of ['停止听写', 'terminar el dictado', 'arrêtez la dictée', 'Diktat beenden', '音声入力を停止', '받아쓰기 중지']) {
+  assert.equal(classifyDictationCommand('stop_dictation').command, 'stop_dictation');
+  assert.equal(classifyDictationCommand('end dictation').command, 'literal');
+  assert.equal(classifyDictationCommand('undo that').command, 'literal');
+  assert.equal(classifyDictationCommand('scratch that').command, 'literal');
+  assert.equal(classifyDictationCommand('new line').command, 'literal');
+  assert.equal(classifyDictationCommand('new paragraph').command, 'literal');
+  for (const s of ['end dictation', '停止听写', 'terminar el dictado', 'arrêtez la dictée', 'Diktat beenden', '音声入力を停止', '받아쓰기 중지']) {
     assert.equal(classifyDictationCommand(s, { structured: { command: 'stop_dictation' } }).command, 'stop_dictation', s);
   }
   assert.equal(classifyDictationCommand('para', { alone: true, structured: { command: 'stop_dictation' } }).command, 'stop_dictation');
-  assert.equal(classifyDictationCommand('undo that').command, 'undo');
-  for (const s of ['撤销', 'deshaz eso', 'annule ça', 'mach das rückgängig', '取り消し', '방금 취소']) {
+  assert.equal(classifyDictationCommand('undo').command, 'undo');
+  for (const s of ['undo that', '撤销', 'deshaz eso', 'annule ça', 'mach das rückgängig', '取り消し', '방금 취소']) {
     assert.equal(classifyDictationCommand(s, { structured: { command: 'undo' } }).command, 'undo', s);
   }
-  assert.equal(classifyDictationCommand('new line').command, 'newline');
-  for (const s of ['换行', 'nueva línea', 'nouvelle ligne', 'neue Zeile', '改行', '새 줄']) {
+  assert.equal(classifyDictationCommand('newline').command, 'newline');
+  for (const s of ['new line', '换行', 'nueva línea', 'nouvelle ligne', 'neue Zeile', '改行', '새 줄']) {
     assert.equal(classifyDictationCommand(s, { structured: { command: 'newline' } }).command, 'newline', s);
   }
-  assert.equal(classifyDictationCommand('new paragraph').command, 'paragraph');
-  for (const s of ['另起一段', 'nuevo párrafo', 'nouveau paragraphe', 'neuer Absatz', '新しい段落', '새 단락']) {
+  assert.equal(classifyDictationCommand('paragraph').command, 'paragraph');
+  for (const s of ['new paragraph', '另起一段', 'nuevo párrafo', 'nouveau paragraphe', 'neuer Absatz', '新しい段落', '새 단락']) {
     assert.equal(classifyDictationCommand(s, { structured: { command: 'paragraph' } }).command, 'paragraph', s);
   }
   for (const q of ['"stop dictation"', '“undo that”', '「音声入力を停止」', "'new line'"]) {
