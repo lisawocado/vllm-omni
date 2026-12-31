@@ -58,7 +58,13 @@ export function parseIntentLexicalCues(enriched = {}, priorPermissions = null, {
   const goalKind = enriched.goalKind || (isDelivery ? 'delivery_check' : withholdsCommit ? 'staged_draft' : isStateVal ? 'state_value' : isAdditive ? 'additive_step' : isCommitGoal ? 'commit_send' : 'general');
   const allowHeuristicTo = Boolean(ti?.goal_kind !== 'filter_or_view' && !isStateVal && (isDelivery || withholdsCommit || isCommitGoal || toks.some((t) => MSG_RECIPIENT_CUES.has(t))));
   const recipient = String(enriched.recipient ?? ti?.recipient ?? extractRecipientHint(raw, { allowHeuristicTo }));
-  const requestedQuantity = Math.max(1, Number(enriched.requestedQuantity ?? ti?.requested_quantity ?? parseStructuredQuantity(raw, ti?.requirements)) || 1);
+  const structuredRefs = Array.isArray(enriched.references) ? enriched.references : (Array.isArray(ti?.references) ? ti.references : []);
+  const explicitTiQty = ti && Number.isInteger(ti.requested_quantity) && ti.requested_quantity > 1;
+  const requestedQuantity = Math.max(1, Number(enriched.requestedQuantity ?? ti?.requested_quantity ?? parseStructuredQuantity(raw, ti?.requirements, structuredRefs)) || 1);
+  const quantitySource = enriched.quantitySource === 'explicit_structured' || explicitTiQty ||
+    structuredRefs.some((r) => r && Number.isInteger(r.quantity) && r.quantity >= 1 && r.quantitySource === 'explicit_structured')
+    ? 'explicit_structured'
+    : 'default_cap_one';
   const constraints = Array.isArray(enriched.constraints) && enriched.constraints.length ? [...enriched.constraints] : [];
   const references = Array.isArray(enriched.references) && enriched.references.length ? [...enriched.references] : [];
   if (recipient && !references.some((r) => r.kind === 'recipient')) references.push({ refId: 'ref_recipient', kind: 'recipient', scope: 'target_surface', hint: recipient });
@@ -69,5 +75,5 @@ export function parseIntentLexicalCues(enriched = {}, priorPermissions = null, {
     else if (goalKind === 'state_value' && stateField) addC('c_state_eq', 'eq', `ref_${stateField}`, stateField, stateVal);
     else if (goalKind === 'commit_send') addC('c_commit', 'effect_confirmed', 'ref_recipient', 'submission', recipient || 'submitted');
   }
-  return { rawUtterance: raw, language: enriched.language || inferLanguageFromScripts(raw, 'en'), goalKind, requestedQuantity, permissions: { authorizedCommit, withholdsCommit, authorizedDelete, uncertain }, references, constraints };
+  return { rawUtterance: raw, language: enriched.language || inferLanguageFromScripts(raw, 'en'), goalKind, requestedQuantity, quantitySource, permissions: { authorizedCommit, withholdsCommit, authorizedDelete, uncertain }, references, constraints };
 }

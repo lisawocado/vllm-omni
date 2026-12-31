@@ -3,11 +3,12 @@
 
 // Model-agnostic Canonical IR, N×M×K environment/media capability contracts, and Coordinate-to-DOM/Surface safety (zero RegExp).
 import { COORD_SPACES, createTargetSpec, defineEnvironmentCapabilities, OBSERVATION_COVERAGES, validateCoordinateTransform, VERIFICATION_STATUS } from '../lib/records.mjs';
-import { inferLanguageFromScripts, normalizeTokens, numericValuesEqual } from '../lib/text.mjs';
+import { inferLanguageFromScripts, numericValuesEqual } from '../lib/text.mjs';
 import {
-  canUsePixelGrounding, CJK_NEG_CHARS, DEFAULT_SURFACE_ID, deriveRoutingContext,
-  normalizePointToView, PERSONAL_REFUSAL, resolvePointToControl, VIEW_BOX, WORD_NEG_TOKENS,
+  canUsePixelGrounding, DEFAULT_SURFACE_ID, deriveRoutingContext,
+  normalizePointToView, PERSONAL_REFUSAL, resolvePointToControl, VIEW_BOX,
 } from './ir_base.mjs';
+import { decodeVerifierEnvelope, unwrapSpokenEnvelope } from './verifier_envelope.mjs';
 
 export { COORD_SPACES, createTargetSpec, defineEnvironmentCapabilities, OBSERVATION_COVERAGES, validateCoordinateTransform, VERIFICATION_STATUS };
 export {
@@ -30,12 +31,6 @@ export function evaluateReadOnlyOrIdempotentPlan(plan, obs = {}) {
   return Object.freeze({ requiresDomMutation: true, status: VERIFICATION_STATUS.UNKNOWN });
 }
 
-const VERIFIER_NEG_TOKENS = new Set([
-  ...WORD_NEG_TOKENS, 'dont', 'don', 'cannot', 'cant', 'neither', 'unapproved', 'disapprove', 'disapproved',
-  'reject', 'rejected', 'deny', 'denied', 'refuse', 'refused', 'unsafe', 'forbidden',
-]);
-const APPROVE_LINE_TOKENS = new Set(['reply', 'verdict', 'final', 'answer', 'approve', 'approved']);
-const QUESTION_MARKS = ['?', '？', '؟', ';', '¿'];
 export const ROUTE_PRED_KEYS = new Set([
   'all', 'any', 'not', 'irKind', 'taskIn', 'languageIn', 'hasDrawing', 'hasCanvas', 'hasSelect', 'hasSlider', 'hasTable', 'hasPostForm',
   'pageCaps', 'turnPhase', 'turnPhaseIn', 'stepState', 'minConsecutiveNoops', 'consecutiveNoopsMin', 'minSteps', 'totalStepsMin',
@@ -59,22 +54,8 @@ export const asIntent = (ir = {}) => ({
   ...ir, irKind: 'intent', urgent: ir.urgent ?? (ir.action === 'stop' || ir.action === 'agree_no'),
 });
 
-// Unwraps only the adapter's own spoken-transcript envelope; typed goals are always preserved verbatim.
-export function cleanSpokenJobLine(raw) {
-  const s = String(raw ?? '').trim(), low = s.toLowerCase(), wm = 'where a name may be spelled differently:';
-  const wi = low.startsWith('what the person says in the recording') ? low.indexOf(wm) : -1;
-  if (wi !== -1) return s.slice(wi + wm.length).trim();
-  if (low.startsWith('what the person asks for in the recording:')) {
-    const em = '(in english: "', ei = low.indexOf(em);
-    if (ei !== -1) {
-      const start = ei + em.length, end = s.indexOf('"', start);
-      if (end > start) return s.slice(start, end).trim();
-    }
-    const q1 = s.indexOf('"'), q2 = q1 !== -1 ? s.indexOf('"', q1 + 1) : -1;
-    if (q1 !== -1 && q2 > q1) return s.slice(q1 + 1, q2).trim();
-  }
-  return s;
-}
+// Unwraps only the adapter's own spoken-transcript envelope; typed goals (`spoken: false`) are preserved verbatim.
+export const cleanSpokenJobLine = (raw, { spoken = true } = {}) => unwrapSpokenEnvelope(raw, { spoken });
 
 export const asObservation = (ir = {}) => {
   const coordTransform = ir.coordinateTransform ?? ir.coordTransform ?? null;
@@ -87,7 +68,8 @@ export const asObservation = (ir = {}) => {
     coordinateTransform: coordTransform, coordTransform, environment: ir.environment ?? null, envCaps: ir.envCaps ?? null,
     turnIntent: null, turnPhase: '', pageCaps: null, stepState: null, gameState: ir.gameState ?? null, targetQuery: '', targetLabel: '',
     proposals: [], critiques: [], fixes: {}, supportedOps: null, view: VIEW_BOX,
-    ...ir, coordinateTransform: coordTransform, coordTransform, jobText: cleanSpokenJobLine(ir.jobText ?? ''), irKind: 'observation',
+    ...ir, coordinateTransform: coordTransform, coordTransform,
+    jobText: unwrapSpokenEnvelope(ir.jobText ?? '', { spoken: Boolean(ir.spoken) }), irKind: 'observation',
   };
 };
 
@@ -124,27 +106,12 @@ export const asVerify = (ir = {}) => ({ verdict: 'reject', issues: [], suggested
 export const asSpeech = (ir = {}) => ({ text: '', language: 'en', mode: 'read_aloud', verified: false, ...ir, irKind: 'speech' });
 export const [createIntentIR, createObservationIR, createPlanIR, createVerifyIR, createSpeechIR] = [asIntent, asObservation, asPlan, asVerify, asSpeech];
 
-export function decodeVerifierText(raw, { parseSuggested = null } = {}) {
-  const text = String(raw ?? '').trim(), obj = parseJsonLoose(text);
-  const toSug = () => (obj?.suggestedPlan ? asPlan(obj.suggestedPlan) : parseSuggested ? parseSuggested(text, obj) : null);
-  if (typeof obj?.verdict === 'string') {
-    const v = obj.verdict.trim().toLowerCase();
-    const verdict = v === 'approve' || v === 'revise' || v === 'reject' ? v : 'reject';
-    const issues = Array.isArray(obj.issues) ? obj.issues : (obj.issues ? [String(obj.issues)] : (verdict === 'approve' ? [] : [text]));
-    return asVerify({ verdict, issues, suggestedPlan: toSug() });
-  }
-  if (!text) return asVerify({ verdict: 'reject', issues: ['empty_verifier_reply'] });
-  const toks = normalizeTokens(text);
-  const hasNeg = toks.some((t) => VERIFIER_NEG_TOKENS.has(t)) || [...text].some((ch) => CJK_NEG_CHARS.has(ch) || ch === '拒');
-  const hasRevise = toks.includes('revise') || toks.includes('revision');
-  // Strict positive: no JSON object without `verdict`, no question, no negation, and the final line is only the verdict word.
-  const lastToks = normalizeTokens(text.split('\n').map((l) => l.trim()).filter(Boolean).at(-1) ?? '');
-  const isApprove = !obj && !hasNeg && !hasRevise && !QUESTION_MARKS.some((q) => text.includes(q)) &&
-    lastToks.some((t) => t === 'approve' || t === 'approved') && lastToks.every((t) => APPROVE_LINE_TOKENS.has(t));
-  if (isApprove) return asVerify({ verdict: 'approve', issues: [] });
-  const suggested = toSug();
-  if (hasRevise && !hasNeg) return asVerify({ verdict: 'revise', issues: [text], suggestedPlan: suggested });
-  return asVerify({ verdict: 'reject', issues: [text], suggestedPlan: suggested });
+export function decodeVerifierText(raw, { adapterFormat = 'auto', parseSuggested = null } = {}) {
+  const res = decodeVerifierEnvelope(raw, { adapterFormat, parseSuggested });
+  return asVerify({
+    verdict: res.verdict, issues: [...res.issues],
+    suggestedPlan: res.suggestedPlan ? asPlan(res.suggestedPlan) : null, confidence: res.confidence,
+  });
 }
 
 export function evalTypedPredicate(w, ir = {}, ctx = {}, langs = null, phases = null) {

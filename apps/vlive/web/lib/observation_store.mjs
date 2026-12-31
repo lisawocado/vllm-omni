@@ -307,3 +307,96 @@ export function hasPositiveCommitEffect(ev, { strict = false } = {}) {
   }
   return low.includes('is marked now') || low.includes('is no longer marked') || low.includes('is on now') || low.includes('is off now');
 }
+
+const ERROR_TOKENS = new Set(['error', 'invalid', 'failed', 'failure', 'denied', 'rejected', 'unavailable', 'timeout', '400', '403', '422', '500', '502', '503']);
+const NEG_NOTICE_TOKENS = new Set(['not', 'no', 'never', 'undelivered', 'unconfirmed', 'pending', 'cannot', 'couldnt']);
+const [RECIPIENT_FIELDS, CONTENT_FIELDS, AMOUNT_FIELDS] = [
+  new Set(['to', 'recipient', 'email', 'receiver', 'address', 'for']),
+  new Set(['message', 'body', 'subject', 'content', 'note', 'comment', 'text', 'draft']),
+  new Set(['amount', 'total', 'price', 'pay', 'charge', 'sum', 'cost']),
+];
+const [ROUTE_ORIGIN_TOKENS, ROUTE_FIELD_TOKENS, BARE_ROUTE_RECIPIENTS] = [
+  new Set(['from', 'origin', 'departure', 'start']),
+  new Set(['route', 'direction', 'directions', 'destination']),
+  new Set(['to', 'for', 'address']),
+];
+
+export function createScopedControlKey({ envInstanceId = 'web:default', surfaceKey = 'tab:active', docGeneration = 0, localControlId = '' } = {}) {
+  return `${String(envInstanceId)}::${String(surfaceKey)}::g${Number(docGeneration) || 0}::${String(localControlId)}`;
+}
+
+export function sanitizeFormStateEntries(rawEntries, sanitizedControls, scope) {
+  const redactedIds = new Set();
+  for (const c of sanitizedControls) {
+    if (c?.redacted) for (const id of [c.id, c.tag, c.n]) if (id !== undefined && id !== null && id !== '') redactedIds.add(String(id));
+  }
+  return Object.freeze((Array.isArray(rawEntries) ? rawEntries : []).map((entry) => {
+    if (!entry || typeof entry !== 'object') return entry;
+    const localControlId = String(entry.localControlId ?? entry.id ?? entry.n ?? '');
+    const isRed = Boolean(entry.redacted || redactedIds.has(localControlId) || isSensitiveControl(entry));
+    const key = String(entry.key || createScopedControlKey({ ...scope, localControlId }));
+    if (isRed) return deepCloneFreeze({ key, localControlId, n: entry.n ?? null, kind: String(entry.kind ?? ''), name: String(entry.name ?? ''), of: String(entry.of ?? ''), value: '', redacted: true });
+    return deepCloneFreeze({ ...entry, key, localControlId, value: String(entry.value ?? ''), redacted: false });
+  }));
+}
+
+export function buildRedactedFormState(controls = [], scope = {}) {
+  const entries = [];
+  for (const ctrl of sanitizeObservationControls(controls)) {
+    if (!ctrl || ctrl.n === 0) continue;
+    const low = String(ctrl.kind ?? '').toLowerCase();
+    const isForm = low.includes('field') || low === 'slider' || low === 'dropdown' || low === 'list' || low === 'checkbox' || low === 'radio button';
+    if (!isForm && !ctrl.value && !ctrl.redacted) continue;
+    const localControlId = String(ctrl.id ?? ctrl.tag ?? ctrl.n ?? '');
+    entries.push(Object.freeze({
+      key: createScopedControlKey({ ...scope, localControlId }), localControlId, n: ctrl.n ?? null,
+      kind: String(ctrl.kind ?? ''), name: String(ctrl.name ?? ''), of: String(ctrl.of ?? ''),
+      value: ctrl.redacted ? '' : String(ctrl.value || (ctrl.now && ctrl.now !== 'empty' ? ctrl.now : '')),
+      redacted: Boolean(ctrl.redacted),
+    }));
+  }
+  return Object.freeze(entries);
+}
+
+export function extractFormSummary(observation, step, resolvedControl) {
+  let [recipient, content, amount] = ['', '', ''];
+  const formEntries = observation?.formState ?? [];
+  const hasExplicitMsgField = formEntries.some((e) =>
+    normalizeTokens(`${e.name} ${e.of}`).some((t) => CONTENT_FIELDS.has(t) || t === 'recipient' || t === 'receiver' || t === 'email' || t === 'subject'));
+  const hasRouteOrigin = !hasExplicitMsgField && formEntries.some((e) =>
+    normalizeTokens(`${e.name} ${e.of} ${e.localControlId}`).some((t) => ROUTE_ORIGIN_TOKENS.has(t) || ROUTE_FIELD_TOKENS.has(t)));
+  const editId = step?.do === 'type' && resolvedControl ? String(resolvedControl.id ?? resolvedControl.tag ?? resolvedControl.n) : '';
+  for (const entry of formEntries) {
+    const [toks, idToks] = [normalizeTokens(`${entry.name} ${entry.of}`), normalizeTokens(entry.localControlId)];
+    const val = editId && editId === entry.localControlId ? String(step.text ?? '') : entry.value;
+    if (!val) continue;
+    const isRouteDest = idToks.some((t) => ROUTE_FIELD_TOKENS.has(t)) || toks.some((t) => ROUTE_FIELD_TOKENS.has(t)) ||
+      (hasRouteOrigin && toks.every((t) => !RECIPIENT_FIELDS.has(t) || BARE_ROUTE_RECIPIENTS.has(t)));
+    if (!recipient && !isRouteDest && toks.some((t) => RECIPIENT_FIELDS.has(t))) recipient = val;
+    else if (!amount && toks.some((t) => AMOUNT_FIELDS.has(t))) amount = val;
+    else if (!content && toks.some((t) => CONTENT_FIELDS.has(t))) content = val;
+  }
+  return { recipient, content, amount };
+}
+
+// Language-agnostic notice classification: untagged free-form text never self-promotes to `ack` via English word lists.
+export function classifyNoticeKind(raw = {}) {
+  if (['ack', 'error', 'info', 'background', 'delivery'].includes(raw?.kind)) return raw.kind;
+  if (raw?.timing === 'background' || raw?.scope === 'background') return 'background';
+  const [text, toks] = [String(raw?.text ?? ''), normalizeTokens(raw?.text ?? '')];
+  const hasNeg = toks.some((t) => NEG_NOTICE_TOKENS.has(t)) || text.includes('未') || text.includes('不');
+  if (String(raw?.role ?? '').toLowerCase() === 'alert' || toks.some((t) => ERROR_TOKENS.has(t))) return 'error';
+  if (toks.includes('background') || ((toks.includes('sync') || toks.includes('synced') || toks.includes('autosave')) && (toks.includes('ago') || toks.includes('completed') || toks.includes('auto')))) return 'background';
+  if (!hasNeg && (toks.includes('delivered') || (toks.includes('read') && toks.includes('receipt')) || (toks.includes('received') && toks.includes('by')))) return 'delivery';
+  return 'info';
+}
+
+export function normalizeNotice(raw = {}, idx = 0, now = Date.now()) {
+  const item = typeof raw === 'string' ? { text: raw } : (raw ?? {});
+  return Object.freeze({
+    id: String(item.id || `notice_${now}_${idx}`), scope: String(item.scope || 'page'),
+    role: String(item.role || 'status'), kind: classifyNoticeKind(item),
+    text: String(item.text ?? '').trim(), timing: String(item.timing || 'observed'),
+    observedAt: Number(item.observedAt ?? now),
+  });
+}

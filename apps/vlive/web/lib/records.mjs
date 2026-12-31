@@ -2,11 +2,16 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import {
-  createFramePayloadStore, deepCloneFreeze, deepFreeze, isSensitiveControl, sanitizeObservationControls,
+  buildRedactedFormState, classifyNoticeKind, createFramePayloadStore, createScopedControlKey,
+  deepCloneFreeze, deepFreeze, extractFormSummary, isSensitiveControl, normalizeNotice,
+  sanitizeFormStateEntries, sanitizeObservationControls,
 } from './observation_store.mjs';
 import { normalizeTokens } from './text.mjs';
 
-export { createFramePayloadStore, deepCloneFreeze, deepFreeze, isSensitiveControl, sanitizeObservationControls };
+export {
+  buildRedactedFormState, classifyNoticeKind, createFramePayloadStore, createScopedControlKey,
+  deepCloneFreeze, deepFreeze, extractFormSummary, isSensitiveControl, normalizeNotice, sanitizeObservationControls,
+};
 
 export const VERIFICATION_STATUS = Object.freeze({
   CONFIRMED_SUCCESS: 'CONFIRMED_SUCCESS',
@@ -23,40 +28,22 @@ export const [MAX_SESSION_JOBS, SCREENSHOT_TTL_OBSERVATIONS, FORM_HISTORY_TTL_JO
 export const OBSERVATION_COVERAGES = Object.freeze(['full', 'viewport', 'partial', 'empty_loading', 'access_denied']);
 export const COORD_SPACES = Object.freeze(['surface', 'view', 'norm100', 'norm1000', 'frame_px']);
 export const ENVIRONMENT_OS_VALUES = Object.freeze(['macos', 'linux', 'windows', 'any', 'unknown']);
-
-const ERROR_TOKENS = new Set(['error', 'invalid', 'failed', 'failure', 'denied', 'rejected', 'unavailable', 'timeout', '400', '403', '422', '500', '502', '503']);
-const ACK_TOKENS = new Set(['sent', 'submitted', 'confirmed', 'placed', 'published', 'booked', 'paid', 'ordered']);
-const NEG_NOTICE_TOKENS = new Set(['not', 'no', 'never', 'undelivered', 'unconfirmed', 'pending', 'cannot', 'couldnt']);
 const TRANSPORT_DROP_CUES = ['fetch failed', 'econnreset', 'socket', 'other side closed', 'networkerror', 'connection reset', 'epipe', 'und_err_socket'];
-const [RECIPIENT_FIELDS, CONTENT_FIELDS, AMOUNT_FIELDS] = [
-  new Set(['to', 'recipient', 'email', 'receiver', 'address', 'for']),
-  new Set(['message', 'body', 'subject', 'content', 'note', 'comment', 'text', 'draft']),
-  new Set(['amount', 'total', 'price', 'pay', 'charge', 'sum', 'cost']),
-];
 
 let seqCounter = 0;
 const nextId = (prefix) => `${prefix}_${++seqCounter}`;
 const freezeList = (items = []) => Object.freeze([...items]);
 const isFinNum = (v) => typeof v === 'number' && Number.isFinite(v);
 
-export function createScopedControlKey({ envInstanceId = 'web:default', surfaceKey = 'tab:active', docGeneration = 0, localControlId = '' } = {}) {
-  return `${String(envInstanceId)}::${String(surfaceKey)}::g${Number(docGeneration) || 0}::${String(localControlId)}`;
-}
-
 export function createTargetSpec(raw = {}) {
   const kind = raw?.kind === 'point' || raw?.kind === 'region' ? raw.kind : 'control';
   const hasValidSpace = raw?.coordSpace === undefined || COORD_SPACES.includes(raw.coordSpace);
   const coordSpace = hasValidSpace ? (raw?.coordSpace ?? 'surface') : String(raw.coordSpace);
   if (kind === 'point') {
-    const [x, y] = [raw?.x === undefined ? 0 : Number(raw.x), raw?.y === undefined ? 0 : Number(raw.y)];
-    return Object.freeze({ kind: 'point', x, y, coordSpace, frameObsId: String(raw?.frameObsId ?? '') });
+    return Object.freeze({ kind: 'point', x: raw?.x === undefined ? 0 : Number(raw.x), y: raw?.y === undefined ? 0 : Number(raw.y), coordSpace, frameObsId: String(raw?.frameObsId ?? '') });
   }
   if (kind === 'region') {
-    const [x, y, w, h] = [
-      raw?.x === undefined ? 0 : Number(raw.x), raw?.y === undefined ? 0 : Number(raw.y),
-      raw?.w === undefined ? 0 : Number(raw.w), raw?.h === undefined ? 0 : Number(raw.h),
-    ];
-    return Object.freeze({ kind: 'region', x, y, w, h, coordSpace, frameObsId: String(raw?.frameObsId ?? '') });
+    return Object.freeze({ kind: 'region', x: raw?.x === undefined ? 0 : Number(raw.x), y: raw?.y === undefined ? 0 : Number(raw.y), w: raw?.w === undefined ? 0 : Number(raw.w), h: raw?.h === undefined ? 0 : Number(raw.h), coordSpace, frameObsId: String(raw?.frameObsId ?? '') });
   }
   const [envInstanceId, surfaceKey, docGeneration] = [String(raw.envInstanceId || 'web:default'), String(raw.surfaceKey || 'tab:active'), Number(raw.docGeneration) || 0];
   const localControlId = String(raw.localControlId ?? raw.id ?? raw.tag ?? raw.n ?? '');
@@ -97,88 +84,6 @@ export function validateCoordinateTransform(transform = null, target = null, { a
 
 export const redactSensitiveControls = (controls = []) => sanitizeObservationControls(controls);
 
-function sanitizeFormStateEntries(rawEntries, sanitizedControls, scope) {
-  const redactedIds = new Set();
-  for (const c of sanitizedControls) {
-    if (c?.redacted) for (const id of [c.id, c.tag, c.n]) if (id !== undefined && id !== null && id !== '') redactedIds.add(String(id));
-  }
-  return Object.freeze((Array.isArray(rawEntries) ? rawEntries : []).map((entry) => {
-    if (!entry || typeof entry !== 'object') return entry;
-    const localControlId = String(entry.localControlId ?? entry.id ?? entry.n ?? '');
-    const isRed = Boolean(entry.redacted || redactedIds.has(localControlId) || isSensitiveControl(entry));
-    const key = String(entry.key || createScopedControlKey({ ...scope, localControlId }));
-    // A redacted entry keeps only safe identity fields: an adapter's `now`, `full` or `text` copy of the secret never survives.
-    if (isRed) return deepCloneFreeze({ key, localControlId, n: entry.n ?? null, kind: String(entry.kind ?? ''), name: String(entry.name ?? ''), of: String(entry.of ?? ''), value: '', redacted: true });
-    return deepCloneFreeze({ ...entry, key, localControlId, value: String(entry.value ?? ''), redacted: false });
-  }));
-}
-
-export function buildRedactedFormState(controls = [], scope = {}) {
-  const entries = [];
-  for (const ctrl of sanitizeObservationControls(controls)) {
-    if (!ctrl || ctrl.n === 0) continue;
-    const low = String(ctrl.kind ?? '').toLowerCase();
-    const isForm = low.includes('field') || low === 'slider' || low === 'dropdown' || low === 'list' || low === 'checkbox' || low === 'radio button';
-    if (!isForm && !ctrl.value && !ctrl.redacted) continue;
-    const localControlId = String(ctrl.id ?? ctrl.tag ?? ctrl.n ?? '');
-    entries.push(Object.freeze({
-      key: createScopedControlKey({ ...scope, localControlId }), localControlId, n: ctrl.n ?? null,
-      kind: String(ctrl.kind ?? ''), name: String(ctrl.name ?? ''), of: String(ctrl.of ?? ''),
-      value: ctrl.redacted ? '' : String(ctrl.value || (ctrl.now && ctrl.now !== 'empty' ? ctrl.now : '')),
-      redacted: Boolean(ctrl.redacted),
-    }));
-  }
-  return Object.freeze(entries);
-}
-
-const [ROUTE_ORIGIN_TOKENS, ROUTE_FIELD_TOKENS, BARE_ROUTE_RECIPIENTS] = [
-  new Set(['from', 'origin', 'departure', 'start']),
-  new Set(['route', 'direction', 'directions', 'destination']),
-  new Set(['to', 'for', 'address']),
-];
-
-export function extractFormSummary(observation, step, resolvedControl) {
-  let [recipient, content, amount] = ['', '', ''];
-  const formEntries = observation?.formState ?? [];
-  const hasExplicitMsgField = formEntries.some((e) =>
-    normalizeTokens(`${e.name} ${e.of}`).some((t) => CONTENT_FIELDS.has(t) || t === 'recipient' || t === 'receiver' || t === 'email' || t === 'subject'));
-  const hasRouteOrigin = !hasExplicitMsgField && formEntries.some((e) =>
-    normalizeTokens(`${e.name} ${e.of} ${e.localControlId}`).some((t) => ROUTE_ORIGIN_TOKENS.has(t) || ROUTE_FIELD_TOKENS.has(t)));
-  const editId = step?.do === 'type' && resolvedControl ? String(resolvedControl.id ?? resolvedControl.tag ?? resolvedControl.n) : '';
-  for (const entry of formEntries) {
-    const [toks, idToks] = [normalizeTokens(`${entry.name} ${entry.of}`), normalizeTokens(entry.localControlId)];
-    const val = editId && editId === entry.localControlId ? String(step.text ?? '') : entry.value;
-    if (!val) continue;
-    const isRouteDest = idToks.some((t) => ROUTE_FIELD_TOKENS.has(t)) || toks.some((t) => ROUTE_FIELD_TOKENS.has(t)) ||
-      (hasRouteOrigin && toks.every((t) => !RECIPIENT_FIELDS.has(t) || BARE_ROUTE_RECIPIENTS.has(t)));
-    if (!recipient && !isRouteDest && toks.some((t) => RECIPIENT_FIELDS.has(t))) recipient = val;
-    else if (!amount && toks.some((t) => AMOUNT_FIELDS.has(t))) amount = val;
-    else if (!content && toks.some((t) => CONTENT_FIELDS.has(t))) content = val;
-  }
-  return { recipient, content, amount };
-}
-
-export function classifyNoticeKind(raw = {}) {
-  if (['ack', 'error', 'info', 'background', 'delivery'].includes(raw?.kind)) return raw.kind;
-  if (raw?.timing === 'background' || raw?.scope === 'background') return 'background';
-  const [text, toks] = [String(raw?.text ?? ''), normalizeTokens(raw?.text ?? '')];
-  const hasNeg = toks.some((t) => NEG_NOTICE_TOKENS.has(t)) || text.includes('未') || text.includes('不');
-  if (String(raw?.role ?? '').toLowerCase() === 'alert' || toks.some((t) => ERROR_TOKENS.has(t))) return 'error';
-  if (toks.includes('background') || ((toks.includes('sync') || toks.includes('synced') || toks.includes('autosave')) && (toks.includes('ago') || toks.includes('completed') || toks.includes('auto')))) return 'background';
-  if (!hasNeg && (toks.includes('delivered') || (toks.includes('read') && toks.includes('receipt')) || (toks.includes('received') && toks.includes('by')))) return 'delivery';
-  return !hasNeg && toks.some((t) => ACK_TOKENS.has(t)) ? 'ack' : 'info';
-}
-
-export function normalizeNotice(raw = {}, idx = 0, now = Date.now()) {
-  const item = typeof raw === 'string' ? { text: raw } : (raw ?? {});
-  return Object.freeze({
-    id: String(item.id || `notice_${now}_${idx}`), scope: String(item.scope || 'page'),
-    role: String(item.role || 'status'), kind: classifyNoticeKind(item),
-    text: String(item.text ?? '').trim(), timing: String(item.timing || 'observed'),
-    observedAt: Number(item.observedAt ?? now),
-  });
-}
-
 export function defineEnvironmentCapabilities(spec = {}) {
   const kind = String(spec.kind || 'web');
   const os = ENVIRONMENT_OS_VALUES.includes(spec.os) ? spec.os : 'unknown';
@@ -195,11 +100,14 @@ export function defineEnvironmentCapabilities(spec = {}) {
 
 export function createIntentRecord(spec = {}) {
   const perms = spec.permissions ?? {};
+  const qty = Math.max(1, Number(spec.requestedQuantity) || 1);
+  const quantitySource = spec.quantitySource === 'explicit_structured' || (spec.quantitySource === undefined && qty > 1)
+    ? 'explicit_structured' : 'default_cap_one';
   return Object.freeze({
     recordType: 'intent', intentId: String(spec.intentId || nextId('intent')),
     supersedesIntentId: String(spec.supersedesIntentId ?? ''), turnId: String(spec.turnId || nextId('turn')),
     rawUtterance: String(spec.rawUtterance ?? ''), language: String(spec.language || 'und'), goalKind: String(spec.goalKind || ''),
-    requestedQuantity: Math.max(1, Number(spec.requestedQuantity) || 1),
+    requestedQuantity: qty, quantitySource,
     permissions: Object.freeze({
       authorizedCommit: String(perms.authorizedCommit ?? 'implicit'), withholdsCommit: Boolean(perms.withholdsCommit),
       authorizedDelete: Boolean(perms.authorizedDelete), uncertain: Boolean(perms.uncertain),
@@ -281,36 +189,44 @@ export function projectExecutionGraphForRole(summary, role = '') {
   const base = { jobId: String(s.jobId ?? ''), verification: s.verification ? deepCloneFreeze(s.verification) : null };
   if (role === 'speaker') return deepCloneFreeze({ ...base, utterance: String(s.utterance ?? ''), summary: String(s.summary ?? '') });
   if (role === 'verifier') return deepCloneFreeze({ ...base, utterance: String(s.utterance ?? ''), surfaceKey: String(s.surfaceKey ?? ''), decisions: s.decisions ?? [] });
-  if (role === 'planner') {
-    return deepCloneFreeze({ ...base, utterance: String(s.utterance ?? ''), surfaceKey: String(s.surfaceKey ?? ''), envInstanceId: String(s.envInstanceId ?? ''), entities: s.entities ?? [], formState: s.formState ?? [] });
-  }
+  if (role === 'planner') return deepCloneFreeze({ ...base, utterance: String(s.utterance ?? ''), surfaceKey: String(s.surfaceKey ?? ''), envInstanceId: String(s.envInstanceId ?? ''), entities: s.entities ?? [], formState: s.formState ?? [] });
   return deepCloneFreeze(base);
 }
 
 export function createSessionHistoryView(maxJobs = MAX_SESSION_JOBS, { frameStore: externalFrameStore = null } = {}) {
-  const frameStore = externalFrameStore ?? createFramePayloadStore(SCREENSHOT_TTL_OBSERVATIONS);
-  const ring = [];
+  const [frameStore, ring, unsubByJobId] = [externalFrameStore ?? createFramePayloadStore(SCREENSHOT_TTL_OBSERVATIONS), [], new Map()];
   return {
     frameStore,
     recordJob(jobId, graph, meta = {}) {
-      const [rawObs, intent] = [graph?.observations?.() ?? [], graph?.latestIntent?.() ?? null];
-      const observations = Object.freeze(rawObs.slice(-SCREENSHOT_TTL_OBSERVATIONS).map((o) => (!o?.frame ? o : Object.freeze({ ...o, frame: frameStore.bindFrame(o.frame.obsId || o.obsId, { ...o.frame, dataUrl: o.frame.dataUrl }) }))));
-      const lastObs = observations.at(-1) ?? null;
-      const entry = Object.freeze({
-        jobId: String(jobId), recordedAt: Date.now(), utterance: String(meta.utterance ?? intent?.rawUtterance ?? ''), summary: String(meta.summary ?? ''),
-        surfaceKey: String(lastObs?.surfaceKey ?? meta.surfaceKey ?? 'tab:active'), envInstanceId: String(lastObs?.envInstanceId ?? meta.envInstanceId ?? 'web:default'),
-        entities: deepCloneFreeze(intent?.references ?? []), formState: deepCloneFreeze(lastObs?.formState ?? []),
-        observations, decisions: deepCloneFreeze(graph?.pastView?.() ?? []), verification: meta.verification ? deepCloneFreeze(meta.verification) : null,
-      });
-      const idx = ring.findIndex((r) => r.jobId === entry.jobId);
-      if (idx >= 0) ring[idx] = entry; else ring.push(entry);
-      while (ring.length > Math.min(maxJobs, FORM_HISTORY_TTL_JOBS)) ring.shift();
+      const id = String(jobId);
+      const build = (prev = null) => {
+        const [rawObs, intent] = [graph?.observations?.() ?? [], graph?.latestIntent?.() ?? null];
+        const observations = Object.freeze(rawObs.slice(-SCREENSHOT_TTL_OBSERVATIONS).map((o) => (!o?.frame ? o : Object.freeze({ ...o, frame: frameStore.bindFrame(o.frame.obsId || o.obsId, { ...o.frame, dataUrl: o.frame.dataUrl }) }))));
+        const lastObs = observations.at(-1) ?? null;
+        return Object.freeze({
+          jobId: id, recordedAt: prev?.recordedAt ?? Date.now(), utterance: String(meta.utterance ?? prev?.utterance ?? intent?.rawUtterance ?? ''),
+          summary: String(meta.summary ?? prev?.summary ?? ''), surfaceKey: String(lastObs?.surfaceKey ?? meta.surfaceKey ?? prev?.surfaceKey ?? 'tab:active'),
+          envInstanceId: String(lastObs?.envInstanceId ?? meta.envInstanceId ?? prev?.envInstanceId ?? 'web:default'),
+          entities: deepCloneFreeze(intent?.references ?? prev?.entities ?? []), formState: deepCloneFreeze(lastObs?.formState ?? prev?.formState ?? []),
+          observations, decisions: deepCloneFreeze(graph?.pastView?.() ?? []), verification: meta.verification ? deepCloneFreeze(meta.verification) : (prev?.verification ?? null),
+        });
+      };
+      const [prevIdx, entry] = [ring.findIndex((r) => r.jobId === id), build(ring.find((r) => r.jobId === id) ?? null)];
+      if (prevIdx >= 0) ring[prevIdx] = entry; else ring.push(entry);
+      const subscribe = graph?.onAttemptReconciled ?? graph?.onReconcile;
+      if (!unsubByJobId.has(id) && typeof subscribe === 'function') {
+        unsubByJobId.set(id, subscribe(() => { const i = ring.findIndex((r) => r.jobId === id); if (i >= 0) ring[i] = build(ring[i]); }));
+      }
+      while (ring.length > Math.min(maxJobs, FORM_HISTORY_TTL_JOBS)) {
+        const ev = ring.shift();
+        if (ev && !ring.some((r) => r.jobId === ev.jobId)) { unsubByJobId.get(ev.jobId)?.(); unsubByJobId.delete(ev.jobId); }
+      }
       return entry;
     },
     jobs: () => Object.freeze([...ring]),
     resolvePriorJob: (offset = 1) => ring.at(-Math.max(1, Number(offset) || 1)) ?? null,
     projectForRole: (role = 'planner') => projectExecutionGraphForRole(ring, role),
-    clear: () => { ring.length = 0; frameStore.clear(); },
+    clear: () => { for (const fn of unsubByJobId.values()) fn?.(); unsubByJobId.clear(); ring.length = 0; frameStore.clear(); },
   };
 }
 
@@ -320,17 +236,19 @@ export function classifyOutcomeReceipt(outcome, notKnownText = '') {
   if (!outcome || typeof outcome !== 'object') return { status: 'unknown', code: 'UNKNOWN', changed: false, structured: false, stateDelta: {}, notices: [] };
   const [dr, out] = [outcome.driverReceipt && typeof outcome.driverReceipt === 'object' ? outcome.driverReceipt : null, outcome.outcome && typeof outcome.outcome === 'object' ? outcome.outcome : null];
   const notices = [...(Array.isArray(outcome.notices) ? outcome.notices : []), ...(Array.isArray(out?.notices) ? out.notices : []), ...(Array.isArray(dr?.notices) ? dr.notices : [])];
+  const preInputRefused = Boolean(dr?.issuedInput?.preInputRefused || outcome.preInputRefused);
   const extraDelta = {
-    ...(out?.stateDelta && typeof out.stateDelta === 'object' ? out.stateDelta : {}),
-    over: Boolean(outcome.over), prose: String(outcome.result ?? ''),
-    ...(dr ? { targetChanged: Boolean(dr.targetChanged), formSubmitted: Boolean(dr.formSubmitted), submitCancelled: Boolean(dr.submitCancelled), invalidCount: Number(dr.invalidCount) || 0, ...(Array.isArray(dr.changedControlIds) && { changedControlIds: [...dr.changedControlIds] }) } : {}),
+    ...(out?.stateDelta && typeof out.stateDelta === 'object' ? out.stateDelta : {}), over: Boolean(outcome.over), prose: String(outcome.result ?? ''),
+    ...(preInputRefused && { preInputRefused: true, effectOccurred: false }),
+    ...(dr ? { targetChanged: Boolean(dr.targetChanged), formSubmitted: Boolean(dr.formSubmitted), submitCancelled: Boolean(dr.submitCancelled), invalidCount: Number(dr.invalidCount) || 0, ...(dr.issuedInput && { issuedInput: dr.issuedInput }), ...(dr.browserPath && { browserPath: dr.browserPath }), ...(dr.targetEffect && { targetEffect: dr.targetEffect }), ...(Array.isArray(dr.changedControlIds) && { changedControlIds: [...dr.changedControlIds] }) } : {}),
   };
-  if (Number(dr?.invalidCount) > 0) return { status: 'refused', code: 'VALIDATION_ERROR', changed: false, structured: true, stateDelta: extraDelta, notices };
+  const explicit = outcome.receiptStatus ?? out?.status ?? dr?.status;
+  if (explicit === 'unknown') return { status: 'unknown', code: outcome.code || out?.code || dr?.code || 'UNKNOWN', changed: false, structured: Boolean(dr || out), stateDelta: extraDelta, notices };
+  if (Number(dr?.invalidCount) > 0) return { status: (dr?.issuedInput?.dispatchedToPage && dr?.browserPath?.possibleBackgroundWrite) ? 'unknown' : 'refused', code: 'VALIDATION_ERROR', changed: false, structured: true, stateDelta: extraDelta, notices };
   if (dr?.submitCancelled === true && !dr?.formSubmitted) {
     const hasErr = notices.some((n) => normalizeNotice(n).kind === 'error') || dr.code === 'VALIDATION_ERROR';
     return { status: hasErr ? 'refused' : (dr.changed || dr.targetChanged ? 'ok' : 'noop'), code: hasErr ? 'VALIDATION_ERROR' : 'SUBMIT_CANCELLED', changed: Boolean(dr.changed && !hasErr), structured: true, stateDelta: extraDelta, notices };
   }
-  const explicit = outcome.receiptStatus ?? out?.status ?? dr?.status;
   if (explicit && ['ok', 'noop', 'refused', 'unknown'].includes(explicit)) return { status: explicit, code: outcome.code || out?.code || dr?.code || explicit.toUpperCase(), changed: explicit === 'ok', structured: true, stateDelta: extraDelta, notices };
   const [res, low] = [String(outcome.result ?? ''), String(outcome.result ?? '').toLowerCase()];
   if ((!res && !outcome.over) || (notKnownText && res === notKnownText) || low.startsWith('it is not known')) return { status: 'unknown', code: 'UNKNOWN', changed: false, structured: Boolean(dr), stateDelta: extraDelta, notices };
@@ -414,31 +332,34 @@ export function resolveAllowedOps(screen, observation, explicitOps) {
   return Array.isArray(envOps) ? envOps : Array.isArray(screenOps) ? screenOps : null;
 }
 
-// Reconciles an unknown receipt against a fresh observation of the same surface, ignoring notices that were already shown.
-export function reconcileBeforeRetry({ graph, operationId, observation = null, freshObservation = null } = {}) {
+export function reconcileBeforeRetry({ graph, operationId, attemptId = '', observation = null, freshObservation = null } = {}) {
   const obs = freshObservation ?? observation;
   const unverified = (reason = LOST_ACK_MESSAGE) => Object.freeze({ status: 'unverified', verificationStatus: VERIFICATION_STATUS.ATTEMPTED_UNVERIFIED, canRetry: false, reconciledReceipt: null, message: reason });
-  if (!graph || !operationId || !obs) return unverified();
-  const ev = graph.deriveOperationEvidence(operationId), primary = ev.dispatches.at(-1) ?? null;
-  if (!primary || obs.envInstanceId !== primary.envInstanceId || obs.surfaceKey !== primary.surfaceKey || obs.coverage === 'empty_loading' || obs.coverage === 'access_denied') return unverified();
-
-  const preNotices = new Set((ev.sourceObs?.notices ?? []).map((n) => `${n.kind}|${n.text}`));
-  const obsNotices = (obs.notices ?? []).map((n, i) => normalizeNotice(n, i)).filter((n) => n.kind !== 'background' && n.timing !== 'background' && (!preNotices.has(`${n.kind}|${n.text}`) || n.timing === 'during_act'));
-  const errNotice = obsNotices.find((n) => n.kind === 'error');
-  if (errNotice || obs.errorPage === true || Number(obs.httpStatus ?? obs.statusCode ?? 0) >= 400) {
-    const rcpt = graph.appendReceipt(createReceiptRecord({ attemptId: primary.attemptId, operationId, status: 'refused', code: 'RECONCILED_ERROR', stateDelta: { changed: false, effectOccurred: false, structured: true, reconciled: true }, notices: obsNotices, error: errNotice?.text || 'error page' }));
-    return Object.freeze({ status: 'confirmed_not_applied', verificationStatus: VERIFICATION_STATUS.CONFIRMED_FAILURE, canRetry: ev.decision?.operation?.idempotency === 'idempotent', reconciledReceipt: rcpt, message: errNotice?.text || 'Reconciled failure.' });
+  if (!graph || (!operationId && !attemptId) || !obs) return unverified();
+  const ev = attemptId && typeof graph.deriveAttemptEvidence === 'function' ? graph.deriveAttemptEvidence(attemptId) : graph.deriveOperationEvidence(operationId);
+  const primary = ev.dispatch ?? ev.dispatches?.at(-1) ?? null;
+  if (!primary || (ev.receipt && ev.receipt.status !== 'unknown')) return unverified();
+  if (obs.envInstanceId !== primary.envInstanceId || obs.surfaceKey !== primary.surfaceKey || obs.coverage === 'empty_loading' || obs.coverage === 'access_denied') return unverified();
+  const opId = ev.decision?.operationId || operationId || primary.operationId;
+  const trustedReject = Boolean((Array.isArray(obs.trustedRejectedOperations) && obs.trustedRejectedOperations.includes(opId)) || (Array.isArray(obs.trustedRejectedAttempts) && obs.trustedRejectedAttempts.includes(primary.attemptId)));
+  if (trustedReject || obs.errorPage === true || Number(obs.httpStatus ?? obs.statusCode ?? 0) === 422) {
+    const rcpt = graph.reconcileAttempt ? graph.reconcileAttempt(primary.attemptId, { status: 'refused', code: 'RECONCILED_ERROR', error: 'trusted rejection' })
+      : graph.appendReceipt(createReceiptRecord({ attemptId: primary.attemptId, operationId: opId, status: 'refused', code: 'RECONCILED_ERROR', stateDelta: { changed: false, effectOccurred: false, structured: true, reconciled: true }, error: 'trusted rejection' }));
+    return Object.freeze({ status: 'confirmed_not_applied', verificationStatus: VERIFICATION_STATUS.CONFIRMED_FAILURE, canRetry: ev.decision?.operation?.idempotency === 'idempotent', reconciledReceipt: rcpt, message: 'Reconciled failure.' });
   }
-  const recipTok = normalizeTokens(ev.decision?.approvalBinding?.recipient ?? '')[0] ?? '';
-  const hasAck = obsNotices.some((n) => (n.kind === 'ack' || n.kind === 'delivery') && (!recipTok || normalizeTokens(n.text).includes(recipTok)));
+  const trustedOk = Boolean((Array.isArray(obs.trustedOperationReceipts) && obs.trustedOperationReceipts.includes(opId)) || (Array.isArray(obs.trustedAttemptReceipts) && obs.trustedAttemptReceipts.includes(primary.attemptId)));
   const [step, targetKey] = [ev.decision?.operation?.step ?? {}, ev.decision?.operation?.targetKey ?? ''];
-  const hasTypedVal = (step.do === 'type' || step.do === 'dictate') && step.text && ev.controlStateIn(ev.sourceObs, targetKey) !== String(step.text) && ev.controlStateIn(obs, targetKey) === String(step.text);
-  if (hasAck || hasTypedVal) {
-    const rcpt = graph.appendReceipt(createReceiptRecord({ attemptId: primary.attemptId, operationId, status: 'ok', code: 'RECONCILED_OK', stateDelta: { changed: true, effectOccurred: true, structured: true, reconciled: true }, notices: obsNotices }));
+  const [preState, postState] = [ev.controlStateIn(ev.sourceObs, targetKey), ev.controlStateIn(obs, targetKey)];
+  const hasTypedVal = (step.do === 'type' || step.do === 'dictate') && step.text !== undefined && preState !== String(step.text) && postState === String(step.text);
+  const hasTargetStateDelta = !ev.decision?.operation?.isCommit && targetKey && preState !== 'unknown' && postState !== 'unknown' && postState !== 'absent' && preState !== postState && (step.text === undefined || hasTypedVal);
+  if (trustedOk || hasTypedVal || hasTargetStateDelta) {
+    const rcpt = graph.reconcileAttempt ? graph.reconcileAttempt(primary.attemptId, { status: 'ok', code: 'RECONCILED_OK', observation: obs })
+      : graph.appendReceipt(createReceiptRecord({ attemptId: primary.attemptId, operationId: opId, status: 'ok', code: 'RECONCILED_OK', stateDelta: { changed: true, effectOccurred: true, structured: true, reconciled: true } }));
     return Object.freeze({ status: 'already_applied', verificationStatus: VERIFICATION_STATUS.CONFIRMED_SUCCESS, canRetry: false, reconciledReceipt: rcpt, message: 'Reconciled on target surface.' });
   }
   if (ev.decision?.operation?.idempotency === 'idempotent' && obs.coverage === 'full') {
-    const rcpt = graph.appendReceipt(createReceiptRecord({ attemptId: primary.attemptId, operationId, status: 'noop', code: 'RECONCILED_NOOP', stateDelta: { changed: false, effectOccurred: false, structured: true, reconciled: true } }));
+    const rcpt = graph.reconcileAttempt ? graph.reconcileAttempt(primary.attemptId, { status: 'noop', code: 'RECONCILED_NOOP', observation: obs })
+      : graph.appendReceipt(createReceiptRecord({ attemptId: primary.attemptId, operationId: opId, status: 'noop', code: 'RECONCILED_NOOP', stateDelta: { changed: false, effectOccurred: false, structured: true, reconciled: true } }));
     return Object.freeze({ status: 'safe_to_retry', verificationStatus: VERIFICATION_STATUS.UNKNOWN, canRetry: true, reconciledReceipt: rcpt, message: 'Safe to retry idempotent step.' });
   }
   return unverified();
