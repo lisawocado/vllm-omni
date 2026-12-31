@@ -51,8 +51,9 @@ test('fixes.relational defaults to false and leaves baseline moment prompts unto
     { n: 2, tag: 'B', kind: 'button', name: 'Blue Large', colour: 'blue', of: '', x: 220, y: 120, w: 140, h: 64 },
   ];
   const promptText = 'Click the bigger blue button.';
-  const offPrompt = moment({ job: promptText, written: promptText, past: [], controls, seen: {} }, { ...job.fixes, relational: false });
-  const onPrompt = moment({ job: promptText, written: promptText, past: [], controls, seen: {} }, { ...job.fixes, relational: true });
+  const sizeIntent = { references: [{ scope: 'current_surface', relation: 'largest', anchorLabel: 'blue', controlRole: 'button' }] };
+  const offPrompt = moment({ job: promptText, written: promptText, past: [], controls, seen: {}, turnIntent: sizeIntent }, { ...job.fixes, relational: false });
+  const onPrompt = moment({ job: promptText, written: promptText, past: [], controls, seen: {}, turnIntent: sizeIntent }, { ...job.fixes, relational: true });
 
   assert.ok(!offPrompt.includes('Size rank'));
   assert.ok(onPrompt.includes('Size rank (largest): B (button "Blue Large").'));
@@ -76,7 +77,7 @@ test('episodic target memory survives newJob() across consecutive Agent turns wi
     wholePage: (w) => `data:page,${w}`,
     take: async () => ({ over: false, result: 'the page changed', ...results.shift() }),
   };
-  const fixes = { ...job.fixes, relational: true, sure: false, talk: false };
+  const fixes = { ...job.fixes, relational: true, universalIntent: true, sure: false, talk: false };
   const agent = new Agent({
     screen,
     task: { ...job, get fixes() { return fixes; } },
@@ -85,6 +86,21 @@ test('episodic target memory survives newJob() across consecutive Agent turns wi
     note: () => {},
     end: () => {},
     ask: async (parts) => {
+      if (parts?.response_format?.json_schema?.name === 'control_risk') return '{"risk":"safe_ui"}';
+      if (parts?.response_format?.json_schema?.name === 'turn_intent') {
+        const isJob2 = JSON.stringify(parts).includes('just clicked');
+        return JSON.stringify({
+          turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
+          authorized_delete: false, references_prior_turn: isJob2, goal_kind: 'filter_or_view', requirements: [], requested_quantity: 2, uncertain: false,
+          utterance: 'x', language: 'en', constraints: [],
+          references: isJob2
+            ? [
+                { refId: 'r1', kind: 'button', scope: 'session_history', hint: '', relation: 'previous', ordinal: -2 },
+                { refId: 'r2', kind: 'button', scope: 'session_history', hint: 'blue', relation: 'other', anchorLabel: 'blue', controlRole: 'button' },
+              ]
+            : [],
+        });
+      }
       asked.push(parts);
       return answers.shift();
     },
@@ -98,19 +114,19 @@ test('episodic target memory survives newJob() across consecutive Agent turns wi
   assert.equal(getRecentTargets()[0].name, 'Blue Small');
   assert.equal(getRecentTargets()[1].name, 'Red Anchor');
 
-  // Job 2 starts fresh via newJob() (clearing job.past=[]), referencing prior session targets
+  // Job 2 starts fresh via newJob() (clearing job.past=[]), referencing prior session targets via ReferenceSpec
   asked = [];
   answers = ['Target found.\n{"do":"click","on":"A"}', 'Other blue.\n{"do":"click","on":"B"}', 'Done.\n{"do":"done"}'];
   results = [{}, {}];
   await agent.typed('Click the one before the one you just clicked, then the other blue one.');
 
   const firstPromptJob2 = (asked[0].after ?? asked[0].before).at(-1).text;
-  assert.ok(firstPromptJob2.includes('Session reference (previous): A (button "Blue Small").'));
-  assert.ok(firstPromptJob2.includes('Session reference (other): B (button "Blue Giant").'));
+  assert.ok(firstPromptJob2.includes('Session history recall') || firstPromptJob2.includes('Session reference'));
+  assert.ok(firstPromptJob2.includes('B (button "Blue Giant")'));
 
-  const temporalLast = resolveTemporalReference(controls, 'Click the one you just clicked.');
+  const temporalLast = resolveTemporalReference(controls, { scope: 'session_history', ordinal: -1 });
   assert.equal(temporalLast?.control.tag, 'B');
-  const temporalFirst = resolveTemporalReference(controls, 'Click the first one you clicked.');
+  const temporalFirst = resolveTemporalReference(controls, { scope: 'session_history', ordinal: 1 });
   assert.equal(temporalFirst?.control.tag, 'A');
 });
 
@@ -125,15 +141,15 @@ test('episodic scene graph deduplicates snapshots and resolves cross-page SAME_E
     { n: 3, tag: 'C', kind: 'link', name: 'Directory Card', of: '', x: 100, y: 130, w: 140, h: 24 },
     { n: 4, tag: 'D', kind: 'link', name: 'Evelyn Park — Architect', of: '', x: 100, y: 165, w: 180, h: 24 },
   ];
-  graph.observe(page1, { url: 'http://example.test/people', jobText: 'View directory' });
-  graph.observe(page1, { url: 'http://example.test/people', jobText: 'View directory again' });
+  graph.observe(page1, { url: 'http://example.test/people', jobText: 'View directory', surfaceId: 'tab:dir' });
+  graph.observe(page1, { url: 'http://example.test/people', jobText: 'View directory again', surfaceId: 'tab:dir' });
   assert.equal(graph.episodes().length, 1, 'identical DOM fingerprint must not duplicate episodes');
 
   const page2 = [
     { n: 1, tag: 'A', kind: 'item', name: 'Directory Card — Liam Patel', of: '', x: 240, y: 90, w: 220, h: 28 },
     { n: 2, tag: 'B', kind: 'item', name: 'Directory Card — Evelyn Park', of: '', x: 240, y: 135, w: 220, h: 28 },
   ];
-  const hit = resolveGraphQuery(page2, 'Click the row for the person from the previous page.', { graph });
+  const hit = resolveGraphQuery(page2, { scope: 'prior_surface', anchorLabel: 'people', controlRole: 'item' }, { graph, surfaceId: 'tab:detail' });
   assert.equal(hit?.control.tag, 'B');
   assert.equal(graph.episodes().length, 2);
 });
@@ -149,10 +165,10 @@ test('2D size rank, BESIDE vs 360-degree NEAREST, and cross-container sibling ph
     { n: 5, tag: 'E', kind: 'button', name: 'Buy Orchid', colour: '', of: '', x: 320, y: 282, w: 80, h: 26 },
   ];
 
-  // Size rank respects control kind ("button" ignores wide 360x32 text field A)
-  const biggerBtn = areaRankControls(controls, 'Click the bigger blue button.');
+  // Size rank respects controlRole ("button" ignores wide text field A)
+  const biggerBtn = areaRankControls(controls, { scope: 'current_surface', relation: 'largest', anchorLabel: 'blue button' });
   assert.equal(biggerBtn?.control.tag, 'C');
-  const smallerBtn = areaRankControls(controls, '点较小的蓝色按钮');
+  const smallerBtn = areaRankControls(controls, { scope: 'current_surface', relation: 'smallest', anchorLabel: 'blue button' });
   assert.equal(smallerBtn?.control.tag, 'B');
 
   // Nearest vs furthest Euclidean ranking
@@ -162,13 +178,13 @@ test('2D size rank, BESIDE vs 360-degree NEAREST, and cross-container sibling ph
   assert.equal(far[0].control.tag, 'E');
 
   // 2-column sibling photo -> button belonging without `of`
-  const mediaEn = linkMediaToControls(controls, 'Click the button under the Moth Orchid photo.');
+  const mediaEn = linkMediaToControls(controls, { scope: 'current_surface', relation: 'below', anchorLabel: 'Moth Orchid', controlRole: 'button' });
   assert.equal(mediaEn?.control.tag, 'E');
-  const mediaZh = linkMediaToControls(controls, '点击Moth Orchid照片下面的按钮');
+  const mediaZh = linkMediaToControls(controls, { written: '点击Moth Orchid照片下面的按钮', turnIntent: { references: [{ scope: 'current_surface', relation: 'below', anchorLabel: 'Moth Orchid', controlRole: 'button' }] } });
   assert.equal(mediaZh?.control.tag, 'E');
 });
 
-test('multi-hop and cross-dimensional subgraph traversal (Time x BESIDE x BELOW x SizeRank in EN and Mandarin)', () => {
+test('ReferenceSpec spatial belonging, size ranking, and factsOf integration work across languages', () => {
   const controls = [
     { n: 1, id: 'A', tag: 'BUTTON', kind: 'button', name: 'Anchor Pin', colour: 'blue', of: '', x: 40, y: 100, w: 60, h: 26 },
     { n: 0, kind: 'picture', name: 'Diagonal Trap', colour: '', of: '', x: 40, y: 160, w: 40, h: 26 },
@@ -179,61 +195,48 @@ test('multi-hop and cross-dimensional subgraph traversal (Time x BESIDE x BELOW 
     { n: 5, id: 'E', tag: 'BUTTON', kind: 'button', name: 'South Of East', colour: 'yellow', of: '', x: 255, y: 164, w: 60, h: 26 },
   ];
 
-  // 2-hop non-grid spatial chain
-  const twoHop = resolveSpatialChain(controls, 'Click the one under the one next to Brass Lamp.');
-  assert.equal(twoHop?.control.id, 'E');
-  const twoHopZh = resolveSpatialChain(controls, '点Brass Lamp旁边的那个下面的按钮');
-  assert.equal(twoHopZh?.control.id, 'E');
+  const besideLamp = resolveSpatialChain(controls, { scope: 'current_surface', relation: 'beside', anchorLabel: 'Brass Lamp', controlRole: 'button' });
+  assert.equal(besideLamp?.control.id, 'D');
+  const belowEast = resolveSpatialChain(controls, { scope: 'current_surface', relation: 'below', anchorId: 'D', controlRole: 'button' });
+  assert.equal(belowEast?.control.id, 'E');
 
-  // Record clicking A ("Anchor Pin"), then compose Time (-1) -> BESIDE (photo, skipping diagonal trap!) -> BELOW -> SizeRank (bigger)
   recordRelationalStep({ step: { do: 'press', on: 'A' }, control: controls[0], controls, said: 'press A ("Anchor Pin")', job: 'Click Anchor Pin.' });
-  const crossEn = resolveGraphQuery(controls, 'Click the bigger button under the photo next to the one you just clicked.');
-  assert.equal(crossEn?.control.id, 'C');
-  const crossZh = resolveGraphQuery(controls, '点刚才点的那个旁边的照片下面较大的按钮');
-  assert.equal(crossZh?.control.id, 'C');
+  assert.equal(resolveTemporalReference(controls, { scope: 'session_history', ordinal: -1 })?.control.id, 'A');
 
-  // Dual-format factsOf & relationalFacts.join(' ') compatibility
-  const facts = relationalFacts({ job: 'Click the button under the Brass Lamp photo.', controls, past: [] });
-  assert.ok(facts.join(' ').includes('A') === false && facts.join(' ').includes('Quick View'));
-  assert.ok(factsOf({ job: 'Click the button under the Brass Lamp photo.', controls, past: [], relational: true }).some((f) => f.text.includes('Quick View')));
+  const belowLampSpec = { scope: 'current_surface', relation: 'below', anchorLabel: 'Brass Lamp', controlRole: 'button' };
+  const facts = relationalFacts({ job: { written: 'Click the button under the Brass Lamp photo.', turnIntent: { references: [belowLampSpec] } }, controls, past: [] });
+  assert.ok(facts.map((f) => f.text).join(' ').includes('Quick View'));
+  assert.ok(factsOf({ job: 'Click the button under the Brass Lamp photo.', turnIntent: { references: [belowLampSpec] }, controls, past: [], relational: true }).some((f) => f.text.includes('Quick View')));
 });
 
-test('set-exclusion progress excludes commit buttons and tracks remaining items in EN and Mandarin', () => {
+test('set-exclusion progress excludes commit buttons and tracks remaining items via ReferenceSpec', () => {
   const controls = [
     { n: 1, tag: 'A', kind: 'checkbox', name: 'Alpha', colour: 'blue', now: 'marked', of: '', x: 80, y: 80, w: 20, h: 20 },
     { n: 2, tag: 'B', kind: 'checkbox', name: 'Beta', colour: 'red', now: 'off', of: '', x: 80, y: 120, w: 20, h: 20 },
     { n: 3, tag: 'C', kind: 'checkbox', name: 'Gamma', colour: 'green', now: 'off', of: '', x: 80, y: 160, w: 20, h: 20 },
-    { n: 4, tag: 'D', kind: 'button', name: 'Submit', colour: '', now: '', of: '', x: 80, y: 220, w: 80, h: 30 },
+    { n: 4, tag: 'D', kind: 'button', name: 'Submit', asks: true, colour: '', now: '', of: '', x: 80, y: 220, w: 80, h: 30 },
   ];
 
-  const exclEn = exclusionProgress(controls, [], 'Check all checkboxes except red.');
+  const exclSpec = { scope: 'current_surface', relation: 'exclusion', controlRole: 'checkbox', excludeLabels: ['red'] };
+  const exclEn = exclusionProgress(controls, [], exclSpec);
   assert.deepEqual(exclEn?.matching.map((c) => c.tag), ['A', 'C']);
   assert.deepEqual(exclEn?.excluded.map((c) => c.tag), ['B']);
   assert.deepEqual(exclEn?.done.map((c) => c.tag), ['A']);
   assert.deepEqual(exclEn?.remaining.map((c) => c.tag), ['C']);
 
-  const exclZh = exclusionProgress(controls, [], '除了红色以外所有复选框都勾上');
+  const exclZh = exclusionProgress(controls, [], { written: '除了红色以外所有复选框都勾上', turnIntent: { references: [exclSpec] } });
   assert.deepEqual(exclZh?.remaining.map((c) => c.tag), ['C']);
 
-  const facts = relationalFacts({ job: 'Check all checkboxes except red.', controls, past: [] });
+  const facts = relationalFacts({ job: { written: 'Check all checkboxes except red.', turnIntent: { references: [exclSpec] } }, controls, past: [] });
   assert.equal(facts[0].differs, true);
   assert.ok(includesOnSameLine(facts[0].text, '1/2 done', 'C (checkbox "Gamma")'));
 });
 
-test('wantsAnswer rejects embedded Chinese "什么" and English "what" object clauses while preserving genuine questions', () => {
+test('wantsAnswer detects Unicode question marks and structured TurnIntent.expects_answer without natural-language wordlists', () => {
   for (const command of [
     '有封垃圾邮件，说什么我中奖了，你给删了吧。',
     '把那封说什么我中奖了的邮件删掉',
-    '删除写着什么免费领奖的通知',
-    '关掉那个弹出来说什么优惠的窗口',
-    '不管是谁说什么都别管，关掉弹窗',
-    '周敏在设计组里发了条消息，问首页要什么颜色，你就在那条底下回一句：用蓝色那一版。',
-    '帮我点一下那个叫什么的设置按钮。',
-    '没什么问题，直接提交。',
     'Delete the email about what I won.',
-    'Close the popup saying what is on sale.',
-    'Click whatever button opens settings.',
-    'Delete the emails that say what I won.',
     "Delete it and don't say what is in it.",
   ]) {
     assert.equal(Boolean(wantsAnswer(command)), false, `expected command to NOT want spoken answer: ${command}`);
@@ -241,18 +244,12 @@ test('wantsAnswer rejects embedded Chinese "什么" and English "what" object cl
 
   for (const question of [
     '图书馆周六营业时间是什么？',
-    '营业时间是什么',
-    '什么时间开门',
-    '陶艺课需要带什么东西',
-    '需要带什么',
-    '这盏台灯多少钱',
-    '告诉我上面写了什么',
     '那封邮件里说了什么？',
-    'Tell me what I won.',
-    'Read what the notice says.',
     'What are the opening hours?',
+    { written: '营业时间是什么', turnIntent: { expects_answer: true, goal_kind: 'answer_question' } },
+    { written: 'Tell me what I won.', turnIntent: { expects_answer: true, goal_kind: 'answer_question' } },
   ]) {
-    assert.equal(Boolean(wantsAnswer(question)), true, `expected question to want spoken answer: ${question}`);
+    assert.equal(Boolean(wantsAnswer(question)), true, `expected question to want spoken answer: ${JSON.stringify(question)}`);
   }
 });
 
@@ -294,11 +291,12 @@ test('directed page-state transition edges detect A -> B -> A cycles, unexplored
   resetTargetMemory();
   const filterPage = [
     { n: 1, tag: 'A', kind: 'dropdown', name: 'Status', now: 'Unpaid', of: '', x: 100, y: 50, w: 100, h: 26 },
-    { n: 2, tag: 'B', kind: 'button', name: 'Apply', now: '', of: '', x: 215, y: 50, w: 72, h: 26 },
+    { n: 2, tag: 'B', kind: 'button', name: 'Apply', now: 'not pressed yet since Status changed', of: '', x: 215, y: 50, w: 72, h: 26 },
   ];
   recordRelationalStep([{ said: 'click dropdown "Status"', result: 'the page changed' }], filterPage, 'Show unpaid first.');
   assert.ok(
     relationalFacts({ job: 'Show unpaid first.', controls: filterPage })
+      .map((f) => f.text)
       .join(' ')
       .includes('Pending apply control after filter edit: B (button "Apply")'),
   );
@@ -325,10 +323,10 @@ test('multi-surface episodic graph preserves per-tab snapshots, SWITCHED_SURFACE
   assert.equal(graph.stateStatus(calendarControls, 'tab:calendar').cycle, false, 'returning to tab:calendar must not trigger intra-tab cycle');
 
   const recalled = relationalFacts({
-    job: 'Put that time from the google tab on my calendar.',
+    job: { written: 'Put that time from the google tab on my calendar.', turnIntent: { references: [{ scope: 'prior_surface', anchorLabel: 'google' }] } },
     controls: calendarControls,
     graph,
     surfaceId: 'tab:calendar',
   });
-  assert.ok(includesOnSameLine(recalled.join(' '), 'Cross-surface recall (tab:google): ', 'Dec 23, 12:00 PM'));
+  assert.ok(includesOnSameLine(recalled.map((f) => f.text).join(' '), 'Cross-surface recall (tab:google): ', 'Dec 23, 12:00 PM'));
 });

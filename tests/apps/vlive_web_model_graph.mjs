@@ -665,7 +665,7 @@ test('N=2 cross-dialect planners collaborate via iterate (propose_critique & deb
   const nonTextToggle = thing(9, 'checkbox', 'Pin entry', { id: 'pin-entry', type: 'checkbox', isPersonal: true, x: 60, y: 300, w: 18, h: 18 });
   assert.equal(isSensitiveControl(nonTextToggle), false, 'checkbox control must never trigger PERSONAL_REFUSAL');
   assert.equal(isSensitiveControl(thing(10, 'button', 'Reset password', { x: 80, y: 80, w: 90, h: 24 })), false, 'non-text button mentioning password must not be blocked');
-  assert.equal(isSensitiveControl(thing(11, 'text field', 'Card number', { x: 80, y: 120, w: 140, h: 24 })), true, 'text field for card number stays sensitive');
+  assert.equal(isSensitiveControl(thing(11, 'text field', 'Card number', { autocomplete: 'cc-number', x: 80, y: 120, w: 140, h: 24 })), true, 'text field for card number stays sensitive');
   assert.equal(canonicalizePointStep({ do: 'click', x: 60, y: 300 }, [nonTextToggle]).blockedReason, undefined, 'point click on checkbox must not set blockedReason');
   // #384/#386 (clinic.switch_doctor): model-agnostic dropdown option snapping in canonicalizePointStep/planToWireText + same-text type falsification
   const docControls = [
@@ -816,7 +816,7 @@ test('Gmail-style hierarchical custom roles compile into O(1) route closures, to
 test('Coordinate-to-DOM safety grounding blocks raw [x, y] and MolmoWeb2 <point> bypasses on Place Order and password fields, and multi-server HTTP Session works end-to-end', async () => {
   const controls = [
     thing(1, 'item', 'Order Summary Card', { x: 160, y: 120, w: 260, h: 120 }),
-    thing(2, 'button', 'Place Order', { x: 160, y: 120, w: 90, h: 26 }),
+    thing(2, 'button', 'Place Order', { asks: true, x: 160, y: 120, w: 90, h: 26 }),
     thing(3, 'password field', 'Account Password', { x: 160, y: 240, w: 140, h: 28 }),
     thing(4, 'button', 'Open Details', { x: 400, y: 120, w: 90, h: 26 }),
   ];

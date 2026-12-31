@@ -185,11 +185,11 @@ export function authorizeOperation({ proposal, intent = null, observation = null
   const decide = (verdict, reason) => createDecisionRecord({ proposalId: proposal?.proposalId, intentId: intent?.intentId, operationId, verdict, operation, approvalBinding, reason });
 
   if (refusedReason) return decide('refused', refusedReason);
-  if (step.invalidReason === 'missing_key' || ((actionKind === 'key' || actionKind === 'hotkey') && !step.key)) return decide('refused', 'missing_key');
-  if (step.blockedReason) return decide('refused', step.blockedReason);
   if ((isSensitiveTarget && ['type', 'dictate', 'click', 'drag'].includes(actionKind)) || isPanPayload) return decide('refused', 'sensitive_control');
   if (isDragCommit) return decide('refused', 'drag_commit_control');
   if (keyAuth && !keyAuth.ok) return decide('refused', keyAuth.refuse);
+  if (step.invalidReason === 'missing_key' || ((actionKind === 'key' || actionKind === 'hotkey') && !step.key)) return decide('refused', 'missing_key');
+  if (step.blockedReason) return decide('refused', step.blockedReason);
   const opsList = resolveAllowedOps(screen, observation, supportedOps), opsSet = opsList ? new Set(opsList) : null;
   if (opsSet && !['dictate', 'unsay', 'done'].includes(actionKind) && !(actionKind === 'wait' && (opsSet.has('wait') || opsSet.has('scroll'))) && !opsSet.has(actionKind) && !(actionKind === 'key' && opsSet.has('hotkey'))) return decide('refused', `unsupported_operation:${actionKind}`);
   if ((observation?.coverage === 'empty_loading' || observation?.coverage === 'access_denied') && ['click', 'type', 'dictate', 'drag', 'key', 'hover'].includes(actionKind)) return decide('refused', `unobservable_surface:${observation.coverage}`);
@@ -219,7 +219,7 @@ export function authorizeOperation({ proposal, intent = null, observation = null
   }
   if (priorApproval && ((isCommit && priorApproval.requiredCommitScope === 'cart_or_draft') || !approvalMatches(priorApproval, approvalBinding))) return decide('refused', 'approval_binding_mismatch');
   if (!priorApproval && (intent?.permissions?.withholdsCommit || intent?.permissions?.authorizedCommit === 'none') && isCommit) return decide('held', 'withholds_commit');
-  if (!priorApproval && isCommit && (requiresApproval || askCommits || Object.hasOwn(STEP_HIGH_RISKS, rawPropStep?.risk) || Object.hasOwn(STEP_HIGH_RISKS, rawPropStep?.controlRisk))) return decide('held', heldReason || 'awaiting_authorization');
+  if (!priorApproval && (requiresApproval || (isCommit && (askCommits || Object.hasOwn(STEP_HIGH_RISKS, rawPropStep?.risk) || Object.hasOwn(STEP_HIGH_RISKS, rawPropStep?.controlRisk))))) return decide('held', heldReason || 'awaiting_authorization');
   if (heldReason) return decide(Object.hasOwn(HOLD_REASONS, heldReason) ? 'held' : 'refused', heldReason);
   for (const hook of getGraphHooks('authorizeCheck')) { const res = hook({ proposal, intent, observation, operation, approvalBinding }); if (res?.verdict && res.verdict !== 'authorized') return decide(res.verdict, res.reason || 'hook_blocked'); }
   return decide('authorized', 'ok');
@@ -305,13 +305,16 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
   if (signal?.aborted) return { outcome: { result: 'nothing was done: aborted', receiptStatus: 'refused' }, receipt: null, decision: null, effectiveHeld: { result: 'nothing was done: aborted' }, transportDropped: false, haltLostAck: false };
   const expectedEpoch = turnEpoch ?? job?.turnEpoch;
   syncJobIntent(job);
-  const current = normalizeActionStep(stripUntrustedStepFlags(rawCurrent));
+  const rawClean = stripUntrustedStepFlags(rawCurrent);
+  const current = normalizeActionStep(rawClean);
+  if (index > 0 && curHeld) return { breakBatch: true };
+  const isMetaStep = current?.do === 'done' || current?.do === 'tell';
   const [graph, obs] = [job.executionGraph, job.latestObs ?? recordScreenObservation(job, screen, pageEpoch)];
-  const proposal = current ? graph.appendProposal({ turnId: `${job.jobId}:r${job.taskRevision}`, intentId: job.currentIntent?.intentId, sourceObsId: obs?.obsId, proposedStep: current, said: curSaid }) : null;
+  const propRisk = rawClean?.risk ?? curHeld?.asks?.step?.risk ?? (curHeld?.asks && curHeld.asks.requiredCommitScope !== 'cart_or_draft' ? 'irreversible_commit' : undefined);
+  const proposal = current && !isMetaStep ? graph.appendProposal({ turnId: `${job.jobId}:r${job.taskRevision}`, intentId: job.currentIntent?.intentId, sourceObsId: obs?.obsId, proposedStep: propRisk ? { ...current, risk: propRisk } : current, said: curSaid }) : null;
   if (curHeld?.asks) {
-    if (index > 0) return { breakBatch: true };
     const [questionId, rawWords] = [String(curHeld.asks.questionId || `q_${proposal?.proposalId || Date.now()}`), String(curHeld.asks.words ?? '')];
-    const authDec = proposal && graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, requiresApproval: true, questionId, taskRevision: job.taskRevision, screen, fixes }));
+    const authDec = proposal && graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, requiresApproval: true, questionId, heldReason: curHeld.code || 'awaiting_authorization', taskRevision: job.taskRevision, screen, fixes }));
     if (authDec?.verdict !== 'refused') {
       const words = authDec?.operation?.unverifiedPriorAttempt && !rawWords.startsWith(UNVERIFIED_CONFIRM_WARN) ? `${UNVERIFIED_CONFIRM_WARN}${rawWords}` : rawWords;
       job.asks = Object.freeze({ ...curHeld.asks, words, questionId, approvalBinding: authDec?.approvalBinding ?? null, requiredCommitScope: authDec?.operation?.isCommit ? 'submit_or_pay' : 'cart_or_draft' });
@@ -321,12 +324,11 @@ export async function runAuthorizedStep({ job, screen, pageEpoch, current: rawCu
     return { outcome: refusedHeld, receipt: null, decision: authDec, effectiveHeld: refusedHeld, transportDropped: false, haltLostAck: false };
   }
   if (curHeld?.ends) {
-    if (index > 0) return { breakBatch: true };
-    if (curHeld.isDone && (current?.do === 'done' || current?.do === 'tell')) job.state = 'done';
-    else { if (curHeld.isDone) job.state = 'halted'; if (proposal) graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, heldReason: curHeld.ends, taskRevision: job.taskRevision, screen, fixes })); }
+    if (curHeld.isDone && isMetaStep) job.state = 'done';
+    else { if (curHeld.isDone) job.state = 'halted'; if (proposal) graph.appendDecision(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, heldReason: curHeld.code || curHeld.ends, taskRevision: job.taskRevision, screen, fixes })); }
     return { ends: curHeld.ends };
   }
-  if (curHeld && index > 0) return { breakBatch: true };
+  if (isMetaStep && curHeld) return { outcome: curHeld, receipt: null, decision: null, effectiveHeld: curHeld, transportDropped: false, haltLostAck: false };
   const [liveEnv, liveSurf, liveDoc] = [String(screen?.envInstanceId ?? screen?.source?.envInstanceId ?? 'web:default'), String(screen?.surfaceKey ?? screen?.source?.surfaceKey ?? screen?.source?.surfaceId ?? 'tab:active'), screen?.docGeneration ?? screen?.source?.docGeneration ?? screen?.source?.windowGeneration];
   const expScope = job.__plannedScope ?? obs;
   const scopeChanged = Boolean(!curHeld && expScope && (liveEnv !== expScope.envInstanceId || liveSurf !== expScope.surfaceKey || (liveDoc !== undefined && Number(liveDoc) !== Number(expScope.docGeneration))));
@@ -366,10 +368,10 @@ function findPrimaryGameBox(controls = [], sample = null) {
 
 function violatesMixedPageGameplayGoalFit(job, step, resolvedControl, controls = [], sample = null) {
   const act = String(step?.do ?? '');
-  if (!resolvedControl || !['click', 'drag', 'hover', 'type', 'dictate'].includes(act)) return false;
+  if (!String(job?.currentIntent?.rawUtterance ?? '').trim() || !resolvedControl || !['click', 'drag', 'hover', 'type', 'dictate'].includes(act)) return false;
   const kind = String(resolvedControl.kind ?? '').toLowerCase();
   if (resolvedControl.cell?.grid?.isGameBoard || kind === 'board' || (kind === 'drawing' && resolvedControl.isCanvas)) return false;
-  if (!['type', 'dictate'].includes(act) && !resolvedControl.asks && !isCommitControl(resolvedControl) && !isSensitiveControl(resolvedControl)) {
+  if (!['type', 'dictate'].includes(act) && !isSensitiveControl(resolvedControl)) {
     const [gBox, cBox] = [findPrimaryGameBox(controls, sample), boxOfControl(resolvedControl)];
     if (gBox && cBox) {
       const [cx, cy] = [cBox[0] + cBox[2] / 2, cBox[1] + cBox[3] / 2];
@@ -401,11 +403,11 @@ export async function executeKernelStep({ job, screen, pageEpoch = 0, step: rawI
   if (source === 'duplex_act' && !Object.hasOwn(DUPLEX_ACT_OPS, String(step.do || ''))) refusedReason = `unsupported_duplex_operation:${step.do || 'unknown'}`;
   else if ((step.do === 'type' || step.do === 'dictate') && (isPanOrMaskedSecret(step.text) || (typeTarget && (typeTarget.redacted || isSensitiveControl(typeTarget))))) refusedReason = 'sensitive_control';
   else if (step.do === 'type' && !targetCtrl && envKind === 'web') refusedReason = 'missing_target';
-  else if (source === 'duplex_act' && !gameActive && !(step.do === 'click' && resolved.control && !isSensitiveControl(resolved.control))) refusedReason = 'inactive_game_surface';
+  else if (source === 'duplex_act' && !gameActive && !(step.do === 'click' && resolved.control && !resolved.control.asks && !isCommitControl(resolved.control) && !isSensitiveControl(resolved.control))) refusedReason = 'inactive_game_surface';
   else if (source === 'duplex_act' && gameActive && violatesMixedPageGameplayGoalFit(job, step, targetCtrl, obs?.controls, sample)) refusedReason = 'outside_gameplay_goal_scope';
   else if (gameActive && job.gameplay) { const blocked = job.gameplay.isMoveBlocked(step, job.__gameplayStateSig); if (blocked?.blocked) refusedReason = blocked.reason || 'blocked_on_unchanged_game_state'; }
   const requiresApproval = Boolean(!refusedReason && (source === 'duplex_act' || fixes?.asks !== false) && (isStepCommit(rawStep, targetCtrl, obs) || isStepCommit(step, targetCtrl, obs)));
-  const reserved = job.executionGraph.authorizeAndReserveDispatch({ proposal, intent: job.currentIntent, observation: obs, requiresApproval, askCommits: source === 'duplex_act' || fixes?.asks !== false, refusedReason, taskRevision: job.taskRevision, screen });
+  const reserved = job.executionGraph.authorizeAndReserveDispatch({ proposal, intent: job.currentIntent, observation: obs, requiresApproval, ...(requiresApproval && { questionId: `q_${proposal.proposalId}` }), askCommits: source === 'duplex_act' || fixes?.asks !== false, refusedReason, taskRevision: job.taskRevision, screen });
   return { ...reserved.decision, decision: reserved.decision, dispatch: reserved.dispatch, notKnownText };
 }
 

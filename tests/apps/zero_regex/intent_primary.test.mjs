@@ -137,12 +137,13 @@ test('agreed() & listen() classify multilingual affirmative synonyms and "nah" /
   assert.equal(await agreed(ctx, asked, 'no', sig), false);
   assert.equal(intentCalls, beforeCalls, 'bare canonical yes/no must make 0 extra HTTP calls');
 
-  // Legacy mock compatibility when universalIntent === false or put returns step JSON
+  // Legacy mock compatibility when universalIntent === false: bare wire 'yes!' / 'no' fast-path makes 0 calls, while prose calls put()
   let legacyCalls = 0;
   const legacyCtx = { fixes: { universalIntent: false }, note() {}, put: async () => (legacyCalls++, '{"do":"done"}') };
-  assert.equal(await agreed(legacyCtx, asked, 'Yes, please!', sig), true);
-  assert.equal(await agreed(legacyCtx, asked, 'nah', sig), false);
+  assert.equal(await agreed(legacyCtx, asked, 'Yes!', sig), true);
+  assert.equal(await agreed(legacyCtx, asked, 'No.', sig), false);
   assert.equal(legacyCalls, 0);
+  assert.equal(await agreed(legacyCtx, asked, 'nah', sig), false);
 
   // listen() reuses TurnIntent from agreed() on nuanced refusal without duplicate queryTurnIntent call
   let classifyCount = 0;
@@ -416,11 +417,12 @@ test('guard.mjs & careful/meant.mjs consult TurnIntent and OutcomeIR first acros
   );
   const sevenReqs = ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7'];
   for (const auth of ['none', 'cart_or_draft', false]) {
-    const ir = turnIntentToIntentIR({ turn_act: 'task', expects_answer: false, authorized_commit: auth, withholds_commit: true, authorized_delete: false, references_prior_turn: true, goal_kind: 'edit_fields', requirements: sevenReqs, target_reference: 'temporal:first', requested_quantity: 2 }, 'use blue');
+    const ir = turnIntentToIntentIR({ turn_act: 'task', expects_answer: false, authorized_commit: auth, withholds_commit: auth === 'none', authorized_delete: false, references_prior_turn: true, goal_kind: 'edit_fields', requirements: sevenReqs, target_reference: 'temporal:first', requested_quantity: 2 }, 'use blue');
     const rt = parseTurnIntent(ir.turnIntent);
     assert.deepEqual([rt.authorized_commit, rt.requirements.length, rt.target_reference, rt.requested_quantity], [auth === false ? 'none' : auth, 7, 'temporal:first', 2]);
   }
-  assert.equal(turnIntentToIntentIR({ turn_act: 'stop', expects_answer: false, authorized_commit: false, withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields' }, 'Stop ordering honey').turnIntent.uncertain, true);
+  assert.equal(parseTurnIntent(turnIntentToIntentIR({ turn_act: 'task', expects_answer: false, authorized_commit: 'cart_or_draft', withholds_commit: true, authorized_delete: false, references_prior_turn: false, goal_kind: 'prepare_or_cart' }, 'hold off').turnIntent).authorized_commit, 'none');
+  assert.equal(turnIntentToIntentIR({ turn_act: 'stop', expects_answer: false, authorized_commit: false, withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields', uncertain: true }, 'Stop ordering honey').turnIntent.uncertain, true);
   assert.equal(normalizeCodeSwitchedWritten('選択してください', 'Select'), '選択してください');
   const seenPrompts = [];
   await queryTurnIntent({ classifyIntent: (t) => { seenPrompts.push(t); return null; } }, 'type this\n\nNote: do not send');

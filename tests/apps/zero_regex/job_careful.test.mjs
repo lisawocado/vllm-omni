@@ -159,10 +159,10 @@ test('careful/index uses OutcomeIR, ValueConstraint, DOM control fields, and Int
   const counterPast = [{ said: 'click the cell in row "Row 1", column "Count" ("1")', result: 'the page changed: row "Row 1", column "Count" now says "2"', held: false }];
   assert.equal(takesBack(counterPast, { do: 'click', on: 7 }, counterSaid, 'Set row 1 count to 3.', { kind: 'cell' }), undefined);
   assert.equal(wantsTwice({ allowRepeat: true }), true);
-  assert.equal(TAKES_BACK.test('Remove from list'), true);
+  assert.equal(TAKES_BACK.test({ undoes: true }), true);
 
   // Completion helpers
-  assert.deepEqual(partsIn({ parts: ['ouvrir l’onglet', 'sauf les archives'] }), ['ouvrir l’onglet, sauf les archives']);
+  assert.deepEqual(partsIn({ parts: ['ouvrir l’onglet, sauf les archives'] }), ['ouvrir l’onglet, sauf les archives']);
   assert.deepEqual(openIn({ open: [2] }, ['part A', 'part B']), ['part B']);
   assert.equal(isMade('The job: test').includes('JSON'), true);
   assert.equal(whichIsTrue('The job: test').includes('{"true": 1}'), true);
@@ -171,8 +171,8 @@ test('careful/index uses OutcomeIR, ValueConstraint, DOM control fields, and Int
   assert.equal(isSecond({ true: 2 }), true);
   assert.equal(isMissing('Missing item.\n{"done": false}').includes('Missing item.'), true);
   assert.equal(marksAt([{ said: 's', result: 'the page changed: the drawing looks different there now', held: false, at: [10, 10] }], { x: 11, y: 11 }, 's').isOn, true);
-  assert.equal(hasAllThere({ do: 'click', on: 1, why: 'It is already done, nothing is missing and I press optional badge.' }, [{ n: 1, kind: 'button', name: 'Optional badge' }]).includes('nothing is missing'), true);
-  assert.equal(takesAway({ do: 'click', on: 1 }, [{ n: 1, kind: 'button', name: 'Remove from list', of: 'Harbour tour' }], 'Add the harbour tour.').includes('takes back'), true);
+  assert.equal(hasAllThere({ do: 'click', on: 1, alreadyComplete: true, why: 'It is already done, nothing is missing and I press optional badge.' }, [{ n: 1, kind: 'button', name: 'Optional badge' }]).includes('nothing is missing'), true);
+  assert.equal(takesAway({ do: 'click', on: 1 }, [{ n: 1, kind: 'button', name: 'Remove from list', of: 'Harbour tour', undoes: true }], 'Add the harbour tour.').includes('takes back'), true);
 });
 
 test('careful/meant handles Korean space tokens, Japanese scripts, European diacritics, ValueConstraints, and DOM isFocused', () => {
@@ -248,7 +248,7 @@ test('careful/meant handles Korean space tokens, Japanese scripts, European diac
   assert.equal(
     cameInstead(
       { do: 'click', on: 1 },
-      [{ n: 1, tag: 'A', kind: 'button', name: 'Return', of: 'Flute', x: 10, y: 40 }],
+      [{ n: 1, tag: 'A', kind: 'button', name: 'Return', of: 'Flute', undoes: true, x: 10, y: 40 }],
       [{ said: 'click button "Borrow" for "Flute"', result: 'the page changed: in sight now: "Return"', held: false }],
     )?.why.includes('came in place of'),
     true,
@@ -272,7 +272,7 @@ test('facts modules (finds, index, mail, more, pairs) operate at 0 regexes with 
     ['checkbox', 'start', { checked: true, now: 'on' }],
     ['button', 'Enviar', { type: 'submit' }],
   ]);
-  const pairJob = 'Select words similar to serene, response and click Enviar.';
+  const pairJob = { written: 'Select words similar to serene, response and click Enviar.', similarWords: ['serene', 'response'] };
   assert.deepEqual(wordsOf(pairJob), ['serene', 'response']);
   assert.equal(listedWords(pairJob, [pairControls[0], pairControls[2]])[0].differs, false);
   assert.equal(typeof pairing(pairJob, pairControls), 'string');
@@ -288,15 +288,15 @@ test('facts modules (finds, index, mail, more, pairs) operate at 0 regexes with 
     ['drawn rect', '', { n: false, colour: 'red', w: 32, h: 32 }],
     ['button', '1'],
   ]);
-  assert.equal(counted({ job: 'How many small red shapes are there?', things: drawnPage, ref: (c) => c.tag })?.text.includes('"small red shapes"'), true);
+  assert.equal(counted({ job: { countedQuery: { words: 'small red shapes', size: 'small', colour: 'red', what: 'shape' } }, things: drawnPage, ref: (c) => c.tag })?.text.includes('"small red shapes"'), true);
   const flightPage = mkControls([
     ['text', '1h 20m'],
     ['button', 'Book for $420'],
     ['text', '55m'],
     ['button', 'Book for $510'],
   ]);
-  assert.equal(extremes({ job: 'Book the fastest flight.', things: flightPage, ref: (c) => c.tag })[0]?.text.includes('55m, B'), true);
-  assert.equal(nthWord({ job: 'Type the 2nd word.', things: mkControls([['text', 'Café — crème brûlée.']]) })[0]?.text, 'Word 2 of the text is "crème".');
+  assert.equal(extremes({ job: { extreme: { label: 'fastest', isMax: false, isTime: true } }, things: flightPage, ref: (c) => c.tag })[0]?.text.includes('55m, B'), true);
+  assert.equal(nthWord({ job: { nthWord: 2 }, things: mkControls([['text', 'Café — crème brûlée.']]) })[0]?.text, 'Word 2 of the text is "crème".');
 
   const offerField = mkControls([['text field', 'City:', { now: 'it says "Osl"' }], ['item', 'Oslo, Norway']]);
   const offerPast = [{ said: 'type "Osl" into text field "City:"', result: 'the page changed: in sight now: "Oslo, Norway"' }];
@@ -355,12 +355,12 @@ test('facts modules (finds, index, mail, more, pairs) operate at 0 regexes with 
     ['item', "O'Brien Budget"],
   ]);
   assert.equal(entriesOn(inbox).length, 2);
-  assert.equal(closedEntry({ job: 'Forward the email from René to Ben.', controls: inbox })[0]?.includes('René Bonjour'), true);
+  assert.equal(closedEntry({ job: { written: 'Forward the email from René to Ben.', mailAction: 'forward', senderHint: 'René' }, controls: inbox })[0]?.includes('René Bonjour'), true);
   const compose = mkControls([['item', 'send forward'], ['text field', 'to:', { now: "O'Brien" }]]);
   assert.equal(addressOf({ controls: compose, past: [], press: 'send forward' })?.whom, "O'Brien");
   assert.equal(spelledOtherwise({ controls: mkControls([['text field', 'to:', { now: 'Nanny' }]]), past: [], press: 'Send', names: ['Nani Hi'] }).length, 1);
   assert.equal(
-    wrongMail({ job: "Forward O'Brien's email to Ben.", controls: compose, past: [], entries: new Set(["O'Brien Budget"]), press: 'send forward' }).length,
+    wrongMail({ job: { written: "Forward O'Brien's email to Ben.", mailAction: 'forward', senderHint: "O'Brien" }, controls: compose, past: [], entries: new Set(["O'Brien Budget"]), press: 'send forward' }).length,
     1,
   );
 

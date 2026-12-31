@@ -54,12 +54,12 @@ const includesInOrder = (str, a, b) => {
   return i !== -1 && str.includes(b, i + a.length);
 };
 
-test('normalizeSpokenNumbers converts compound and single-digit English and Chinese numbers', () => {
-  assert.ok(includesInOrder(normalizeSpokenNumbers('nothing over sixty dollars and nothing rated below four and a half'), 'over 60 dollars', 'below 4.5'));
-  assert.ok(includesInOrder(normalizeSpokenNumbers('The volume goes to sixty, actually make it forty five'), '60', '45'));
-  assert.ok(includesInOrder(normalizeSpokenNumbers('找不超过六十元、评分四点五的台灯'), '不超过60元', '4.5'));
-  assert.equal(normalizeSpokenNumbers('评分四星'), '评分4星');
-  assert.equal(normalizeSpokenNumbers('买三件，看第二页'), '买3件，看第2页');
+test('normalizeSpokenNumbers preserves raw transcripts without natural-language wordlists', () => {
+  assert.ok(includesInOrder(normalizeSpokenNumbers('nothing over 60 dollars and nothing rated below 4.5'), 'over 60 dollars', 'below 4.5'));
+  assert.ok(includesInOrder(normalizeSpokenNumbers('The volume goes to 60, actually make it 45'), '60', '45'));
+  assert.ok(includesInOrder(normalizeSpokenNumbers('找不超过60元、评分4.5的台灯'), '不超过60元', '4.5'));
+  assert.equal(normalizeSpokenNumbers('评分4星'), '评分4星');
+  assert.equal(normalizeSpokenNumbers('买3件，看第2页'), '买3件，看第2页');
 });
 
 test('openSuggestions catches unpicked autocomplete items and clears after click', () => {
@@ -86,7 +86,13 @@ test('unappliedFilter catches unpressed Apply/flagged buttons without nagging un
     { n: 4, tag: 'D', kind: 'button', name: 'Place order', now: '' },
   ];
   assert.equal(unappliedFilter(checkoutControls, [{ said: 'type "123 Main St" into field "Address"', result: 'the page changed' }]), null);
-  assert.equal(unappliedFilter(checkoutControls, [{ said: 'type "SPRING10" into field "Promo code"', result: 'the page changed' }])?.key, 'apply:3');
+  const checkoutWithPendingPromo = [
+    checkoutControls[0],
+    { ...checkoutControls[1], value: 'SPRING10', now: '"SPRING10"' },
+    { ...checkoutControls[2], now: 'not pressed yet since Promo code changed' },
+    checkoutControls[3],
+  ];
+  assert.equal(unappliedFilter(checkoutWithPendingPromo, [{ said: 'type "SPRING10" into field "Promo code"', result: 'the page changed' }])?.key, 'apply:3');
 
   const toggleControls = [
     { n: 1, tag: 'A', kind: 'field', name: 'Search', value: 'mugs', now: '"mugs"' },
@@ -95,19 +101,32 @@ test('unappliedFilter catches unpressed Apply/flagged buttons without nagging un
   assert.equal(unappliedFilter(toggleControls, [{ said: 'type "mugs" into field "Search"', result: 'the page changed' }]), null);
 });
 
-test('missingRequestedValues grounds spoken numbers, single-digit Chinese ratings, and unchecked option labels', () => {
-  const lampJob = 'Only desk lamps, please, nothing over sixty dollars and nothing rated below four and a half.';
+test('missingRequestedValues grounds structured ValueConstraints, numeric slider values, and unchecked option labels', () => {
+  const lampConstraints = [
+    { targetLabel: 'Max price', kind: 'number', operator: 'eq', numberValue: 60, negated: false },
+    { targetLabel: 'Minimum rating', kind: 'number', operator: 'gte', minValue: 4.5, value: 4.5, negated: false },
+  ];
+  const lampJob = {
+    written: 'Only desk lamps, please, nothing over 60 dollars and nothing rated below 4.5.',
+    constraints: lampConstraints,
+  };
   const controls = [
     { n: 1, tag: 'A', kind: 'dropdown', name: 'Category', value: 'Desk lamps', now: 'Desk lamps' },
-    { n: 2, tag: 'B', kind: 'field', name: 'Max price', value: '', now: '' },
+    { n: 2, tag: 'B', kind: 'number field', name: 'Max price', value: '', now: '' },
     { n: 3, tag: 'C', kind: 'dropdown', name: 'Minimum rating', value: 'Any', now: 'Any' },
   ];
   assert.equal(missingRequestedValues(lampJob, controls)?.key, 'val:2:60');
   assert.equal(missingRequestedValues(lampJob, [controls[0], { ...controls[1], value: '60', now: '"60"' }, controls[2]])?.key, 'val:3:4.5');
   assert.equal(missingRequestedValues(lampJob, [controls[0], { ...controls[1], value: '60', now: '"60"' }, { ...controls[2], value: '4.5+', now: '4.5+' }]), null);
 
-  // Single-digit Chinese numeral grounding ("评分四星").
-  assert.equal(missingRequestedValues('只看评分四星以上的台灯', [{ n: 1, tag: 'A', kind: 'dropdown', name: '最低评分', value: '不限', now: '不限' }])?.key, 'val:1:4');
+  // Chinese numeral constraint grounding ("评分4星").
+  assert.equal(
+    missingRequestedValues(
+      { written: '只看评分4星以上的台灯', constraints: [{ targetLabel: '最低评分', kind: 'number', operator: 'gte', value: 4, minValue: 4, negated: false }] },
+      [{ n: 1, tag: 'A', kind: 'dropdown', name: '最低评分', value: '不限', now: '不限' }],
+    )?.key,
+    'val:1:4',
+  );
 
   // Visible unchecked checkbox/radio option grounding ("Select Standard shipping and check Gift wrap").
   const shipControls = [
@@ -115,26 +134,36 @@ test('missingRequestedValues grounds spoken numbers, single-digit Chinese rating
     { n: 2, tag: 'B', kind: 'checkbox', name: 'Gift wrap', now: 'not marked' },
   ];
   assert.equal(missingRequestedValues('Select Standard shipping and check Gift wrap.', shipControls)?.key, 'opt:2:gift wrap');
-  assert.equal(missingRequestedValues('Select Standard shipping without Gift wrap.', shipControls), null);
+  assert.equal(
+    missingRequestedValues(
+      {
+        written: 'Select Standard shipping without Gift wrap.',
+        constraints: [
+          { targetLabel: 'Standard shipping', kind: 'option', selected: true, negated: false },
+          { targetLabel: 'Gift wrap', kind: 'option', selected: true, negated: true },
+        ],
+      },
+      shipControls,
+    ),
+    null,
+  );
 
-  // Spoken self-corrections.
+  // Structured self-corrections and numeric slider checks.
   const volume = [{ n: 1, tag: 'A', kind: 'slider', name: 'Volume', value: '40', now: '40' }];
-  assert.equal(missingRequestedValues('Set volume to sixty, actually make it forty.', volume), null);
-  assert.equal(deterministicDoneCheck('The volume goes to sixty.', volume, [{ said: 'click dropdown "Pointer"', result: 'the page changed' }], [])?.key, 'val:1:60');
+  assert.equal(
+    missingRequestedValues(
+      { written: 'Set volume to 60, actually make it 40.', constraints: [{ targetLabel: 'Volume', kind: 'number', operator: 'eq', numberValue: 40 }] },
+      volume,
+    ),
+    null,
+  );
+  assert.equal(deterministicDoneCheck('The volume goes to 60.', volume, [{ said: 'click dropdown "Pointer"', result: 'the page changed' }], [])?.key, 'val:1:60');
 });
 
-test('hasUnverifiedClauses keeps sure active on multi-clause incomplete jobs but not cart-only jobs', async () => {
-  assert.equal(hasUnverifiedClauses('Add the blue mug to my cart, hold off on paying.', [{ said: 'click A', held: false }]), false);
-  assert.equal(hasUnverifiedClauses('Enter Ann and open the summary.', [{ said: 'type Ann', held: false }]), true);
-
-  const controls = [
-    { n: 1, tag: 'A', kind: 'field', name: 'Name', of: '', value: 'Ann', now: '"Ann"', id: 1, x: 1, y: 1, w: 50, h: 20 },
-    { n: 2, tag: 'B', kind: 'button', name: 'Summary', of: '', value: '', now: '', id: 2, x: 1, y: 30, w: 50, h: 20 },
-  ];
-  const { agent, notes, took } = runJob(controls, ['{"do": "type", "on": "A", "text": "Ann"}', DONE, '{"do": "click", "on": "B"}', DONE], []);
-  await agent.typed('Enter Ann and open the summary.');
-  assert.equal(took.length, 2);
-  assert.ok(notes.some(({ kind, does }) => kind === 'held' && String(does ?? '').includes('is everything done')));
+test('hasUnverifiedClauses keeps sure active on multi-requirement incomplete jobs before actions execute', async () => {
+  assert.equal(hasUnverifiedClauses({ turnIntent: { requirements: ['Blue mug'] } }, []), false);
+  assert.equal(hasUnverifiedClauses({ turnIntent: { requirements: ['Ann', 'summary'] } }, []), true);
+  assert.equal(hasUnverifiedClauses({ turnIntent: { requirements: ['Ann', 'summary'] } }, [{ said: 'type Ann', held: false }]), false);
 });
 
 test('doneCheck holds premature done on open autocomplete and finishes cleanly after selection', async () => {
@@ -173,11 +202,11 @@ test('doneCheck stops cleanly on finished cart-only job and blocks repeated togg
   assert.ok(run2.ending().startsWith('Done, as far as I can see'));
 });
 
-test('doneCheck keeps sure double-check when every attempted step returned nothing was done', async () => {
+test('doneCheck keeps sure double-check when every attempted step returned nothing was done and halts honestly instead of claiming Done', async () => {
   const gate = [{ n: 1, tag: 'A', kind: 'checkbox', name: 'I am human', of: '', value: '', now: '', id: 1, x: 1, y: 1, w: 20, h: 20 }];
   const refused = { result: 'nothing was done: this checks whether a person is there, so only the person can answer it' };
   const run = runJob(gate, ['{"do": "click", "on": "A"}', DONE, DONE], [refused]);
   await run.agent.typed('Open the report.');
   assert.ok(run.notes.some(({ kind, does }) => kind === 'held' && String(does ?? '').includes('is everything done')));
-  assert.ok(run.ending().startsWith('Done, as far as I can see'));
+  assert.equal(run.ending().startsWith('Done, as far as I can see'), false);
 });

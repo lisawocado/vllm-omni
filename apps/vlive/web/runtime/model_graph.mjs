@@ -407,7 +407,7 @@ export function createModelGraph(topologyIn = null, env = {}) {
       const obs = hydrateObs({ ...parts.ir, ...(parts.silent && { silent: true, sound: [] }), controls: parts.ir.controls ?? controls, cells: parts.ir.cells ?? cells, ...(screenOps && !parts.ir.supportedOps && { supportedOps: screenOps }) }, screen, extraOpts);
       return runPlannerObs(obs, parts, txts, signal, screen);
     }
-    if (!parts?.ir && imgs.length && (hasRole('planner') || Boolean(topo.roles?.default)) && Array.isArray(parts?.after) && !parts?.form && txts.split('\n').some((l) => l.split(': ')[0] === 'The job') && txts.split('\n').some((l) => { const h = l.split(':')[0]; return h === 'What can be seen' || h === 'Steps so far'; })) {
+    if (!parts?.ir && imgs.length && (hasRole('planner') || Boolean(topo.roles?.default)) && Array.isArray(parts?.after) && !parts?.form && txts.split('\n').some((l) => l.split(': ')[0] === 'The job') && txts.split('\n').some((l) => { const h = l.split(':')[0]; return h === 'What can be seen' || h === 'What can be seen now' || h === 'Steps so far'; })) {
       const obs = hydrateObs({ jobText: extractLegacyJobText(txts), ...(parts.asSaid && { asSaid: parts.asSaid }), silent: Boolean(parts.silent), sound: parts.silent ? [] : (parts.sound ?? []), screenshotUrl: imgs[0] ?? '', extraImages: imgs.slice(1), ...(Array.isArray(parts.videoFrames) && parts.videoFrames.length && { videoFrames: parts.videoFrames }), controls, cells, past: parts.past ?? [], hints: parts.hints ?? [], ...(screenOps && { supportedOps: screenOps }) }, screen, extraOpts);
       return runPlannerObs(obs, parts, txts, signal, screen);
     }

@@ -48,6 +48,7 @@ test('Win A: Turn-1 fork-join barrier deduplicates audio transcription, overlaps
     const agent = new Agent({
       screen,
       task: { ...job, fixes: { ...job.fixes, fastFirst, pairs: false } },
+      capabilities: { translatesToEnglish: true },
       recorded: () => [new Int16Array(512).fill(320).buffer],
       send() {},
       note() {},
@@ -186,7 +187,7 @@ test('Unicode NFC and diacritic normalization keeps Open cafe / Open café and N
   for (const phrase of variants) {
     let calls = 0;
     const res = await fastFirstWritten(
-      { fixes: { tongue: true }, put: async () => { calls += 1; return phrase; }, note() {} },
+      { fixes: { tongue: true }, language: 'en', put: async () => { calls += 1; return phrase; }, note() {} },
       [],
       signal,
       { dictating: () => ({}), translating: {}, digits: (y) => y, noted: (_ctx, [said, eng]) => ({ asSaid: said, written: eng, inEnglish: eng }) },

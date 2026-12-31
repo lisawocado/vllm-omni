@@ -136,7 +136,15 @@ function createFormHarness({ asksOnSend = true, noopSend = false, initialVolume 
     screen, task: { ...jobTask, fixes: { ...jobTask.fixes, sure: false, talk: false, careful: false, universalIntent: false, ...fixes } },
     recorded: () => [], send() {}, note: (kind, fields) => notes.push({ kind, ...fields }), end() {},
     ask: async (parts) => {
-      if (String(parts.instructions ?? '').includes('whether the user has agreed')) return 'yes';
+      if (String(parts.instructions ?? '').includes('whether the user has agreed')) {
+        const bodyTxt = JSON.stringify(parts);
+        return bodyTxt.includes('Prepare a draft') ? 'not_yes' : 'yes';
+      }
+      if (parts?.response_format?.json_schema?.name === 'control_risk') return JSON.stringify({ risk: 'safe_ui', reason: 'ui' });
+      if (String(parts?.response_format?.json_schema?.name ?? '').includes('turn_intent')) {
+        const fnIdx = scripted.findIndex((x) => typeof x === 'function');
+        if (fnIdx >= 0) return scripted.splice(fnIdx, 1)[0](parts);
+      }
       const next = scripted.shift();
       return typeof next === 'function' ? next(parts) : (next ?? 'Done.\n{"do":"done"}');
     },
@@ -297,8 +305,13 @@ test('Scenario 6: Add-another distinct operationIds vs duplicate suppression, AL
   assert.deepEqual([dDup.operationId, dDup.verdict, dDup.reason], [d1.operationId, 'refused', 'duplicate_operation']);
 
   h.setScript(['Already 2.\n{"do":"done"}']);
-  await h.agent.typed('Set volume to 2');
-  assert.deepEqual([h.agent.executionGraph.dispatches().length, h.agent.lastVerification?.status], [0, VERIFICATION_STATUS.ALREADY_SATISFIED]);
+  const volHarness = createFormHarness({ asksOnSend: false, initialVolume: '2', fixes: { universalIntent: true } });
+  volHarness.setScript([
+    () => JSON.stringify({ turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'state_value', requirements: ['2'], requested_quantity: 1, uncertain: false, constraints: [{ id: 'c_vol', operator: 'eq', refId: 'r_vol', field: 'Volume', value: 2, scope: 'target_surface', negated: false }] }),
+    'Already 2.\n{"do":"done"}',
+  ]);
+  await volHarness.agent.typed('Set volume to 2');
+  assert.deepEqual([volHarness.agent.executionGraph.dispatches().length, volHarness.agent.lastVerification?.status], [0, VERIFICATION_STATUS.ALREADY_SATISFIED]);
 
   resetServer('ok');
   h.setScript(['To.\n{"do":"type","on":"A","text":"Martin"}', 'Body.\n{"do":"type","on":"B","text":"Hold for review"}', 'Done.\n{"do":"done"}']);
@@ -306,7 +319,7 @@ test('Scenario 6: Add-another distinct operationIds vs duplicate suppression, AL
   assert.deepEqual([serverState.sentMessages.length, h.agent.lastVerification?.status], [0, VERIFICATION_STATUS.CONFIRMED_SUCCESS]);
 
   const gDeliv = createExecutionGraph();
-  const delivIntent = gDeliv.appendIntent({ turnId: 't_6d', rawUtterance: 'Check whether Martin received it' });
+  const delivIntent = gDeliv.appendIntent({ turnId: 't_6d', rawUtterance: 'Check whether Martin received it', goalKind: 'delivery_check', recipient: 'Martin' });
   const sentOnlyObs = gDeliv.appendObservation(createObservationRecord({ obsId: 'obs_sent', envInstanceId: 'web:local', surfaceKey: 'tab:1', docGeneration: 1, controls: [thing(1, 'item', 'Outbox')], notices: [{ id: 'n_s', scope: 'page', role: 'status', kind: 'ack', text: 'Message sent' }] }));
   assert.notEqual(verifyGoal({ intent: delivIntent, graph: gDeliv, latestObs: sentOnlyObs }).status, VERIFICATION_STATUS.CONFIRMED_SUCCESS);
   const deliveredObs = gDeliv.appendObservation(createObservationRecord({ obsId: 'obs_deliv', envInstanceId: 'web:local', surfaceKey: 'tab:1', docGeneration: 1, controls: [thing(1, 'item', 'Delivered to Martin - Read 10:05')], notices: [{ id: 'n_d', scope: 'page', role: 'status', kind: 'delivery', text: 'Delivered to Martin' }] }));
@@ -397,11 +410,11 @@ test('Scenario 9: Deep-frozen multilingual redaction, 3-frame ring, opaque op_N 
   // 1. Multilingual redaction & deep-freeze isolation
   const rawBox = [3, 4, 40, 20];
   const sanitized = sanitizeObservationControls([
-    thing(1, 'text field', '暗証番号', { value: '7391', now: '7391', full: '7391', box: rawBox }),
-    thing(2, 'text field', '密码', { value: 'zh-sec' }),
-    thing(3, 'text field', 'Contraseña', { value: 'es-sec' }),
-    thing(4, 'text field', 'Mot de passe', { value: 'fr-sec' }),
-    thing(5, 'text field', '비밀번호', { value: 'ko-sec' }),
+    thing(1, 'text field', '暗証番号', { autocomplete: 'one-time-code', value: '7391', now: '7391', full: '7391', box: rawBox }),
+    thing(2, 'password field', '密码', { value: 'zh-sec' }),
+    thing(3, 'password field', 'Contraseña', { value: 'es-sec' }),
+    thing(4, 'text field', 'Mot de passe', { autocomplete: 'current-password', value: 'fr-sec' }),
+    thing(5, 'text field', '비밀번호', { isPersonal: true, value: 'ko-sec' }),
   ]);
   rawBox[0] = 321;
   assert.equal(Object.isFrozen(sanitized) && sanitized.every((c) => Object.isFrozen(c) && c.redacted && c.value === ''), true);

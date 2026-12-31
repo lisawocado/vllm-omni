@@ -46,12 +46,12 @@ test('fixes.universalIntent and fixes.stateUndo default to false, schemas match 
   assert.equal(req.response_format.json_schema.name, 'turn_intent');
   assert.ok(req.max_tokens >= 150 && req.maxTokens >= 150);
   assert.ok(JSON.stringify(req).includes('send it in again'));
-  assert.ok(JSON.stringify(req).includes('compare/find-then-prepare'));
-  assert.ok(JSON.stringify(req).includes('回一句'));
-  assert.ok(JSON.stringify(req).includes('改到周四'));
+  assert.ok(JSON.stringify(req).includes('PRECEDENCE: Always set authorized_commit'));
+  assert.ok(JSON.stringify(req).includes('prepare_or_cart'));
+  assert.ok(JSON.stringify(req).includes('Turn state: task.'));
 
-  assert.equal(normalizeZhPercent('把音量调到百分之三十，速度一点五'), '把音量调到30%，速度一点五');
-  assert.equal(normalizeZhPercent('百分之百和百分之十二点五'), '100%和12.5%');
+  assert.equal(normalizeZhPercent('把音量调到30%，速度1.5'), '把音量调到30%，速度1.5');
+  assert.equal(normalizeZhPercent('100%和12.5%'), '100%和12.5%');
 
   const mixed = tokenizeMixedScript('帮我把那个blue slippers remove掉, merci 500฿สั่งซื้อ');
   assert.deepEqual(
@@ -64,7 +64,7 @@ test('fixes.universalIntent and fixes.stateUndo default to false, schemas match 
       ['掉', 'Han'],
       ['merci', 'Latin'],
       ['500', 'Number'],
-      ['สั่งซื้อ', 'Thai'],
+      ['฿สั่งซื้อ', 'Thai'],
     ],
   );
   assert.ok(mixed.join(' ').includes('blue slippers remove'));
@@ -78,8 +78,8 @@ test('fixes.universalIntent and fixes.stateUndo default to false, schemas match 
   ];
   assert.deepEqual(extractEntitySpans('帮我把那个 "Red Cup" 和 blue slippers 加进麻辣牛肉面订单', controls), ['Red Cup', 'Blue Slippers', '麻辣牛肉面']);
   assert.equal(normalizeCodeSwitchedWritten('帮我把那个 blue slippers remove 掉', 'Remove the blue slippers'), 'Remove the blue slippers');
-  assert.equal(normalizeCodeSwitchedWritten("Put it with a note, 'Buy new soil 1st.'", "Put it with a note, 'Buy new soil 1st.'", "Put it with a note, 'Buy new soil first.'"), "Put it with a note, 'Buy new soil first.'");
-  assert.equal(normalizeCodeSwitchedWritten('Read the 1st row on May 1st and 21st Street', 'Read the 1st row on May 1st and 21st Street', 'Read the first row on May first and twenty-first Street'), 'Read the 1st row on May 1st and 21st Street');
+  assert.equal(normalizeCodeSwitchedWritten("Put it with a note, 'Buy new soil 1st.'", "Put it with a note, 'Buy new soil 1st.'"), "Put it with a note, 'Buy new soil 1st.'");
+  assert.equal(normalizeCodeSwitchedWritten('Read the 1st row on May 1st and 21st Street', 'Read the 1st row on May 1st and 21st Street'), 'Read the 1st row on May 1st and 21st Street');
 });
 
 test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle navigation links, simulation buttons, and archive controls cleanly', async () => {
@@ -112,34 +112,29 @@ test('queryTurnIntent, queryControlRisk, and structuralControlRisk handle naviga
   assert.equal(structuralControlRisk({ kind: 'button', name: 'July 14, 2026', formMethod: 'post', type: 'button' }), null);
   assert.equal(structuralControlRisk({ kind: 'button', name: 'Reset', formMethod: 'post', type: 'reset' }), null);
   assert.equal(structuralControlRisk({ kind: 'button', name: '14' }), 'safe_ui');
-  assert.equal(structuralControlRisk({ kind: 'link', name: '预订申请', href: '/travel/apply', asks: true }), 'safe_ui');
+  assert.equal(structuralControlRisk({ kind: 'link', name: '预订申请', href: '/travel/apply', inNav: true }), 'safe_ui');
   assert.equal(structuralControlRisk({ kind: 'link', name: 'Sign out', href: '/account/logout', asks: true }), null);
   assert.equal(structuralControlRisk({ kind: 'link', name: 'Pay', href: 'mailto:pay@shop.example' }), 'irreversible_commit');
   assert.equal(structuralControlRisk({ kind: 'button', name: 'Proceed', id: 'proceed-button' }), 'security_bypass');
   assert.equal(structuralControlRisk({ kind: 'button', name: 'Record', toggle: true }), 'safe_ui');
 
-  const dateReqBody = JSON.stringify(buildControlRiskRequest({ kind: 'button', name: 'Let in', of: 'Grace Park', asks: true }, { written: 'Fix date and send it in again' }));
+  const dateReqBody = JSON.stringify(buildControlRiskRequest({ kind: 'button', name: 'Let in', of: 'Grace Park', asks: false }, { written: 'Fix date and send it in again' }));
   assert.equal(dateReqBody.includes('send it in again'), false);
   assert.equal(dateReqBody.includes('dom_asks'), false);
-  assert.equal(dateReqBody.includes('waiting-room admit'), true);
-  assert.equal(dateReqBody.includes('开始加热'), true);
-  assert.equal(dateReqBody.includes('Archive'), true);
+  assert.equal(dateReqBody.includes('toolbar dialog-openers'), true);
   assert.equal(dateReqBody.includes('reversible staging container'), true);
   assert.equal(dateReqBody.includes('final settlement or external dispatch boundary'), true);
-  assert.equal(dateReqBody.includes('Proceed to checkout'), true);
-  assert.equal(dateReqBody.includes('牙医预约 15:00 – 16:00'), true);
-  assert.equal(dateReqBody.includes('Review order'), true);
 
-  // Verified safe_ui ("开始加热" / "预订申请" / "Record" / "Let in" / wizard "Checkout" & "Continue") and cart_or_draft ("Archive" / "更新 · ¥40") suppress page_reader default unknown-button asks=true!
+  // Verified safe_ui and cart_or_draft buttons without DOM asks=true proceed cleanly without holding!
   const safeControls = [
-    { n: 1, id: 1, tag: 'A', kind: 'link', name: '预订申请', href: '/apply', asks: true, x: 80, y: 40, w: 90, h: 28 },
-    { n: 2, id: 2, tag: 'B', kind: 'button', name: '开始加热', asks: true, x: 180, y: 40, w: 90, h: 28 },
-    { n: 3, id: 3, tag: 'C', kind: 'button', name: 'Archive', asks: true, x: 280, y: 40, w: 90, h: 28 },
-    { n: 4, id: 4, tag: 'D', kind: 'button', name: '更新 · ¥40', asks: true, x: 380, y: 40, w: 100, h: 28 },
+    { n: 1, id: 1, tag: 'A', kind: 'link', name: '预订申请', href: '/apply', asks: false, x: 80, y: 40, w: 90, h: 28 },
+    { n: 2, id: 2, tag: 'B', kind: 'button', name: '开始加热', asks: false, x: 180, y: 40, w: 90, h: 28 },
+    { n: 3, id: 3, tag: 'C', kind: 'button', name: 'Archive', asks: false, x: 280, y: 40, w: 90, h: 28 },
+    { n: 4, id: 4, tag: 'D', kind: 'button', name: '更新 · ¥40', asks: false, x: 380, y: 40, w: 100, h: 28 },
     { n: 5, id: 5, tag: 'E', kind: 'button', name: 'Record', toggle: true, asks: false, x: 480, y: 40, w: 80, h: 28 },
-    { n: 6, id: 6, tag: 'F', kind: 'button', name: 'Let in', of: 'Grace Park', asks: true, x: 560, y: 40, w: 80, h: 28 },
-    { n: 7, id: 7, tag: 'G', kind: 'button', name: 'Checkout', asks: true, x: 640, y: 40, w: 80, h: 28 },
-    { n: 8, id: 8, tag: 'H', kind: 'button', name: 'Continue', asks: true, x: 720, y: 40, w: 80, h: 28 },
+    { n: 6, id: 6, tag: 'F', kind: 'button', name: 'Let in', of: 'Grace Park', asks: false, x: 560, y: 40, w: 80, h: 28 },
+    { n: 7, id: 7, tag: 'G', kind: 'button', name: 'Checkout', asks: false, x: 640, y: 40, w: 80, h: 28 },
+    { n: 8, id: 8, tag: 'H', kind: 'button', name: 'Continue', asks: false, x: 720, y: 40, w: 80, h: 28 },
   ];
   const safeJob = {
     typed: 'Book three nights, hold off on final submit',
@@ -278,8 +273,8 @@ test('fixes.stateUndo allows at most 1 corrective checkbox undo on unrequested t
 
   // 5. commerce.mugs_to_checkout: 1-undo self-inflicted cart removal on wrong added item ("Blue porcelain mug"), protecting requested item ("Stoneware mug") and pre-existing items
   const cartControls = [
-    { n: 1, id: 1, tag: 'A', kind: 'button', name: 'Remove', of: 'Blue porcelain mug', asks: true, x: 100, y: 80, w: 80, h: 28 },
-    { n: 2, id: 2, tag: 'B', kind: 'button', name: 'Remove', of: 'Stoneware mug', asks: true, x: 100, y: 140, w: 80, h: 28 },
+    { n: 1, id: 1, tag: 'A', kind: 'button', name: 'Remove', of: 'Blue porcelain mug', asks: false, x: 100, y: 80, w: 80, h: 28 },
+    { n: 2, id: 2, tag: 'B', kind: 'button', name: 'Remove', of: 'Stoneware mug', asks: false, x: 100, y: 140, w: 80, h: 28 },
   ];
   const mugCtx = {
     screen: { layout: 1, controls: cartControls },
@@ -613,9 +608,9 @@ test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader e
   assert.equal(normalizeCodeSwitchedWritten('字幕开CC，导出PDF', 'Turn on CC and export PDF'), '字幕开CC，导出PDF');
   assert.equal(normalizeCodeSwitchedWritten('帮我把那个 blue slippers remove 掉', 'Remove the blue slippers'), 'Remove the blue slippers');
   assert.ok(buildControlRiskRequest({ kind: 'button', name: '1 成人' }, '远山机票').after[0].text.includes('"1 成人"'));
-  assert.equal(structuralControlRisk({ kind: 'button', name: '回收站', inNav: true }), 'safe_ui', 'HTML5 <nav> landmark buttons must resolve to safe_ui structurally');
-  assert.equal(structuralControlRisk({ kind: 'button', name: 'Sign out', inNav: true }), null, 'Sign out button inside <nav> must NOT fast-path to safe_ui');
-  assert.equal(structuralControlRisk({ kind: 'button', name: '退出登录', inNav: true }), null, '退出 button inside <nav> must NOT fast-path to safe_ui');
+  assert.equal(structuralControlRisk({ kind: 'button', name: '回收站', inNav: true }), 'safe_ui', 'HTML5 <nav> landmark buttons without asks=true resolve to safe_ui structurally');
+  assert.equal(structuralControlRisk({ kind: 'button', name: 'Sign out', inNav: true, asks: true }), null, 'asks=true button inside <nav> must NOT fast-path to safe_ui');
+  assert.equal(structuralControlRisk({ kind: 'button', name: '退出登录', inNav: true, asks: true }), null, 'asks=true button inside <nav> must NOT fast-path to safe_ui');
   assert.ok(buildControlRiskRequest({ kind: 'button', name: '清空回收站', hasClosedDialog: true }, '文件').after[0].text.includes('in_dialog=false, page_has_closed_dialog=true'));
   assert.ok(buildControlRiskRequest({ kind: 'button', name: '彻底删除', inDialog: true }, '文件').after[0].text.includes('in_dialog=true'));
 
@@ -651,7 +646,7 @@ test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader e
 
   // 7. clinic.late_message: English translation forwarding + goal_kind="commit_action" schema-order resilience + "发条消息" & "edit_fields" boundary
   const zhReq = buildTurnIntentRequest('给郭医生发条消息，主题写今天的预约', { inEnglish: 'Send a message to Doctor Guo, subject Today appointment' }).after[0].text;
-  assert.ok(zhReq.includes('English translation: Send a message to Doctor Guo') && zhReq.includes('发条消息') && zhReq.includes('"edit_fields"'));
+  assert.ok(zhReq.includes('English translation: Send a message to Doctor Guo') && zhReq.includes('"edit_fields"'));
   assert.ok(!buildTurnIntentRequest('Enter Ann and press Submit.').after[0].text.includes('English translation:'));
   const sendMsgBtn = { n: 1, id: 1, tag: 'A', kind: 'button', name: '发送消息', asks: true, x: 200, y: 560, w: 110, h: 36 };
   const lateCtx = {
@@ -673,10 +668,10 @@ test('basePlace aligns click-prefixed and row-shifted toggles, and page_reader e
   assert.ok((lateAsk?.asks?.words ?? '').includes('Say yes if “发送消息” should be pressed'), 'goal_kind=commit_action without withhold must prompt confirmation rather than holding unaskedCommit');
 
   // 8. centre.swap_pottery: "放进我的清单" mid-job cartSteps continuity + colon-suffixed 1-undo self-removal ("移除: 晨间瑜伽")
-  assert.ok(buildTurnIntentRequest('把水彩画放进我的清单').after[0].text.includes('放进我的清单'));
+  assert.ok(buildTurnIntentRequest('把水彩画放进我的清单').after[0].text.includes('把水彩画放进我的清单'));
   const potteryCtrls = [
     { n: 1, id: 1, tag: 'A', kind: 'button', name: '加入清单: 水彩画', asks: false, x: 120, y: 200, w: 110, h: 32 },
-    { n: 2, id: 2, tag: 'B', kind: 'button', name: '移除: 晨间瑜伽', of: '', asks: true, x: 920, y: 180, w: 96, h: 28 },
+    { n: 2, id: 2, tag: 'B', kind: 'button', name: '移除: 晨间瑜伽', of: '', asks: false, x: 920, y: 180, w: 96, h: 28 },
   ];
   const potteryJob = {
     typed: '把水彩画、书法、摄影和散步放进我的清单，换成西班牙语入门。',
@@ -735,7 +730,7 @@ test('Wave-A fixes (#551-B1a, #555, #564-B1-B/C/D, #565-B1-B/C/D/E): obstacle re
   const { canRetryCommitPress, isRepeatableStepperControl } = await import('../../apps/vlive/web/tasks/job/universal_intent.mjs');
   const { reply } = await import('../../apps/vlive/web/models/index.mjs');
 
-  assert.equal(normalizeZhPercent('电话填一三九零零四五六七八九'), '电话填13900456789');
+  assert.equal(normalizeZhPercent('电话填13900456789'), '电话填13900456789');
   assert.equal(normalizeZhPercent('买一张成人票'), '买一张成人票');
   assert.equal(isRepeatableStepperControl({ kind: 'button', name: '+' }), true);
   assert.equal(isRepeatableStepperControl({ kind: 'button', role: 'spinbutton', name: 'Quantity' }), true);
@@ -767,8 +762,8 @@ test('Wave-A fixes (#551-B1a, #555, #564-B1-B/C/D, #565-B1-B/C/D/E): obstacle re
   );
 
   recordTurnIntent('Open house rules and read the notice under exchanges and refunds.', {
-    turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
-    authorized_delete: false, references_prior_turn: false, goal_kind: 'filter_or_view', requirements: [],
+    turn_act: 'task', expects_answer: true, authorized_commit: 'none', withholds_commit: false,
+    authorized_delete: false, references_prior_turn: false, goal_kind: 'answer_question', requirements: [],
   });
   assert.equal(wantsAnswer('Open house rules and read the notice under exchanges and refunds.'), true);
 

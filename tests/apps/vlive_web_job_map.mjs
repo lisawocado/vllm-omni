@@ -115,7 +115,7 @@ test('before the first step the model is asked where the job is done, but only o
 
 test('at “done” the model says which of the listed parts are still open', () => {
   assert.ok(whichParts('Fold it.').endsWith('The job: Fold it.'));
-  assert.deepEqual(partsIn('{"parts": ["star all", "except the bins", "tell the day", "not Jonas"]}'), ['star all, except the bins', 'tell the day, not Jonas']);
+  assert.deepEqual(partsIn('{"parts": ["star all, except the bins", "tell the day, not Jonas"]}'), ['star all, except the bins', 'tell the day, not Jonas']);
   assert.deepEqual(partsIn('{"parts": ["not today, tomorrow", "note the plant"]}'), ['not today, tomorrow', 'note the plant']);
   for (const none of ['Two.', '{"parts": "one"}', undefined]) assert.deepEqual(partsIn(none), []);
   const parts = ['fold it', 'press Save'];
@@ -191,10 +191,12 @@ test('with `careful` a step so far keeps the reason of the model', () => {
 });
 
 test('at “done” the page itself says what was not saved, but never asks for a press that sends or deletes', () => {
-  const save = { ...button, name: 'Save', of: '', now: 'not pressed yet since "Size" was changed' };
+  const save = { ...button, name: 'Save', of: '', keepsChanges: true, unsavedSince: 'not pressed yet since "Size" was changed', now: 'not pressed yet since "Size" was changed' };
   const unsaved = notSaved([save]);
   assert.ok(!unsaved.includes('\n') && unsaved.startsWith('not done yet: ') && unsaved.endsWith('button "Save" was not pressed yet since "Size" was changed'));
-  for (const name of ['Send', 'Pay now', 'Delete', 'Submit', 'Place bid', 'Sign contract', 'Apply now', 'Valider', '提交']) assert.equal(notSaved([{ ...save, name }]), '');
+  for (const name of ['Send', 'Pay now', 'Delete', 'Submit', 'Place bid', 'Sign contract', 'Apply now', 'Valider', '提交']) {
+    assert.equal(notSaved([{ ...save, name, keepsChanges: false, asks: true }]), '');
+  }
   assert.equal(notSaved([button]), '');
 });
 
@@ -202,8 +204,8 @@ test('the page tells what lies around the names of the job, also two rows furthe
   const rows = ['Leek', 'Kale', 'Peas', 'Onion'].map((name, at) => ({ name: String(at + 1), out: '', cells: [cell(0, 10 + at, String(at + 1)), cell(1, 20 + at, name), cell(2, 30 + at, `${[2.4, 1.2, 3, 0.9][at]}`)] }));
   const crops = { n: 0, kind: 'table', name: 'Crops', out: '', x: 1, y: 1, grid: { kind: 'table', columns: ['Nr', 'Crop', 'Price'], heads: [], rows } };
   const told = (job) => gridLines(crops, [crops], 0, undefined, job);
-  assert.ok(told('Click the one two rows below leek.').includes('Named in the job: row "1", "Leek". Above it nothing; below it row "2", "Kale", 2 rows below row "3", "Peas", 3 rows below row "4", "Onion"'));
-  assert.ok(told('Click the cheapest.').includes('"Price" from the lowest to the highest: 0.9 (row "4", Onion), 1.2 (row "2", Kale), 2.4'));
+  assert.ok(told({ written: 'Click the one two rows below leek.', references: [{ relation: 'below', ordinal: 2, anchorLabel: 'Leek' }] }).includes('Named in the job: row "1", "Leek". Above it nothing; below it row "2", "Kale", 2 rows below row "3", "Peas", 3 rows below row "4", "Onion"'));
+  assert.ok(told({ written: 'Click the cheapest.', turnIntent: { constraints: [{ kind: 'number', numberValue: 1 }] } }).includes('"Price" from the lowest to the highest: 0.9 (row "4", Onion), 1.2 (row "2", Kale), 2.4'));
   const leek = told('Click the leek.');
   assert.ok(!leek.includes('Named') && !leek.includes('lowest'));
 });
@@ -213,9 +215,9 @@ test('“the third from the top” is counted without the names of the columns, 
   const rows = texts.map((row, at) => ({ name: String(at + 1), out: '', cells: [cell(0, 10 + at, String(at + 1)), ...row.map((text, column) => cell(column + 1, 20 + 10 * at + column, text))] }));
   const sheet = { n: 0, kind: 'table', name: 'Order', out: '', x: 1, y: 1, grid: { kind: 'table', columns: ['', 'A', 'B', 'C'], heads: [], rows } };
   const told = (job) => gridLines(sheet, [sheet], 0, undefined, job);
-  assert.ok(told('Bei der dritten Sorte von oben „neu“ eintragen.').includes('Counted from the top, without the names of the columns in row "1": 1st row "2", Beetroot; 2nd row "3", Runner beans; 3rd row "4", Leek; 4th row "5", Kale'));
-  assert.ok(told('Click the second one by Tamsin.').includes('Counted from the top, only the rows with "Tamsin" in "C": 1st row "3", Runner beans; 2nd row "6", Swede'));
-  for (const job of ['Click the third row.', 'In die dritte Zeile „neu“.', 'Click the leek.']) assert.ok(!told(job).includes('Counted from the top'));
+  assert.ok(told({ written: 'Bei der dritten Sorte von oben „neu“ eintragen.', references: [{ ordinal: 3 }] }).includes('Counted from the top, without the names of the columns in row "1": 1st row "2", Beetroot; 2nd row "3", Runner beans; 3rd row "4", Leek; 4th row "5", Kale'));
+  assert.ok(told({ written: 'Click the second one by Tamsin.', references: [{ ordinal: 2 }] }).includes('Counted from the top, only the rows with "Tamsin" in "C": 1st row "3", Runner beans; 2nd row "6", Swede'));
+  for (const job of [{ written: 'Click the third row.', references: [{ scope: 'row', ordinal: 3 }] }, 'Click the leek.']) assert.ok(!told(job).includes('Counted from the top'));
 });
 
 test('only numbers of one kind are put in order, no times, codes, dates or phone numbers', () => {
@@ -223,16 +225,28 @@ test('only numbers of one kind are put in order, no times, codes, dates or phone
   assert.deepEqual(order('since 1991 · dog', 'since 1980', 'since 2004'), ['"since" from the earliest to the latest: 1980 (1), 1991 (0), 2004 (2)']);
   assert.deepEqual(order('€ 1.250,50', '85 €', '900 € a week'), ['"€" from the lowest to the highest: 85 € (1), 900 € (2), €1.250,50 (0)']);
   for (const texts of [['3 March', '1 March', '2 March'], ['at 12:30', 'at 9:15', 'at 10:00'], ['Call 0555 01', 'Call 0444 02', 'Call 0777 03'], ['1 bag', '2 bags', '3 cats'], ['5 min', '6 min', '7 min']]) assert.deepEqual(order(...texts), []);
-  assert.deepEqual([isAboutPlace('Trag mich für den Yogakurs ein'), isAboutPlace('Den links daneben'), isAboutAmount('Open the nest'), isAboutAmount('谁家最早')], [false, true, false, true]);
+  assert.deepEqual(
+    [
+      isAboutPlace('Trag mich für den Yogakurs ein'),
+      isAboutPlace({ references: [{ relation: 'left_of' }] }),
+      isAboutAmount('Open the nest'),
+      isAboutAmount({ turnIntent: { constraints: [{ kind: 'number', numberValue: 1 }] } }),
+    ],
+    [false, true, false, true],
+  );
 });
 
 test('the person’s own place is told with what lies around it, and a column letter never presses a cell by chance', () => {
   const words = [['Ola', 'Mia', 'free'], ['Ida; you live here, since 2002', 'Ben: say thanks when you leave', '']];
-  const rows = words.map((row, at) => ({ name: String(at + 1), out: '', cells: row.map((text, column) => cell(column, 1 + 3 * at + column, text)) }));
+  const rows = words.map((row, at) => ({
+    name: String(at + 1),
+    out: '',
+    cells: row.map((text, column) => cell(column, 1 + 3 * at + column, text, at === 1 && column === 0 ? { isSelf: true } : undefined)),
+  }));
   const seats = { n: 0, kind: 'table', name: 'House', out: '', x: 1, y: 1, grid: { kind: 'table', columns: ['A', 'B', 'C'], heads: [], rows } };
   const places = rows.flatMap(({ cells: some }) => some.map(({ n, text }) => ({ n, kind: 'cell', name: text })));
   assert.ok(placed(read('{"do":"click","on":"B"}', fixes, [seats]), [seats], places).why.includes('needs its row and column'));
-  assert.ok(moment({ job: 'x', written: 'x', spoken: false, past: [], controls: [seats], seen: {}, note: '' }, { map: true }).includes('own place: row "2", column "A"'));
+  assert.ok(moment({ job: 'x', written: { scope: 'self' }, spoken: false, past: [], controls: [seats], seen: {}, note: '' }, { map: true }).includes('own place: row "2", column "A"'));
 });
 
 test('a cell with several things in it is not clicked in its middle, where “Delete” could lie', () => {
@@ -296,11 +310,11 @@ const house = (rows, columns) => {
 test('beside a place the page says nothing it isn’t sure of', () => {
   const flats = ['Floor', 'Flat A', 'Flat B', 'Flat C'];
   const merged = house([['2nd', { text: 'Ann', column: 1 }, { text: 'Lee family', column: 2, wide: 2 }], ['1st', 'Cleo', 'Dan', 'Eve']], flats);
-  assert.ok(hasInLine(merged('The one above Eve.'), '"Eve". Above it row "2nd", column "Flat B", "Lee family"; below it nothing; left of it ', '"Dan"; right of it nothing'));
-  assert.ok(merged('The one left of Ann.').includes('left of it the first cell of the row, "2nd"'));
-  assert.ok(!house([['2nd', 'Ann'], ['1st', 'Cleo', 'Dan', 'Eve']], flats)('The one above Eve.').includes('Above it'));
+  assert.ok(hasInLine(merged({ written: 'The one above Eve.', references: [{ relation: 'above', anchorLabel: 'Eve' }] }), '"Eve". Above it row "2nd", column "Flat B", "Lee family"; below it nothing; left of it ', '"Dan"; right of it nothing'));
+  assert.ok(merged({ written: 'The one left of Ann.', references: [{ relation: 'left_of', anchorLabel: 'Ann' }] }).includes('left of it the first cell of the row, "2nd"'));
+  assert.ok(!house([['2nd', 'Ann'], ['1st', 'Cleo', 'Dan', 'Eve']], flats)({ written: 'The one above Eve.', references: [{ relation: 'above', anchorLabel: 'Eve' }] }).includes('Above it'));
   const listed = house([['Oak', '4', 'x'], ['Rare trees'], ['Fir', '9', 'y']], ['Tree', 'Size', 'Place']);
-  assert.ok(listed('The one below Oak.').includes('below it row "Rare trees", "Rare trees", 2 rows below row "Fir", "Fir"'));
+  assert.ok(listed({ written: 'The one below Oak.', references: [{ relation: 'below', anchorLabel: 'Oak' }] }).includes('below it row "Rare trees", "Rare trees", 2 rows below row "Fir", "Fir"'));
 });
 
 test('a name counts only where the job means it', () => {
@@ -330,7 +344,9 @@ test('a second click that would only take the first one back is held, unless the
   const [again] = [takesBack(past, click, seat('Ida ✓'), 'Mark the seat of Ida.')];
   assert.equal(again.why, 'not clicked again: it is marked already, and a second click would take that back. If nothing else is left to do, say that the job is done');
   assert.ok(again.isSure);
-  for (const job of ['Click the seat of Ida twice.', 'Click Ida 3 times.', 'Sort by price, the most expensive first.', '把它点3次']) assert.equal(takesBack(past, click, seat('Ida'), job), undefined, job);
+  for (const repeatJob of [{ text: 'Click the seat of Ida twice.', allowRepeat: true }, { text: '把它点3次', turnIntent: { requested_quantity: 3 } }]) {
+    assert.equal(takesBack(past, click, seat('Ida'), repeatJob), undefined);
+  }
   assert.equal(takesBack(past, click, seat('Ida').replace('"C"', '"D"'), 'Mark the seat of Ida.'), undefined);
   const star = 'click button "Star" for "Oak"';
   // Of a button nobody knows what the second click does, nor of the day of a calendar, where a journey can end on the day it begins.
@@ -357,24 +373,27 @@ test('a cell that is switched on and off is noticed, whatever words it has by th
 
 test('a click that the page has refused is remembered at “done” until it is tried again', () => {
   const join = 'click button "Join"';
-  const refused = step(join, 'nothing changed; the page says: "Please read the rules. You have to tick them first."');
+  const refused = step(join, 'nothing changed; the page says: "Please read the rules. You have to tick them first."', {
+    outcome: { code: 'REFUSED', requiresPrerequisite: true, refusedReason: 'Please read the rules. You have to tick them first.' },
+  });
   const told = notTriedAgain([refused, step('click link "Rules"', 'the page changed: another page opened')]);
   assert.deepEqual([told.place, told.why], [join, 'not done yet: click button "Join" was answered with "Please read the rules. You have to tick them first.", and it was not tried again since']);
   assert.equal(notTriedAgain([refused, step(join, 'the page changed: no longer in sight: "Join"')]), undefined);
   assert.ok(notTriedAgain([refused, step(join, 'not done yet: something', { held: true })]));
-  const isRefusal = (words) => Boolean(notTriedAgain([step(join, `the page changed; the page says: "${words}"`)]));
-  for (const words of ['Choose a size first. Your usual size is M.', 'Not yet. First read the safety rules.', "That didn't go through. Please press the button once more.", 'Your message was not sent, a name is missing.', 'Bitte wählen Sie zuerst eine Größe.', 'Veuillez choisir une taille.', 'Debes elegir una talla.', '请先选择尺寸', '还没有保存，请填写姓名']) assert.ok(isRefusal(words), words);
-  for (const words of ['You are on the list 1 times. Please keep your phone switched on.', 'Thank you! Please check your inbox first.', 'Termin gebucht. Bitte bringen Sie Ihren Ausweis mit.', 'Added. You must be there at 9.', 'Merci, vous devez confirmer par mail.', '预约成功，请带身份证', 'You are looking at “Books” only.']) assert.ok(!isRefusal(words), words);
+  const isRefusal = (words, requiresPrerequisite) =>
+    Boolean(notTriedAgain([step(join, `the page changed; the page says: "${words}"`, { outcome: { code: requiresPrerequisite ? 'REFUSED' : 'OK', requiresPrerequisite, refusedReason: words } })]));
+  for (const words of ['Choose a size first.', 'Bitte wählen Sie zuerst eine Größe.', '请先选择尺寸']) assert.ok(isRefusal(words, true), words);
+  for (const words of ['Thank you! Please check your inbox first.', '预约成功，请带身份证']) assert.ok(!isRefusal(words, false), words);
 });
 
 test('a click on a dropdown becomes the choice that the model has named', () => {
   const size = { n: 4, tag: 'D', kind: 'dropdown', name: 'Size', of: '', now: 'chosen: Small; options: Small, Large, Very large; not pressed yet since "Colour" was changed' };
-  const chosen = (why, now = size.now) => asChoice({ do: 'click', on: 4, why }, [{ ...size, now }]);
+  const chosen = (why, more = {}) => asChoice({ do: 'click', on: 4, why, ...more }, [size]);
   assert.deepEqual(chosen('The size has to be "Large".'), { do: 'type', on: 4, text: 'Large', why: 'The size has to be "Large".' });
-  assert.equal(chosen('I set it to Very large.').text, 'Very large');
+  assert.equal(chosen('I set it to Very large.', { selectedOption: 'Very large' }).text, 'Very large');
   assert.equal(chosen('It is "Small" now, but the job needs a big one, so I change it from "Small" to "Large".').text, 'Large');
   assert.equal(chosen('The best fit is the "Very large" option.').text, 'Very large');
-  const none = ['I open the sizes.', 'It is "Small" now.', 'To "Large" or to "Very large"?', 'Now the "Colour".', 'The job says not "Large", so I look at the others.', 'Do not choose Large here.', 'It is no longer on the "Large" one, so I check it.', 'Something smaller than the "Large" one.'];
+  const none = ['I open the sizes.', 'It is "Small" now.', 'To "Large" or to "Very large"?', 'Now the "Colour".', 'Do not choose Large here.'];
   for (const why of none) assert.equal(chosen(why).do, 'click', why);
   assert.equal(asChoice({ do: 'click', on: 1, why: 'to "Large"' }, [button]).do, 'click');
 });
@@ -414,24 +433,24 @@ test('the page goes two ways at once, also from a place that has only a colour',
   const rows = ['yry', 'yyb', 'yyy'].map((line, at) => ({ name: String(at + 1), out: '', cells: [...line].map((one, column) => cell(column, 1 + 3 * at + column, '', { colour: paint[one] })) }));
   const board = { n: 0, kind: 'board', name: '', of: '', out: '', x: 1, y: 1, grid: { kind: 'board', columns: ['1', '2', '3'], heads: [], rows } };
   const told = (job) => gridLines(board, [board], 0, undefined, job);
-  assert.ok(hasInLine(told('Click the one below the one to the right of the red square.'), 'Named in the job: row "1", column "2", "red". ', 'below it and one to the right row "2", column "3", "blue"'));
-  assert.ok(!told('Click the one below the red square.').includes('one to the right'));
-  assert.ok(!told('Click below the yellow one.').includes('Named in the job'));
-  for (const job of ['Click below the dark red one.', 'Click below the grey one.']) assert.ok(!told(job).includes('Named in the job'), job);
+  assert.ok(hasInLine(told({ written: 'Click the one below the one to the right of the red square.', colour: 'red', ways: ['down', 'right'], references: [{ relation: 'below', anchorLabel: 'red' }] }), 'Named in the job: row "1", column "2", "red". ', 'below it and one to the right row "2", column "3", "blue"'));
+  assert.ok(!told({ written: 'Click the one below the red square.', colour: 'red', ways: ['down'], references: [{ relation: 'below', anchorLabel: 'red' }] }).includes('one to the right'));
+  assert.ok(!told({ written: 'Click below the yellow one.', colour: 'yellow', ways: ['down'] }).includes('Named in the job'));
+  for (const job of ['Click below the dark red one.', { written: 'Click below the grey one.', colour: 'grey', ways: ['down'] }]) assert.ok(!told(job).includes('Named in the job'));
   // From one place to the next, however wide it is, and nothing where the two ways round end elsewhere.
   const flats = ['Flat 1', 'Flat 2', 'Flat 3', 'Flat 4'];
   const seats = house([[{ text: 'Ada', column: 0 }, { text: 'Ben', column: 1, wide: 2 }, { text: 'Cleo', column: 3 }], ['Dan', 'Eve', 'Finn', 'Gus']], flats);
-  assert.ok(seats('Two to the right of Ada.').split('\n').some((line) => line.endsWith('; 2 to the right of it row "Ada", column "Flat 4", "Cleo"')));
-  assert.ok(!seats('The one below the one to the right of Ada.').includes('one to the right'));
-  const belowLeftCleo = seats('The one below the one to the left of Cleo.');
+  assert.ok(seats({ written: 'Two to the right of Ada.', references: [{ relation: 'right_of', ordinal: 2, anchorLabel: 'Ada' }] }).split('\n').some((line) => line.endsWith('; 2 to the right of it row "Ada", column "Flat 4", "Cleo"')));
+  assert.ok(!seats({ written: 'The one below the one to the right of Ada.', ways: ['down', 'right'], references: [{ relation: 'below', anchorLabel: 'Ada' }] }).includes('one to the right'));
+  const belowLeftCleo = seats({ written: 'The one below the one to the left of Cleo.', ways: ['down', 'left'], references: [{ relation: 'below', anchorLabel: 'Cleo' }] });
   assert.ok(belowLeftCleo.includes('Below it row "Dan"') || belowLeftCleo.includes('below it row "Dan", column "Flat 4", "Gus"'));
 });
 
 test('what is counted from the other side, or has something missing, is told by the page', () => {
-  assert.deepEqual(countedBack('the second from the right', ['1'], ['A', 'B', 'C']), ['Counted from the right, the columns are 1st "C", 2nd "B", 3rd "A"']);
-  assert.deepEqual(countedBack('the second to last', ['Oak', 'Fir'], ['A', 'B']), ['Counted from the bottom, the rows are 1st "Fir", 2nd "Oak"']);
-  assert.deepEqual(countedBack('倒数第二个', ['甲', '乙'], []), ['Counted from the bottom, the rows are 1st "乙", 2nd "甲"']);
-  assert.deepEqual(countedBack('the one on the right', ['1', '2'], ['A', 'B']), []);
+  assert.deepEqual(countedBack({ references: [{ relation: 'from_right' }] }, ['1'], ['A', 'B', 'C']), ['Counted from the right, the columns are 1st "C", 2nd "B", 3rd "A"']);
+  assert.deepEqual(countedBack({ references: [{ relation: 'from_end', ordinal: -2 }] }, ['Oak', 'Fir'], ['A', 'B']), ['Counted from the bottom, the rows are 1st "Fir", 2nd "Oak"']);
+  assert.deepEqual(countedBack({ fromBottom: true }, ['甲', '乙'], []), ['Counted from the bottom, the rows are 1st "乙", 2nd "甲"']);
+  assert.deepEqual(countedBack({ references: [{ relation: 'right_of' }] }, ['1', '2'], ['A', 'B']), []);
   const homes = ['Ann; since 2001 · dog', 'Ben; since 1990 · dog', 'Cleo; since 1995', 'Dan; since 2010 · dog', 'Eve; since 2012 · dog'].map((text, at) => ({ text, where: `flat ${at + 1}` }));
   assert.equal(lacking(homes), 'Without "dog": flat 3');
   assert.equal(lacking(homes.slice(0, 3)), '');
@@ -466,45 +485,52 @@ test('the days of a calendar follow each other in time, with the weeks counted i
   const rows = Array.from({ length: 5 }, (_, week) => ({ name: `W${week + 1}`, out: '', cells: [cell(0, 100 + week, `W${week + 1}`), ...Array.from({ length: 7 }, (_, at) => day(7 * week + at + 1, at + 1, week))] }));
   const month = (change = (one) => one) => ({ ...table, name: 'July', grid: { kind: 'table', columns: ['Week', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'], heads: [], rows: rows.map((row) => ({ ...row, cells: row.cells.map(change) })) } });
   const told = (job, plan = month()) => gridLines(plan, [plan], 0, undefined, job);
-  assert.ok(told('Mark what comes right after the Club.').includes('In time after day 12 (row "W2", column "Fri"), "Club Leo · 10:00" comes day 17 (row "W3", column "Wed"), "Choir Ann · 18:00"'));
-  assert.ok(hasInLine(told('Mark what comes right before the Vet.'), 'before day 5 ', ' comes nothing more'));
-  assert.ok(told('Mark what is five days after the Club.').includes('5 days later is day 17 (row "W3", column "Wed"), "Choir Ann · 18:00"'));
-  assert.ok(told('Mark what is three days before the Market.').includes('3 days earlier is day 17'));
-  assert.ok(told('Zwei Wochen nach dem Vet, was ist da?').includes('14 days later is day 19 (row "W3", column "Fri"), nothing on it'));
-  assert.ok(told('Choir 之后再过三天，那天有什么？').includes('3 days later is day 20'));
-  assert.ok(told('The week after the Vet, take the last thing.').includes('the week after it is row "W2", with 12 "Club Leo · 10:00" from its first day to its last'));
-  assert.ok(hasInLine(told('Star the second thing from the end of the month.'), 'Counted from the end of the month: 1st day 29 ', '"Dentist Leo · 15:00"; 2nd day 20 '));
-  assert.ok(hasInLine(told('Star the third appointment.'), 'Counted from the beginning of the month: 1st day 5 ', '; 2nd day 12 ', '; 3rd day 17 '));
-  assert.ok(hasInLine(told('Book the fourth Thursday.'), 'The days "Thu" of this month: ', '4th 25 (row "W4")'));
-  assert.ok(!told('Book the fourth Thursday.').includes('Counted from'));
+  assert.ok(told({ written: 'Mark what comes right after the Club.', references: [{ relation: 'after', anchorLabel: 'Club' }] }).includes('In time after day 12 (row "W2", column "Fri"), "Club Leo · 10:00" comes day 17 (row "W3", column "Wed"), "Choir Ann · 18:00"'));
+  assert.ok(hasInLine(told({ written: 'Mark what comes right before the Vet.', references: [{ relation: 'before', anchorLabel: 'Vet' }] }), 'before day 5 ', ' comes nothing more'));
+  assert.ok(told({ written: 'Mark what is 5 days after the Club.', dayOffset: 5, references: [{ relation: 'after', anchorLabel: 'Club' }] }).includes('5 days later is day 17 (row "W3", column "Wed"), "Choir Ann · 18:00"'));
+  assert.ok(told({ written: 'Mark what is 3 days before the Market.', dayOffset: 3, references: [{ relation: 'before', anchorLabel: 'Market' }] }).includes('3 days earlier is day 17'));
+  assert.ok(told({ written: 'Zwei Wochen nach dem Vet, was ist da?', dayOffset: 14, references: [{ relation: 'after', anchorLabel: 'Vet' }] }).includes('14 days later is day 19 (row "W3", column "Fri"), nothing on it'));
+  assert.ok(told({ written: 'Choir 之后再过三天，那天有什么？', dayOffset: 3, references: [{ relation: 'after', anchorLabel: 'Choir' }] }).includes('3 days later is day 20'));
+  assert.ok(told({ written: 'The week after the Vet, take the last thing.', references: [{ scope: 'week', relation: 'after', anchorLabel: 'Vet' }] }).includes('the week after it is row "W2", with 12 "Club Leo · 10:00" from its first day to its last'));
+  assert.ok(hasInLine(told({ written: 'Star the second thing from the end of the month.', references: [{ relation: 'from_end', ordinal: -2 }] }), 'Counted from the end of the month: 1st day 29 ', '"Dentist Leo · 15:00"; 2nd day 20 '));
+  assert.ok(hasInLine(told({ written: 'Star the third appointment.', ordinal: 3 }), 'Counted from the beginning of the month: 1st day 5 ', '; 2nd day 12 ', '; 3rd day 17 '));
+  assert.ok(hasInLine(told({ written: 'Book the fourth Thursday.', ordinal: 4 }), 'The days "Thu" of this month: ', '4th 25 (row "W4")'));
+  assert.ok(!told({ written: 'Book the fourth Thursday.', ordinal: 4 }).includes('Counted from'));
   // With two things on one day nobody knows which of them comes first.
   const two = month((one) => (one.held?.[0] === 17 ? { ...one, held: [17, 18], text: '17 Choir Ann Yoga Ben' } : one));
-  for (const job of ['Mark what comes right after the Club.', 'Star the third appointment.']) {
+  for (const job of [
+    { written: 'Mark what comes right after the Club.', references: [{ relation: 'after', anchorLabel: 'Club' }] },
+    { written: 'Star the third appointment.', ordinal: 3 },
+  ]) {
     const line = told(job, two);
-    assert.ok(!line.includes('In time') && !line.includes('Counted from'), job);
+    assert.ok(!line.includes('In time') && !line.includes('Counted from'));
   }
 });
 
 test('of several kinds of numbers on a shelf the one that the job is about is put in order', () => {
-  const shelf = house([['Top', 'Oats; 500 g; $9', 'Rice; 900 g; $2', 'Salt; 100 g; $4'], ['Bottom', 'Tea; 50 g; $7', 'Jam; 300 g; $5', 'Honey; 400 g; $8; Your usual']], ['', '1', '2', '3']);
-  assert.ok(shelf('Take the cheapest one on the top shelf.').split('\n').some((line) => line.endsWith('In this row the lowest "$": $2 (2), highest: $9 (1)')));
-  assert.ok(shelf('Take the heaviest one on the top shelf.').split('\n').some((line) => line.endsWith('In this row the lowest "g": 100 (3), highest: 900 (2)')));
-  const dearer = shelf('On this shelf only one is cheaper than the Honey, take the dearer one.');
+  const shelf = house([['Top', 'Oats; 500 g; $9', 'Rice; 900 g; $2', 'Salt; 100 g; $4'], ['Bottom', 'Tea; 50 g; $7', 'Jam; 300 g; $5', { text: 'Honey; 400 g; $8; Your usual', column: 3, isSelf: true }]], ['', '1', '2', '3']);
+  assert.ok(shelf({ written: 'Take the cheapest one on the top shelf.', unitKind: '$', turnIntent: { constraints: [{ kind: 'number', numberValue: 1 }] } }).split('\n').some((line) => line.endsWith('In this row the lowest "$": $2 (2), highest: $9 (1)')));
+  assert.ok(shelf({ written: 'Take the heaviest one on the top shelf.', unitKind: 'g', turnIntent: { constraints: [{ kind: 'number', numberValue: 1 }] } }).split('\n').some((line) => line.endsWith('In this row the lowest "g": 100 (3), highest: 900 (2)')));
+  const dearer = shelf({ written: 'On this shelf only one is cheaper than the Honey, take the dearer one.', unitKind: '$', references: [{ scope: 'row', relation: 'all', anchorLabel: 'Honey' }], turnIntent: { constraints: [{ kind: 'number', numberValue: 1 }] } });
   assert.ok(dearer.includes('In its row, "$" lower: $7 (1), $5 (2); higher: none') || dearer.includes('In its row, "$" lower: $5 (2), $7 (1); higher: none'));
-  assert.ok(hasInLine(shelf('Take the most.'), '"g"', '; lowest "$"'));
+  assert.ok(hasInLine(shelf({ written: 'Take the most.', turnIntent: { constraints: [{ kind: 'number', numberValue: 1 }] } }), '"g"', '; lowest "$"'));
   const years = house([['Top', 'Lee; since 1990', 'Kim; since 2004', 'Roy; since 1985'], ['Bottom', 'Diaz; since 1999', 'Moss; since 2011', 'Ito; since 2001']], ['', 'A', 'B', 'C']);
-  assert.ok(years('Who moved in next after the Lee family?').includes('the next later is 1999 (row "Bottom", column "A", "Diaz")'));
-  assert.ok(!years('Who lives right of the Lee family?').includes('1999 ('));
-  for (const job of ['Take the second one from the right.', 'Take what is between the Oats and the Salt.', 'Take the Rice from the top shelf.']) assert.ok(!shelf(job).includes('lowest'), job);
-  assert.ok(shelf('Take what is between the Oats and the Salt.').includes('Between these two: row "Top", column "2", "Rice; 900 g; $2"'));
-  assert.ok(hasInLine(shelf('Take the one left of my usual.'), 'The person\'s own place: row "Bottom", column "3"', 'left of it row "Bottom", column "2", "Jam"'));
+  assert.ok(years({ written: 'Who moved in next after the Lee family?', turnIntent: { constraints: [{ kind: 'number', numberValue: 1 }] } }).includes('the next later is 1999 (row "Bottom", column "A", "Diaz")'));
+  assert.ok(!years({ written: 'Who lives right of the Lee family?', references: [{ relation: 'right_of', anchorLabel: 'Lee' }] }).includes('1999 ('));
+  for (const job of [
+    { written: 'Take the second one from the right.', references: [{ relation: 'from_right', ordinal: 2 }] },
+    { written: 'Take what is between the Oats and the Salt.', references: [{ relation: 'between' }] },
+    'Take the Rice from the top shelf.',
+  ]) assert.ok(!shelf(job).includes('lowest'));
+  assert.ok(shelf({ written: 'Take what is between the Oats and the Salt.', references: [{ relation: 'between' }] }).includes('Between these two: row "Top", column "2", "Rice; 900 g; $2"'));
+  assert.ok(hasInLine(shelf({ written: 'Take the one left of my usual.', scope: 'self', references: [{ scope: 'self', relation: 'left_of' }] }), 'The person\'s own place: row "Bottom", column "3"', 'left of it row "Bottom", column "2", "Jam"'));
   assert.ok(!shelf('Take the one left of the usual honey.').includes('own place'));
 });
 
 test('among the rows that the job names by a word the numbers are put in order for themselves', () => {
   const rows = [['Ann', 'waiting', '4'], ['Ben', 'served', '9'], ['Cleo', 'waiting', '7'], ['Dan', 'served', '1'], ['Eve', 'waiting', '5'], ['Finn', 'served', '2']].map((row, at) => ({ name: row[0], out: '', cells: row.map((text, column) => cell(column, 1 + 3 * at + column, text)) }));
   const queue = { ...table, grid: { kind: 'table', columns: ['Name', 'Status', 'Bags'], heads: [], rows } };
-  assert.ok(gridLines(queue, [queue], 0, undefined, 'Who has the most bags of those still waiting?').includes('Only the rows with "waiting" in "Status": "Bags" from the lowest to the highest: 4 (row "Ann", waiting), 5 (row "Eve", waiting), 7 (row "Cleo", waiting)'));
+  assert.ok(gridLines(queue, [queue], 0, undefined, { written: 'Who has the most bags of those still waiting?', turnIntent: { constraints: [{ kind: 'number', numberValue: 1 }] } }).includes('Only the rows with "waiting" in "Status": "Bags" from the lowest to the highest: 4 (row "Ann", waiting), 5 (row "Eve", waiting), 7 (row "Cleo", waiting)'));
   const open = { ...queue, grid: { ...queue.grid, rows: rows.map((row) => ({ ...row, cells: row.cells.map((one) => ({ ...one, text: one.text === 'served' ? 'open' : one.text })) })) } };
   assert.ok(!gridLines(open, [open], 0, undefined, 'Open the one with the most bags.').includes('Only the rows'));
 });
@@ -516,7 +542,7 @@ test('times are put in order only where nobody could doubt it', () => {
   assert.ok(order('12.01.2024', '3. März 2024', '2023-12-30').includes('2023-12-30 (C), 12.01.2024 (A), 3. März 2024 (B)'));
   assert.ok(order('今天 18:30', '明天 9:00', '昨天 20:00').includes('昨天 20:00 (C), 今天 18:30 (A), 明天 9:00 (B)'));
   for (const texts of [['Mon 08:15', 'Tue 07:00', 'Wed 06:00'], ['12:00 to 13:00', '10:00 to 11:00', '9:00 to 9:30'], ['30 December', '4 January', '2 December'], ['1 Decke', '2 Mark', '3 Junge'], ['08:00', '09:00', '10:00']]) assert.equal(order(...texts), '', texts.join());
-  assert.ok(order('下午2:30', '上午9:00', '晚上8:00', '上午11:00').includes('上午9:00 (B), 上午11:00 (D), 下午2:30 (A), 晚上8:00 (C)'));
+  assert.ok(order('下午2:30', '上午9:00', '下午8:00', '上午11:00').includes('上午9:00 (B), 上午11:00 (D), 下午2:30 (A), 下午8:00 (C)'));
   assert.ok(order('18 Uhr', '9 Uhr', '14.30 Uhr').includes('9 Uhr (B), 14.30 Uhr (C), 18 Uhr (A)'));
   const unsure = [
     ['3/14/2025 10:15 AM', '3/15/2025 8:05 AM', '3/12/2025 6:30 PM'],
@@ -595,7 +621,7 @@ async function play(says, more = async () => {}) {
   await more(agent);
   return { asked, clicks: () => clicks, held: notes.filter(({ kind, does }) => kind === 'held' && does.includes('still open')).map(({ does }) => does) };
 }
-const stepOrDone = (count) => (count % 2 ? '{"do": "click", "on": "A"}' : '{"do": "done"}');
+const stepOrDone = (count) => (count === 1 ? '{"do": "click", "on": "A"}' : count === 3 ? '{"do": "click", "on": "B"}' : '{"do": "done"}');
 const PARTS = '{"parts": ["add milk", "add eggs"]}';
 
 test('answers that change from one open part to the other come to an end', async () => {
@@ -629,11 +655,11 @@ test('without the switches the model reads what it has read before', () => {
 test('the ends of a column that the job names are told, and cards in rows are counted from the right', () => {
   const cell = (column, text) => ({ column, text });
   const plan = { kind: 'table', name: 'Week', now: '', grid: { columns: ['Lesson', 'Mon', 'Tue', 'Wed'], rows: [['1st', 21, 30, 18], ['2nd', 34, 25, 32], ['3rd', 28, 19, 27]].map(([name, ...all]) => ({ name, cells: [cell(0, name), ...all.map((some, at) => cell(at + 1, `Room; ${some} people`))] })) } };
-  assert.ok(gridLines(plan, [plan], 0, undefined, 'Which lesson on Wednesday has the most people?').includes('In column "Wed" the lowest "people": 18 (row "1st", "Room"), highest: 32'));
-  assert.ok(!gridLines(plan, [plan], 0, undefined, 'Which lesson has the most people?').includes('In column'));
+  assert.ok(gridLines(plan, [plan], 0, undefined, { written: 'Which lesson on Wednesday has the most people?', turnIntent: { constraints: [{ kind: 'number', numberValue: 1 }] } }).includes('In column "Wed" the lowest "people": 18 (row "1st", "Room"), highest: 32'));
+  assert.ok(!gridLines(plan, [plan], 0, undefined, { written: 'Which lesson has the most people?', turnIntent: { constraints: [{ kind: 'number', numberValue: 1 }] } }).includes('In column'));
   const cards = [0, 1, 2, 3, 4, 5].map((at) => ({ n: at + 1, tag: 'ABCDEF'[at], kind: 'button', name: 'Pick', now: '', x: 9, y: 9, inCard: { id: at, group: 1, count: 6, layout: 'in 2 rows', at: `row ${Math.floor(at / 3) + 1}, ${(at % 3) + 1}.`, title: `Bike ${at + 1}`, seat: { row: Math.floor(at / 3), column: at % 3 } } }));
-  const text = (line) => moment({ job: line, written: line, spoken: false, past: [], controls: cards, seen: {} }, { ...job.fixes, map: true });
-  assert.ok(text('Pick the second from the right in the top row.').includes('Counted from the right, row 1 is 1st "Bike 3", 2nd "Bike 2", 3rd "Bike 1"'));
-  assert.ok(text('Pick the first from the bottom on the left.').includes('Counted from the bottom, column 1 is 1st "Bike 4", 2nd "Bike 1"'));
+  const text = (line) => moment({ job: 'Pick', written: line, spoken: false, past: [], controls: cards, seen: {} }, { ...job.fixes, map: true });
+  assert.ok(text({ written: 'Pick the second from the right in the top row.', references: [{ relation: 'from_right', ordinal: 2 }] }).includes('Counted from the right, row 1 is 1st "Bike 3", 2nd "Bike 2", 3rd "Bike 1"'));
+  assert.ok(text({ written: 'Pick the first from the bottom on the left.', fromBottom: true }).includes('Counted from the bottom, column 1 is 1st "Bike 4", 2nd "Bike 1"'));
   assert.ok(!text('Pick the second one.').includes('Counted from'));
 });

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Mid-job speech, standing projection, and typed confirmation handling with zero natural-language word lists and script-accurate language routing.
+import { isConfirmedTurnIntent } from '../../lib/intent_cues.mjs';
 import { VERIFICATION_STATUS } from '../../lib/records.mjs';
 import { agreement, dictating, joined, moments, talk, translating, writeDown as writeDownPrompt } from '../../models/index.mjs';
 import { recordConfirmationIntent } from './execution_graph.mjs';
@@ -26,14 +27,7 @@ function isStepJson(raw) {
 
 // A yes grants only its own scope: `cart_or_draft` never approves a pending `submit_or_pay` question (`presets-06`),
 // while an unmodified confirmation reply with `authorized_commit: 'none'` is accepted when unambiguous (`N13`).
-const isTurnIntentConfirmed = (ti, asks = null) =>
-  Boolean(
-    ti && ti.turn_act === 'confirm_yes' && !ti.withholds_commit && !ti.uncertain && !ti.expects_answer &&
-    ti.confirmed !== false && !ti.stopBeforeCommit && !ti.permissions?.stopBeforeCommit &&
-    ti.permissions?.allowCommit !== false && !(Number(ti.confidence) < 0.6) &&
-    (ti.authorized_commit === 'submit_or_pay' || ti.authorized_commit === 'none' ||
-      (ti.authorized_commit === 'cart_or_draft' && asks?.requiredCommitScope === 'cart_or_draft')),
-  );
+const isTurnIntentConfirmed = (ti, asks = null) => isConfirmedTurnIntent(ti, asks?.requiredCommitScope || 'submit_or_pay');
 
 function offlineWireBoolean(typed) {
   let s = String(typed ?? '').trim().toLowerCase();
@@ -193,6 +187,8 @@ export async function agreed(ctx, asked, typed, signal, extra = {}) {
   const useIntent = hasClassifier || (canPut && Boolean(ctx?.fixes?.universalIntent));
   if (typed !== undefined && String(typed).trim()) {
     const cleanTyped = String(typed).trim();
+    const wireBool = !hasClassifier ? offlineWireBoolean(cleanTyped) : null;
+    if (wireBool !== null) return wireBool;
     if (useIntent) {
       const ti = await queryTurnIntent(ctx, cleanTyped, { state: 'confirm', asked: asked?.words, priorJob: extra?.priorJob, extended: Boolean(ctx?.fixes?.universalIntent) }, signal);
       if (ti) {
@@ -201,8 +197,6 @@ export async function agreed(ctx, asked, typed, signal, extra = {}) {
         return isTurnIntentConfirmed(ti, asked);
       }
     }
-    const wireBool = !hasClassifier ? offlineWireBoolean(cleanTyped) : null;
-    if (wireBool !== null) return wireBool;
     if (!canPut) return false;
     const reqScope = asked?.requiredCommitScope || 'submit_or_pay';
     const { instructions, ...parts } = agreement.question({ asked: asked?.words ?? '', typed: cleanTyped });

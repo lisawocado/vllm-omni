@@ -326,13 +326,14 @@ function constraintFacts({ controls, constraints, ref }) {
   );
 }
 
-export function factsOf({ job, controls, constraints = null, seen = {}, past = [], pairs = null, more = false, further = false, relational = false, ref = letterOf }) {
+export function factsOf({ job, controls, constraints = null, seen = {}, past = [], pairs = null, more = false, further = false, relational = false, ref = letterOf, sessionHistory = null, scope = null, surfaceId = undefined, turnIntent = null }) {
   const things = wholePage(controls);
   const at = (one) => [one.name, ref(one)];
-  const about = { job, controls, things, seen, past, pairs, more, further, ref, at };
+  const about = { job, controls, things, seen, past, pairs, more, further, ref, at, sessionHistory, scope, surfaceId };
   if (relational) recordRelationalStep(past, controls, job);
   const checks = [boxes, marks, amounts, dates, results, spellings, ...(further ? [moreOf] : []), oddOrEven, ...(more ? [offers, extremes, nthWord] : []), drawings];
   const facts = [...checks.flatMap((check) => check(about)), ...constraintFacts({ controls: things, constraints, ref })];
   const named = facts.some(({ text }) => text.startsWith(tell.NAMED)) ? [] : names(about);
-  return [...facts, ...named, ...(further ? twoPeople(about) : []), ...(relational ? relationalFacts(about) : [])];
+  const relArg = turnIntent && typeof job !== 'object' ? { ...about, job: { written: job, turnIntent } } : about;
+  return [...facts, ...named, ...(further ? twoPeople(about) : []), ...(relational ? relationalFacts(relArg) : [])];
 }

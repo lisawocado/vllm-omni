@@ -54,12 +54,12 @@ test('Zero-regex TURN_INTENT_SCHEMA classifier maps stop, modify, confirm_yes/no
 
   // Potential room-aside speech defers urgent preemption (urgent:false, lower confidence) so audio-capable listener is not aborted early
   const roomEn = turnIntentToIntentIR({
-    turn_act: 'stop', expects_answer: false, authorized_commit: false, withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields',
+    turn_act: 'stop', expects_answer: false, authorized_commit: false, withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields', uncertain: true,
   }, "Honey, wait, don't touch the stove!");
   assert.equal(roomEn.urgent, false);
   assert.ok(roomEn.confidence < 0.8);
   const roomZh = turnIntentToIntentIR({
-    turn_act: 'stop', expects_answer: false, authorized_commit: false, withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields',
+    turn_act: 'stop', expects_answer: false, authorized_commit: false, withholds_commit: false, authorized_delete: false, references_prior_turn: false, goal_kind: 'edit_fields', uncertain: true,
   }, '宝贝，等一下别碰，先把鞋穿上！');
   assert.equal(roomZh.urgent, false);
   assert.ok(roomZh.confidence < 0.8);

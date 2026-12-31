@@ -355,7 +355,7 @@ export function timeIn(text) {
     return null;
   }
   const rest = mask.join('');
-  if (hasUnreadTimeCue(rest) || hasTimezoneCode(rest)) return null;
+  if (hasUnreadTimeCue(rest) || hasTimezoneCode(rest) || (!days.length && !near.length && wordTokens(rest).length > 0)) return null;
   const [clock] = clocks;
   const words = [(days[0] ?? near[0])?.said, clock?.said].filter(Boolean).join(' ');
   if (days.length) {

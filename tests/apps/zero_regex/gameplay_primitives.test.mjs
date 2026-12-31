@@ -197,7 +197,7 @@ test('sensitivity precedes editability and activation, even on game surfaces', (
   for (const ctrl of [{ kind: 'text field' }, { kind: 'cell' }, { isEditable: true }]) {
     assert.equal(check('4', ctrl).refuse, 'editable_focus_requires_type');
   }
-  assert.equal(check('F5', { redacted: true }).refuse, 'disallowed_shortcut_chord');
+  assert.equal(check('F5', { redacted: true }).refuse, 'sensitive_control');
   assert.equal(check('Space', { kind: 'button' }).isActivation, true);
   assert.equal(check(' ', { kind: 'link' }).isActivation, true);
   assert.equal(check('Space', null).isActivation, false);

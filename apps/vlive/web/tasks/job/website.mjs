@@ -252,13 +252,13 @@ export class Website extends Mv3Tab {
       const out = attachStructuredOutcome({ result: prose, over: false, ...flags, driverReceipt }, activeFixes, mergedDetail);
       return flags.approvalStale || flags.interceptedCommit ? { ...out, ...flags, ...codePatch, outcome: { ...out.outcome, ...flags, ...codePatch } } : out;
     };
-    const [gameActive, confirmedCommit] = [Boolean(step?.__gameActive || this.#isGameSurfaceActive()), Boolean(step?.__confirmedCommit || step?.approvedCommit)];
-    const interceptCommits = Boolean(activeSet.has('asks') && !confirmedCommit && !gameActive && !listedTarget?.asks);
+    const [gameActive, confirmedCommit, guardToken] = [Boolean(step?.__gameActive || this.#isGameSurfaceActive()), Boolean(step?.__confirmedCommit || step?.approvedCommit), crypto.randomUUID()];
+    const interceptCommits = Boolean(activeSet.has('asks') && !confirmedCommit && !gameActive);
     const cdpTransport = await this.#resolveCdpTransport();
     if (sig?.aborted || this.#closed) return makeAborted();
-    await this.runMainFunc(mainWorldActGuard, 'guard_install', { confirmedCommit, allowCrossOrigin: Boolean(step?.__authorizedCrossOrigin), interceptCommits }).catch(() => null);
+    const guardInstalled = Boolean((await this.runMainFunc(mainWorldActGuard, 'guard_install', { guardToken, confirmedCommit, allowCrossOrigin: Boolean(step?.__authorizedCrossOrigin), interceptCommits }).catch(() => null))?.installed);
     let mainGuardLive = true;
-    const uninstallGuard = () => (mainGuardLive ? ((mainGuardLive = false), this.runMainFunc(mainWorldActGuard, 'guard_uninstall').catch(() => null)) : Promise.resolve(null));
+    const uninstallGuard = () => (mainGuardLive ? ((mainGuardLive = false), this.runMainFunc(mainWorldActGuard, 'guard_uninstall', { guardToken }).catch(() => null)) : Promise.resolve(null));
     const onAbort = () => { void this.releaseHeldInputs(); };
     sig?.addEventListener?.('abort', onAbort, { once: true });
     try {
@@ -279,7 +279,8 @@ export class Website extends Mv3Tab {
           } else if (cdpRes?.refused) { await uninstallGuard(); return withOutcome(cdpRes.refused, cdpRes); }
         }
       }
-      const settled = await this.runMainFunc(mainWorldActGuard, 'guard_settle').catch(() => null);
+      const rawSettled = await this.runMainFunc(mainWorldActGuard, 'guard_settle', { guardToken }).catch(() => null);
+      const settled = rawSettled ?? (guardInstalled && interceptCommits ? { blocked: 'main_world_guard_tampered' } : null);
       if (settled?.interceptedCommit || did?.interceptedCommit) {
         await uninstallGuard();
         return withOutcome('nothing was done: awaiting confirmation', { refused: 'nothing was done: awaiting confirmation', code: 'INTERCEPTED_COMMIT', interceptedCommit: true, dispatchedToPage: false });

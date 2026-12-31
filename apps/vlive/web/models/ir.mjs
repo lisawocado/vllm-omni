@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Model-agnostic Canonical IR, N×M×K environment/media capability contracts, and Coordinate-to-DOM/Surface safety (zero RegExp).
+import { hasDuplicateJsonKeys as hasDuplicateDecodedJsonKeys } from '../lib/intent_cues.mjs';
 import { COORD_SPACES, createTargetSpec, defineEnvironmentCapabilities, OBSERVATION_COVERAGES, validateCoordinateTransform, VERIFICATION_STATUS } from '../lib/records.mjs';
 import { inferLanguageFromScripts, numericValuesEqual } from '../lib/text.mjs';
 import {
@@ -39,30 +40,7 @@ const ROUTE_PRED_SCHEMA = {
   requiresMediaIn: 1, targetKindIn: 1,
 };
 export const ROUTE_PRED_KEYS = new Set(Object.keys(ROUTE_PRED_SCHEMA));
-
-export function hasDuplicateDecodedJsonKeys(text) {
-  if (typeof text !== 'string') return false;
-  const stack = [];
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '{') { stack.push(new Set()); continue; }
-    if (ch === '}') { stack.pop(); continue; }
-    if (ch !== '"') continue;
-    const start = i;
-    for (i += 1; i < text.length && text[i] !== '"'; i += 1) if (text[i] === '\\') i += 1;
-    if (i >= text.length) return false;
-    let p = i + 1;
-    while (p < text.length && text[p] <= ' ') p += 1;
-    if (text[p] === ':' && stack.length) {
-      let key = text.slice(start + 1, i);
-      try { key = JSON.parse(text.slice(start, i + 1)); } catch {}
-      if (stack.at(-1).has(key)) return true;
-      stack.at(-1).add(key);
-      i = p;
-    }
-  }
-  return false;
-}
+export { hasDuplicateDecodedJsonKeys };
 
 export function parseJsonLoose(raw) {
   const txt = String(raw ?? '').trim(), i = txt.indexOf('{'), j = txt.lastIndexOf('}');

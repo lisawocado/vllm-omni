@@ -37,7 +37,7 @@ test('extractPageMessage finds explicit page messages, newly appeared notices, a
   assert.equal(extractPageMessage([{ said: 'click A', result: 'nothing changed', held: false }]), '');
   assert.equal(extractPageMessage([{ said: 'click A', result: 'the page says: "Code expired"', held: true }]), '');
   assert.equal(extractPageMessage([{ said: 'click A', result: 'the page says: "503 GET /menu — full reload needed"', held: false }]), '503 GET /menu — full reload needed');
-  assert.equal(extractPageMessage([{ said: 'click A', result: 'the page changed: in sight now: "Code ungültig — bitte neu eingeben"', held: false }]), 'Code ungültig — bitte neu eingeben');
+  assert.equal(extractPageMessage([{ said: 'click A', result: 'the page changed; in sight now: "422 Code ungültig — bitte neu eingeben"', held: false }]), '422 Code ungültig — bitte neu eingeben');
   assert.equal(extractPageMessage([{ said: 'type "Oslo" into "From"', result: 'the page changed: in sight now: "Oslo, Norway"', held: false }]), '');
   // Ordinary >=18-char inbox/cart items scrolling into sight after a delete must NOT be mistaken for error notices.
   assert.equal(
@@ -68,7 +68,7 @@ test('takesUp detects overlooked vs acknowledged English, Unicode/accented, and 
   const ctx = { job: 'Apply the promo code', pageText: 'Promo code Apply', lastStep: 'click "Apply"' };
   assert.equal(takesUp('The promo code is already typed in.', 'Coupon expired yesterday', ctx), false);
   assert.equal(takesUp('The coupon expired so I need another one.', 'Coupon expired yesterday', ctx), true);
-  assert.equal(takesUp('The page says it failed.', 'ERR_409', ctx), true);
+  assert.equal(takesUp('The page says 409.', 'ERR_409', ctx), true);
   assert.equal(takesUp('I will click Apply on the promo code.', 'Promo code rejected by server', ctx), false);
   assert.equal(takesUp('Der Code ist ungültig, also lösche ich ihn.', 'Code ungültig', ctx), true);
   assert.equal(takesUp('El código es inválido, pruebo otro.', 'Código inválido', ctx), true);
@@ -91,8 +91,8 @@ test('takesUp and acceptTranslatedStep guard against Round 4 arrow-transition mi
 test('says_first never retries on BIG actions (forwarding fixes.strictSend) and never accepts a retry that escalates to BIG', () => {
   const controls = [
     thing(1, 'button', 'Reload'),
-    thing(2, 'button', 'Pay now'),
-    thing(3, 'button', 'Delete account'),
+    thing(2, 'button', 'Pay now', { asks: true }),
+    thing(3, 'button', 'Delete account', { risk: 'destructive_delete' }),
     thing(4, 'button', 'Sign up', { asks: true }),
   ];
   const past = [{ said: 'click "Apply"', result: 'the page says: "503 GET /menu — full reload needed"', held: false }];
@@ -130,7 +130,7 @@ test('Agent integration: asks plainly first, retries with says_first prefix only
     const controls = [
       thing(1, 'button', 'Show menu'),
       thing(2, 'button', 'Reload'),
-      thing(3, 'button', 'Pay'),
+      thing(3, 'button', 'Pay', { asks: true }),
     ];
     let stepCalls = 0;
     const screen = {

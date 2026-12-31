@@ -60,7 +60,8 @@ test('Mechanical hygiene: zero regexes, <= 450 lines, gamePlay default false, an
     assert.equal(lines <= 450, true, `${rel} must be <= 450 lines (got ${lines})`);
     assert.equal(scanJsSource(src, rel).sites.length, 0, `${rel} must contain 0 regex sites`);
   }
-  assert.equal(extractRecipientHint('Send the draft to Clara'), 'Clara');
+  assert.equal(extractRecipientHint('Send the draft to clara@example.com'), 'clara@example.com');
+  assert.equal(extractRecipientHint('Send the draft to Clara', { recipient: 'Clara' }), 'Clara');
   assert.equal(extractRecipientHint('Navigate to next page'), '');
 });
 

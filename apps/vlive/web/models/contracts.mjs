@@ -4,11 +4,12 @@
 // Language-independent structured contracts for Stage-B fan-out (`PermissionSet`, `ValueConstraint`,
 // `ReferenceSpec`, `OutcomeIR`, and native JSON Schemas replacing `structured_outputs.regex`).
 // Contains ZERO regular expressions and ZERO natural-language keyword lists.
+import { hasDuplicateJsonKeys } from '../lib/intent_cues.mjs';
 import { containsTokenSequence, extractNumbers, normalizeTokens, numericValuesEqual, parseFiniteNumber } from '../lib/text.mjs';
 import { plausibleNumbersOf } from '../lib/value_semantics.mjs';
 import { STEP_PLAN_JSON_SCHEMA, TURN_INTENT_JSON_SCHEMA } from './intent_prompts.mjs';
 
-export { STEP_PLAN_JSON_SCHEMA, TURN_INTENT_JSON_SCHEMA };
+export { hasDuplicateJsonKeys, STEP_PLAN_JSON_SCHEMA, TURN_INTENT_JSON_SCHEMA };
 
 export const OUTCOME_CODES = Object.freeze([
   'OK',
@@ -25,37 +26,6 @@ const OUTCOME_CODE_SET = new Set(OUTCOME_CODES);
 
 const isStrictTrue = (v) => v === true;
 const isTruthySafetyHold = (v) => v === true || v === 'true' || v === 1 || v === '1';
-
-export function hasDuplicateJsonKeys(raw) {
-  if (typeof raw !== 'string') return false;
-  const scopes = [];
-  let i = 0;
-  while (i < raw.length) {
-    const ch = raw[i];
-    if (ch === '{') { scopes.push(new Set()); i += 1; continue; }
-    if (ch === '}') { scopes.pop(); i += 1; continue; }
-    if (ch === '"') {
-      let [k, key] = [i + 1, ''];
-      while (k < raw.length) {
-        if (raw[k] === '\\') { key += raw.slice(k, k + 2); k += 2; continue; }
-        if (raw[k] === '"') break;
-        key += raw[k]; k += 1;
-      }
-      i = k + 1;
-      let p = i;
-      while (p < raw.length && (raw[p] === ' ' || raw[p] === '\t' || raw[p] === '\r' || raw[p] === '\n')) p += 1;
-      if (raw[p] === ':' && scopes.length > 0) {
-        const cur = scopes.at(-1);
-        if (cur.has(key)) return true;
-        cur.add(key);
-        i = p + 1;
-      }
-      continue;
-    }
-    i += 1;
-  }
-  return false;
-}
 
 export const asPermissions = (raw = {}) => ({
   allowNewTab: isStrictTrue(raw?.allowNewTab),

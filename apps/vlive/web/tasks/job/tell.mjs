@@ -84,12 +84,13 @@ function findPartsAt(text, parts, isLong) {
   return -1;
 }
 
-export function inFull(words, controls = []) {
+export function inFull(words, controls = [], fixes = null) {
   const cleanBare = bare(words);
   const parts = cleanBare.split(' ').filter(Boolean);
   if (!parts.length) return '';
   const isLong = parts.length >= 3 || countCjk(cleanBare) >= 4;
-  const texts = controls.flatMap(({ name, full, now, value }) => [full ?? name, now, value]).filter(Boolean);
+  const useFull = !fixes || fixes.fullText !== false;
+  const texts = controls.flatMap(({ name, full, now, value }) => [useFull ? (full ?? name) : name, now, value]).filter(Boolean);
   const found = texts.map((text) => ({ text, at: findPartsAt(text, parts, isLong) })).filter(({ at }) => at >= 0);
   if (!found.length) return '';
   const wholes = isLong ? found.filter(({ text, at }) => !bare(text.slice(0, at))) : [];

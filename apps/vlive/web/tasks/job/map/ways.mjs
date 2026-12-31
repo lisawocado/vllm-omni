@@ -201,7 +201,7 @@ export function lacking(places) {
   const kinds = [...counts].filter(([, count]) => count >= LEAST_SAID).map(([part]) => part);
   if (!kinds.length || kinds.length > MOST_KINDS) return '';
   const without = said.filter(({ parts }) => !parts.some((part) => kinds.includes(part)));
-  if (without.some(({ place }) => kinds.some((kind) => containsTokenSequence(place.text, kind)))) return '';
+  if (without.some(({ place }) => kinds.some((kind) => containsTokenSequence(place.text, kind) || containsTokenSequence(place.text, `${kind}s`)))) return '';
   if (!without.length || without.length > MOST_LACKING || without.length > said.length / 2) return '';
   return tables.without(kinds, without.map(({ place }) => place.where));
 }

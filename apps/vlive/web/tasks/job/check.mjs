@@ -336,7 +336,7 @@ export async function runUniversalCommit(ctx, job, step, target, said, signal, h
     return { result: `not pressed yet: apply the user's change on the page before pressing “${u.control.name || u.control.of || u.control.kind}”` };
   }
   const commitDone = Boolean(job.commitConsumed) || (job.commitAskBase !== undefined ? (job.pressed?.length ?? 0) > job.commitAskBase : (job.pressed?.length ?? 0) > (job.commitBase ?? 0));
-  if (fixes.stateUndo && commitDone && u?.risk === 'irreversible_commit' && !canRetryCommitPress(job, said, u?.control)) {
+  if (fixes.stateUndo && commitDone && (u?.risk === 'irreversible_commit' || u?.risk === 'cart_or_draft') && !canRetryCommitPress(job, said, u?.control)) {
     if (!job.warnedRepeatCommit) {
       job.warnedRepeatCommit = true;
       return { result: `not pressed again: “${u.control.name || u.control.of || u.control.kind}” was already submitted once for this request. If nothing else was asked, say that the job is done` };

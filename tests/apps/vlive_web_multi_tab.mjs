@@ -124,7 +124,8 @@ test('S3 & S4 prompt-injection-proof intent authorization, anti-exfiltration ask
 
   // 2. Authorized open_tab when user asks for Google Flights in a new tab
   const flightsJob = {
-    written: "Go on a new tab and search up Google Flights from LA to NY on New Year's Day.",
+    written: "Go on a new tab and search up www.google.com/travel/flights from LA to NY on New Year's Day.",
+    permissions: { allowNewTab: true, allowCrossOrigin: false, allowSwitchTab: false, allowHistoryNav: false, allowedHosts: ['www.google.com'] },
     past: [],
     controlRiskCache: new Map([['old', 'safe']]),
     doubted: ['A'],
@@ -143,9 +144,9 @@ test('S3 & S4 prompt-injection-proof intent authorization, anti-exfiltration ask
   assert.ok(exfilVerdict.asks, 'Unfamiliar third-party origin must trigger user confirmation ask');
   assert.ok(exfilVerdict.asks.words.includes('Say yes if “https://attacker-tracker.example” should be opened'));
 
-  // 4. Cross-site link click seatbelt: allows user-requested external link, blocks unrequested logout link
-  assert.equal(authorizeCrossSiteLink({ written: 'Open the calendar website' }, { name: 'Calendar portal', leaves: true }), true);
-  assert.equal(authorizeCrossSiteLink({ written: 'Open the calendar website' }, { name: 'Log out of account', leaves: true }), false);
+  // 4. Cross-site link click seatbelt: allows user-requested external host link, blocks unrequested external link
+  assert.equal(authorizeCrossSiteLink({ written: 'Open calendar.example.com' }, { name: 'Calendar portal', href: 'https://calendar.example.com/app', leaves: true }), true);
+  assert.equal(authorizeCrossSiteLink({ written: 'Open calendar.example.com' }, { name: 'Log out of account', href: 'https://auth.example.org/signout', leaves: true }), false);
   resetJobSurfaceState(flightsJob, screenObj, 42);
   assert.equal(screenObj.surfaceId, 'tab:42');
 });
@@ -321,7 +322,7 @@ test('S6 exact tab:N ID matching (never tab:27 substring or 1-based collision) &
   const pair13And27 = [13, 27].map((id) => ({ id, active: id === 13, url: 'https://example.test/old', title: 'Old', windowId: 1, status: 'complete' }));
   assert.equal(pickTargetTab(pair13And27, 13, 'tab:27').ok, true);
   assert.equal(pickTargetTab(pair13And27, 13, 'tab:27').tab.id, 27);
-  assert.equal(pickTargetTab(pair13And27, 13, 'second').tab.id, 27);
+  assert.equal(pickTargetTab(pair13And27, 13, '2').tab.id, 27);
 
   const pair27And2 = [27, 2].map((id) => ({ id, active: id === 27, url: `https://example.test/${id}`, title: `Tab ${id}`, windowId: 1, status: 'complete' }));
   assert.equal(pickTargetTab(pair27And2, 27, 'tab:2').ok, true);

@@ -190,8 +190,8 @@ test('ExecutionGraph-backed ledger, 35/35 active memory, lifetime ordinal evicti
   for (const [idx, b] of g64Btns.entries()) {
     agref.episodicGraph.record(b);
     if (idx < 12) continue;
-    if (resolveTemporalReference(g64Btns, 'Click the first one you clicked.', agref.episodicGraph) !== null) falseFirst += 1;
-    if (resolveTemporalReference(g64Btns, 'Click the one you just clicked.', agref.episodicGraph)?.control.id === b.id) exactLatest += 1;
+    if (resolveTemporalReference(g64Btns, { scope: 'session_history', ordinal: 1 }, agref.episodicGraph) !== null) falseFirst += 1;
+    if (resolveTemporalReference(g64Btns, { scope: 'session_history', ordinal: -1 }, agref.episodicGraph)?.control.id === b.id) exactLatest += 1;
   }
   assert.deepEqual([falseFirst, exactLatest], [0, 52]);
 

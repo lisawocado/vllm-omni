@@ -7,7 +7,7 @@ import { bare, colourOf, normalizeTokens, segmentGraphemes, wordTokens } from '.
 import { drawings, reply, tables } from '../../../models/index.mjs';
 import { DAY, daysFacts, isCalendar, ORDINAL, weekdayIndexOf } from './days.mjs';
 import { parseBox4InText } from './drawing.mjs';
-import { aroundIt, inOrder, isAboutAmount, isAboutPlace, isBetween, isYou, namedIn, orderOnPlan } from './order.mjs';
+import { aroundIt, inOrder, isAboutAmount, isAboutPlace, isBetween, isYou, namedIn, orderOnPlan, saysWhereIAm } from './order.mjs';
 import { inTime } from './times.mjs';
 import { colouredIn, countedBack, countedDown, countLetters, hasUnspacedScript, isAboutLack, isAboutRow, isLetterGrapheme, jobRefsOf, jobTextOf, lacking, wantsRow, waysIn } from './ways.mjs';
 
@@ -127,7 +127,7 @@ function gridFacts(one, job) {
   const places = all.filter(({ isHead }) => !isHead);
   const size = { top: 0, rows: rows.length, left: 0, columns: columns.length };
   if (places.length < 4 || (grid.isFlipped && !isList)) return { facts: [] };
-  const mine = isList ? [] : places.filter((p) => isYou(p, job));
+  const mine = isList || (hasJob && !saysWhereIAm(job)) ? [] : places.filter((p) => isYou(p, job));
   const [isAmount, isMonth] = [!hasJob || isAboutAmount(job), isCalendar(grid)];
   const order = !isList && !isMonth ? orderOnPlan(places, job) : null;
   const waySet = new Set(waysIn(job));
@@ -150,7 +150,7 @@ function gridFacts(one, job) {
     const ends = isNamedColumn(name, job) && order.inColumn(column, (row) => tables.inRow(rows[row].name));
     return ends ? [tables.orderInColumn(name, ends)] : [];
   }) : [];
-  const isPlaces = hasJob && (order || isAboutPlace(job) || isAboutRow(job));
+  const isPlaces = hasJob && (isMonth || order || isAboutPlace(job) || isAboutRow(job));
   const named = isPlaces ? [...new Set([...namedIn(job, places), ...(isList ? [] : colouredIn(job, places))])].filter((here) => !mine.includes(here)) : [];
   const [first, last] = hasJob && isBetween(job) && named.length === 2 ? named.toSorted((a, b) => a.row - b.row || a.column - b.column) : [];
   const middle = first && (first.row === last.row || first.column === last.column)

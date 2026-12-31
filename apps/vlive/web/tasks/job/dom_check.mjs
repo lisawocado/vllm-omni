@@ -1,28 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// Zero-regex deterministic DOM-vs-job page check & structured facts (`fixes.domCheck`).
-import { bare, normalizeTokens, unquoted } from '../../lib/text.mjs';
+// Zero-regex, zero-wordlist deterministic DOM-vs-job page check & structured facts (`fixes.domCheck`).
+import { isCommitControl } from '../../lib/observation_store.mjs';
+import { bare, normalizeTokens } from '../../lib/text.mjs';
 import { aimed } from './steps.mjs';
 
-const FINISHING_SET = new Set(['submit', 'order', 'done', 'send', 'save', 'finish', 'confirm']);
-const DESCRIPTIVE_SET = new Set(['similar', 'related', 'like', 'start', 'starts', 'end', 'ends', 'synonym', 'synonyms', 'opposite']);
-const NO_NAME_SET = new Set(['on', 'the', 'it', 'them', 'their', 'any', 'all', 'one', 'here', 'below', 'above', 'button', 'link', 'then', 'and']);
-const CHECKED_SET = new Set(['checked', 'selected', 'marked']);
+const CHECKED_SET = new Set(['on', 'checked', 'selected', 'marked']);
 
 const pad = (s) => ` ${bare(s)} `;
-const named = (job, title) => Boolean(bare(title)) && pad(job).includes(pad(title));
-const isChecked = (c) => {
-  const toks = normalizeTokens(c.now ?? '');
-  return toks.some((t) => CHECKED_SET.has(t)) && !toks.some((t, i) => t === 'not' && CHECKED_SET.has(toks[i + 1]));
+const hasCase = (s) => String(s ?? '') !== String(s ?? '').toLowerCase();
+const named = (job, title) => {
+  const [rawJob, rawTitle] = [String(job ?? ''), String(title ?? '').trim()];
+  if (!bare(rawTitle)) return false;
+  if (hasCase(rawJob) && hasCase(rawTitle) && !rawJob.includes(rawTitle)) return false;
+  return pad(rawJob).includes(pad(rawTitle));
 };
+const isChecked = (c) => {
+  if (c?.checked === true || c?.marked === true) return true;
+  if (c?.checked === false || c?.marked === false) return false;
+  const toks = normalizeTokens(c?.now ?? '');
+  return toks.some((t, i) => CHECKED_SET.has(t) && toks[i - 1] !== 'not');
+};
+const isFinishingTarget = (target, boxes) =>
+  Boolean(target && !boxes.has(target) && (isCommitControl(target) || (target.kind === 'button' && !target.opens)));
 const listNames = (items) => items.map((c) => `"${c.name}"`).join(', ');
 const whereOf = (x) => (x.out === 'below' ? 'further down' : x.out === 'above' ? 'further up' : 'in sight');
 const isUnicodeLetter = (ch) => Boolean(ch) && ch.toLowerCase() !== ch.toUpperCase();
 const isUnicodeUpper = (ch) => Boolean(ch) && ch === ch.toUpperCase() && ch !== ch.toLowerCase();
 
 export function domCheckStep(jobText, controls, step) {
-  if (!jobText || !controls?.length || !step || normalizeTokens(unquoted(jobText)).some((t) => DESCRIPTIVE_SET.has(t))) return null;
+  if (!jobText || !controls?.length || !step) return null;
   const boxes = new Set(controls.filter((c) => c.n && (c.kind === 'checkbox' || c.kind === 'option') && bare(c.name)));
   if (boxes.size < 2) return null;
   const asked = [...boxes].filter((c) => named(jobText, c.name));
@@ -40,7 +48,7 @@ export function domCheckStep(jobText, controls, step) {
         return { why: 'takes_back', result: `not pressed: "${target.name}" is already checked, another click would uncheck it.` };
       }
     }
-    if (normalizeTokens(target.name ?? '').some((t) => FINISHING_SET.has(t)) && missing.length) {
+    if (isFinishingTarget(target, boxes) && missing.length) {
       return { why: 'not_done', result: `not pressed: still need ${listNames(missing)} before "${target.name}".` };
     }
   }
@@ -66,8 +74,7 @@ function extractQuotedAndCapitalized(src) {
   for (let i = 2; i < src.length; i += 1) {
     const prev2 = src[i - 2];
     if (src[i - 1] === ' ' && ((prev2 >= 'a' && prev2 <= 'z') || prev2 === ',' || prev2 === ':') && isUnicodeUpper(src[i])) {
-      let p = i;
-      let endRun = i;
+      let [p, endRun] = [i, i];
       while (p < src.length && isUnicodeUpper(src[p])) {
         let q = p + 1;
         while (q < src.length && (isUnicodeLetter(src[q]) || src[q] === "'" || src[q] === '-')) q += 1;
@@ -87,17 +94,15 @@ function extractQuotedAndCapitalized(src) {
 
 export function structuredPageFacts({ job, controls, past = [] }) {
   const things = (controls ?? []).filter((x) => x.kind !== 'scroll area');
-  const wanted = extractQuotedAndCapitalized(String(job ?? ''))
-    .filter((w) => !NO_NAME_SET.has(w.toLowerCase()))
-    .map((word) => {
-      const w = bare(word);
-      const found = things.filter((x) => bare(x.name) === w || pad(x.name).includes(` ${w} `));
-      return {
-        word,
-        where: found.length ? [...new Set(found.map(whereOf))].join(' and ') : 'not found on this page',
-        things: found.slice(0, 12).map((x) => ({ kind: x.kind, name: x.name, where: whereOf(x), ...(x.n && { n: x.n }) })),
-      };
-    });
+  const wanted = extractQuotedAndCapitalized(String(job ?? '')).map((word) => {
+    const w = bare(word);
+    const found = things.filter((x) => bare(x.name) === w || pad(x.name).includes(` ${w} `));
+    return {
+      word,
+      where: found.length ? [...new Set(found.map(whereOf))].join(' and ') : 'not found on this page',
+      things: found.slice(0, 12).map((x) => ({ kind: x.kind, name: x.name, where: whereOf(x), ...(x.n && { n: x.n }) })),
+    };
+  });
   return { wanted, last: past.at(-1) ?? null };
 }
 

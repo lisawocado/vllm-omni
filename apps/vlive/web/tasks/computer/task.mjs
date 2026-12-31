@@ -9,8 +9,6 @@ import { withDictation } from '../../runtime/dictation.mjs';
 import * as listLoop from '../../runtime/list_loop.mjs';
 import { commandWords, COMMANDS, Computer, deletedBy, DOCK } from './world.mjs';
 
-const ACTIONS = ['open', 'write', 'run', 'delete', 'undo'];
-
 const filesOf = (controls) => controls.map(({ name }) => name).filter((name) => !DOCK.some((box) => box.name === name));
 const textsOf = (controls) => controls.filter(({ field }) => field).map(({ name }) => name);
 
@@ -38,7 +36,7 @@ function stepsOf(step, controls) {
   if (write && into === 'Terminal') return stepsOf({ run: write }, controls);
   const target = fileNamed(into, textsOf(controls));
   const lines = (text) => text.split('\n').filter((line) => line.trim());
-  const action = ACTIONS.filter((name) => step[name]).join(' and ');
+  const action = [open && 'open', write && 'write', run && 'run', file && 'delete', step.undo && 'undo'].filter(Boolean).join(' and ');
   if (action === 'open' && controls.some(({ name }) => name === open)) return [{ act: 'open', name: open, does: words.does.open(open) }];
   if (action === 'delete' && files.includes(file)) return [{ act: 'delete', name: file, does: words.does.delete(file), big: [file] }];
   if (action === 'write' && target) {

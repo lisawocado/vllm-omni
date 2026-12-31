@@ -236,7 +236,7 @@ test('Bypass #2 closed: response_format JSON queries and all 7 auxiliary job sub
     inWriting: (j) => `The job: ${j.written}\n\nSteps so far:\n- click A (the page changed)\n\nWhat can be seen now:\nA. checkbox "ancient"\nB. link "Settings"`,
     put: (parts, s) => graph.askParts(parts, s, ctx.screen, neverFallback),
   };
-  const jobState = { typed: '', written: 'Select words similar to old, large and click Submit', asSaid: 'Select words similar to old, large and click Submit', past: [{ said: 'click A', result: 'the page changed', held: false }], drawn: [], closeUps: 0, board: null, parts: [], listed: '', askedAt: -1 };
+  const jobState = { typed: '', written: 'Select words similar to old, large and click Submit', asSaid: 'Select words similar to old, large and click Submit', similarWords: ['old', 'large'], past: [{ said: 'click A', result: 'the page changed', held: false }], drawn: [], closeUps: 0, board: null, parts: [], listed: '', askedAt: -1 };
 
   await pairWords(ctx, jobState, sig);
   assert.equal(roleHits.at(-1)?.roleName, 'verifier');
@@ -276,16 +276,25 @@ test('Bypass #3 closed: EpisodicGraph is isolated per Agent with zero cross-sess
     thing(3, 'button', 'Red Anchor', { colour: 'red', x: 380, y: 120, w: 70, h: 28 }),
     thing(4, 'button', 'Green Leaf', { colour: 'green', x: 500, y: 120, w: 70, h: 28 }),
   ];
-  const makeAgentHarness = (relationalOn) => {
+  const makeAgentHarness = (relationalOn, withPriorRef = false) => {
     const prompts = [];
     let answers = [];
     const screen = { controls: [], heard() {}, look: async () => { screen.controls = controls; }, shown: () => 'data:image/png;base64,AAAA', cutOut: () => 'data:image/png;base64,BBBB', wholePage: () => 'data:image/png;base64,CCCC', take: async () => ({ over: false, result: 'the page changed' }) };
-    const fixes = { ...job.fixes, relational: relationalOn, sure: false, talk: false };
-    const agent = new Agent({ screen, task: { ...job, get fixes() { return fixes; } }, recorded: () => [], send() {}, note() {}, end() {}, ask: async (parts) => { prompts.push((parts.after ?? parts.before ?? []).find((p) => p?.type === 'text')?.text ?? ''); return answers.shift(); } });
+    const fixes = { ...job.fixes, relational: relationalOn, universalIntent: withPriorRef, sure: false, talk: false };
+    const agent = new Agent({ screen, task: { ...job, get fixes() { return fixes; } }, recorded: () => [], send() {}, note() {}, end() {}, ask: async (parts) => {
+      if (parts?.response_format?.json_schema?.name === 'control_risk') {
+        return JSON.stringify({ risk: 'safe_ui', reason: 'ui' });
+      }
+      if (parts?.response_format?.json_schema?.name === 'turn_intent') {
+        return JSON.stringify({ turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: true, goal_kind: 'filter_or_view', requirements: [], requested_quantity: 1, uncertain: false, references: [{ refId: 'r_last', kind: 'entity', scope: 'session_history', ordinal: -1 }] });
+      }
+      prompts.push((parts.after ?? parts.before ?? []).find((p) => p?.type === 'text')?.text ?? '');
+      return answers.shift();
+    } });
     return { agent, prompts, setAnswers: (next) => { answers = [...next]; } };
   };
 
-  const [hA, hB, hAblated] = [makeAgentHarness(true), makeAgentHarness(true), makeAgentHarness(false)];
+  const [hA, hB, hAblated] = [makeAgentHarness(true, true), makeAgentHarness(true, false), makeAgentHarness(false, false)];
   assert.notEqual(hA.agent.episodicGraph, hB.agent.episodicGraph);
   hA.setAnswers(['First.\n{"do":"click","on":"A"}', 'Second.\n{"do":"click","on":"C"}', 'Done.\n{"do":"done"}']);
   await hA.agent.typed('Click Blue Small and Red Anchor.');
@@ -306,8 +315,9 @@ test('Bypass #3 closed: EpisodicGraph is isolated per Agent with zero cross-sess
   const customGraph = createEpisodicGraph();
   recordRelationalStep({ step: { do: 'click', on: 'B' }, control: controls[1], controls, said: 'click button "Blue Large"', job: 'Pick B' }, controls, 'Pick B', customGraph);
   assert.deepEqual(getRecentTargets(customGraph).map((c) => c.tag), ['B']);
-  assert.equal(relationalFacts({ job: { written: 'Click the one you just clicked.', episodicGraph: customGraph }, controls }).some((f) => f.text.includes('B (button "Blue Large")')), true);
-  assert.equal(relationalFacts({ job: 'Click the one you just clicked.', controls, ctx: { episodicGraph: customGraph } }).some((f) => f.text.includes('B (button "Blue Large")')), true);
+  const lastRefSpec = { references_prior_turn: true, references: [{ refId: 'r_1', kind: 'entity', scope: 'session_history', ordinal: -1 }] };
+  assert.equal(relationalFacts({ job: { written: 'Click the one you just clicked.', turnIntent: lastRefSpec, episodicGraph: customGraph }, controls }).some((f) => f.text.includes('B (button "Blue Large")')), true);
+  assert.equal(relationalFacts({ job: { written: 'Click the one you just clicked.', turnIntent: lastRefSpec }, controls, ctx: { episodicGraph: customGraph } }).some((f) => f.text.includes('B (button "Blue Large")')), true);
 
   hAblated.setAnswers(['Click B.\n{"do":"click","on":"B"}', 'Done.\n{"do":"done"}']);
   await hAblated.agent.typed('Click the bigger blue button.');

@@ -189,7 +189,7 @@ async function guardUniversalCommit(ctx, job, step, target, said, signal) {
   const commitCtrl = resolveNavProtectedCommit(step, target, ctx.screen.controls ?? [], check.canPress, check.targetsOf);
   if (!commitCtrl) return null;
   const ti = parseTurnIntent(job?.turnIntent ?? job?.intentIr?.turnIntent);
-  if (ti?.withholds_commit === true && ctx.fixes.leaves && !job.waited) return ((job.waited = true), { ends: question(ctx, job, step, commitCtrl, [], true).words });
+  if (ti?.withholds_commit === true && ctx.fixes.leaves && !job.waited) return ((job.waited = true), { ends: question(ctx, job, step, commitCtrl, [], true).words, code: 'withholds_commit' });
   if (ti && ti.authorized_commit !== 'submit_or_pay' && !ti.authorized_delete && ctx.fixes.strictSend && !job.waited) {
     const jobKey = job.typed || job.written || '';
     job.refusedCommit = commitCtrl;
@@ -274,22 +274,22 @@ async function guardDone(ctx, job, step, about, signal) {
     if (job.listed) return { ends: FINISHED, isDone: true };
   }
   if (job.refusedCommit && !job.acted) return { ends: reply.stoppedUnasked(job.refusedCommit), isDone: true };
-  if (job.doneAnswer && (job.acted || isQuestion(job.written, fixes, job))) return { ends: inFull(job.doneAnswer, controls) || inOwnWords(job.doneAnswer), isDone: true };
+  if (job.doneAnswer && (job.acted || isQuestion(job.written, fixes, job))) return { ends: inFull(job.doneAnswer, controls, fixes) || inOwnWords(job.doneAnswer), isDone: true };
   const didWork = job.past.some(({ held, result = '', said = '' }) => {
     const v = normalizeTokens(said)[0];
     return !held && v !== 'scroll' && v !== 'wait' && !normalizeTokens(result).join('_').startsWith('nothing_was_done');
   });
-  if (fixes.doneCheck && !fixes.careful && didWork && !isUntold && !careful.shouldKeepSure(job)) return { ends: job.doneAnswer ? (inFull(job.doneAnswer, controls) || inOwnWords(job.doneAnswer)) : FINISHED, isDone: true };
+  if (fixes.doneCheck && !fixes.careful && didWork && !isUntold && !careful.shouldKeepSure(job)) return { ends: job.doneAnswer ? (inFull(job.doneAnswer, controls, fixes) || inOwnWords(job.doneAnswer)) : FINISHED, isDone: true };
   if (fixes.doneCheck && !job.acted && !isUntold && !job.saidDone) return ((job.saidDone = true), { result: reply.NOTHING_DONE });
   if ((fixes.sure || isUntold) && !job.saidDone) return ((job.saidDone = true), { result: [isUntold && reply.NOT_TOLD, fixes.sure && reply.isAllDone(about, fixes, fixes.careful && job.judged)].filter(Boolean).join('; ') });
   if (fixes.empty && !fixes.sure && !job.acted && !job.saidDone) return ((job.saidDone = true), { result: reply.NOTHING_DONE });
-  return { ends: job.doneAnswer ? (inFull(job.doneAnswer, controls) || inOwnWords(job.doneAnswer)) : FINISHED, isDone: true };
+  return { ends: job.doneAnswer ? (inFull(job.doneAnswer, controls, fixes) || inOwnWords(job.doneAnswer)) : FINISHED, isDone: true };
 }
 
 function guardTell(ctx, job, step, about) {
   const { fixes, screen: { controls } } = ctx, rawTell = String(step?.text ?? '').trim();
   if (!rawTell || resolveQuestionIntent(job.written, job) === false) return { result: reply.UNREADABLE };
-  const words = inFull(rawTell, controls);
+  const words = inFull(rawTell, controls, fixes);
   const names = missing(job.written, [...job.met, ...controls.flatMap(({ now, full }) => [now, full])]);
   const isEarly = !job.acted && wantsStep(job.written);
   const navRedirect = fixes.navigateFirst && !job.acted ? meant.tellRedirectFor(job.written, controls, job.past, rawTell) : '';
@@ -303,7 +303,7 @@ function guardTell(ctx, job, step, about) {
 
 async function guardCommit(ctx, job, step, target, signal) {
   const { fixes, screen: { controls } } = ctx;
-  if (fixes.asks && step.do === 'type' && (target?.asks === true || target?.personal === true || target?.isPersonal === true)) return { asks: question(ctx, job, step, target, []) };
+  if (fixes.asks && step.do === 'type' && target?.asks === true && !target?.personal && !target?.isPersonal) return { asks: question(ctx, job, step, target, []) };
   if (fixes.stays && !job.left && step.do === 'click' && target?.leaves) return ((job.left = true), { result: reply.leaving(target) });
   let big = fixes.asks && check.whatIsBig(step, step.goal || step.spot ? [...controls, asThing(step)] : controls, Boolean(fixes.strictSend));
   if (!big && fixes.asks && step.do === 'click' && target?.kind === 'link' && !target.leaves && !normalizeTokens(target.place ?? '').join('_').includes('number_of_a_page')) {
@@ -327,7 +327,7 @@ async function guardCommit(ctx, job, step, target, signal) {
   const parsedTi = parseTurnIntent(job?.turnIntent ?? job?.intentIr?.turnIntent);
   const isTheirs = (words) => isLeft(words, buttonName, Boolean(fixes.strictSend), job);
   const overridden = fixes.strictSend && (job.waited || (!parsedTi && check.isExplicitCommitOverride(latest, buttonName)));
-  if (last && fixes.leaves && !job.waited && !overridden && (parsedTi ? parsedTi.withholds_commit === true : strictTexts.some(isTheirs))) return ((job.waited = true), { ends: question(ctx, job, step, big, reasons, true).words });
+  if (last && fixes.leaves && !job.waited && !overridden && (parsedTi ? parsedTi.withholds_commit === true : strictTexts.some(isTheirs))) return ((job.waited = true), { ends: question(ctx, job, step, big, reasons, true).words, code: 'withholds_commit' });
   const jobKey = job.typed || job.written || '';
   if (fixes.strictSend && big && !job.waited && check.isUnaskedCommit(big, strictTexts, job, step)) {
     job.refusedCommit = big;
@@ -342,7 +342,7 @@ export async function heldStep(ctx, job, rawStep, said, signal) {
   const step = normalizeActionStep(rawStep);
   check.canonicalizePointStep(step, controls, true);
   if (step.blockedReason) return { result: step.blockedReason };
-  if (step.do === 'done') return guardDone(ctx, job, step, about, signal);
+  if (step.do === 'done') return guardDone(ctx, job, { ...rawStep, ...step }, about, signal);
   if (step.do === 'tell') return guardTell(ctx, job, step, about);
   const doubt = fixes.careful && (doubted(controls, job, step, said, fixes) || unopened(controls, job, step));
   if (doubt) return { result: doubt };
@@ -350,23 +350,23 @@ export async function heldStep(ctx, job, rawStep, said, signal) {
     const checkedDom = check.domCheckStep(job.typed || job.written, controls, step);
     if (checkedDom) return { result: checkedDom.result };
   }
-  const [target, lately] = [aimed(controls, step), job.past.slice(job.since)];
+  const [target, lately, jobArg] = [aimed(controls, step), job.past.slice(job.since), job.turnIntent || job.constraints ? job : (job.typed || job.written)];
   const isOpen = job.past.slice(job.past.findLastIndex(({ held }) => !held) + 1).some(({ result }) => normalizeTokens(result).join('_').startsWith('not_done_yet'));
   if (fixes.careful) {
-    const came = !isOpen && meant.cameInstead(step, controls, lately, job.typed || job.written);
+    const came = !isOpen && meant.cameInstead(step, controls, lately, jobArg);
     if (came?.isTurned) return { result: came.why };
-    const back = careful.takesBack(job.past, step, said, job.typed || job.written, target);
+    const back = careful.takesBack(job.past, step, said, jobArg, target);
     if (back && (!isHeldFor(job.past, back.why) || (back.isSure && !isOpen))) return { result: back.why };
   }
   if (fixes.doneCheck && !fixes.careful) {
-    const came = !isOpen && meant.cameInstead(step, controls, lately, job.typed || job.written);
+    const came = !isOpen && meant.cameInstead(step, controls, lately, jobArg);
     if (came?.isTurned) return { result: came.why };
-    const backDone = careful.takesBack(job.past, step, said, job.typed || job.written, target);
+    const backDone = careful.takesBack(job.past, step, said, jobArg, target);
     if (backDone && (!isHeldFor(job.past, backDone.why) || (backDone.isSure && !isOpen))) return { result: backDone.why };
-    const doneAlready = !(target?.asks && fixes.strictSend) && meant.workedAlready(said, lately, job.typed || job.written);
+    const doneAlready = !(target?.asks && fixes.strictSend) && meant.workedAlready(said, lately, jobArg);
     if (doneAlready && !isHeldFor(job.past, doneAlready)) return { result: doneAlready };
   }
-  const { isToggled, isOn } = fixes.careful && step.spot && !careful.wantsTwice(job.typed || job.written) ? careful.marksAt(lately, step, said) : {};
+  const { isToggled, isOn } = fixes.careful && step.spot && !careful.wantsTwice(jobArg) ? careful.marksAt(lately, step, said) : {};
   if (isToggled && isOn && !isOpen) return { result: 'nothing was done: that spot was already switched on; if nothing else is left to do, say that the job is done' };
   if (fixes.twice && !isToggled && reply.isInVain(lately, said, fixes)) return fixes.stuck && step.do !== 'wait' && reply.isStuck(lately, said) ? { ends: STUCK } : { result: reply.refused(step, about, fixes) };
   if (step.unsupported || step.do === 'drag' || step.do === 'zoom') {
@@ -385,8 +385,8 @@ function appendHeldAskQuestion(ctx, job, step, target, controls, extra = {}) {
   const q = question({ ...ctx, screen: { ...ctx.screen, controls } }, job, step, target, [], false);
   const [graph, obs] = [job?.executionGraph, job?.latestObs];
   const proposal = graph?.appendProposal?.({ turnId: `${job.jobId}:r${job.taskRevision}`, intentId: job.currentIntent?.intentId, sourceObsId: obs?.obsId, proposedStep: step, said: told(step, controls, ctx.fixes) });
-  const dec = proposal && graph?.appendDecision?.(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, requiresApproval: true, taskRevision: job.taskRevision, screen: ctx.screen, fixes: ctx.fixes }));
-  const qId = `q_${dec?.decisionId || Date.now()}`;
+  const qId = String(extra.questionId || `q_${proposal?.proposalId || Date.now()}`);
+  const dec = proposal && graph?.appendDecision?.(authorizeOperation({ proposal, intent: job.currentIntent, observation: obs, graph, requiresApproval: true, questionId: qId, taskRevision: job.taskRevision, screen: ctx.screen, fixes: ctx.fixes }));
   const reqScope = extra.requiredCommitScope || (dec?.operation?.isCommit !== false ? 'submit_or_pay' : 'cart_or_draft');
   const binding = dec?.approvalBinding ? Object.freeze({ ...dec.approvalBinding, questionId: qId, requiredCommitScope: reqScope }) : (extra.fallbackBinding ?? null);
   return (job.asks = Object.freeze({ ...q, ...(extra.authorizedCrossOrigin && { authorizedCrossOrigin: true }), questionId: qId, approvalBinding: binding, requiredCommitScope: reqScope }));
@@ -400,14 +400,14 @@ export function bindDuplexHeldQuestion(curJob, ctx, out, noteFn = null) {
   const lid = String(dec?.operation?.targetSpec?.localControlId ?? step.on ?? '');
   const target = controls.find((c) => c && [String(c.id ?? ''), String(c.tag ?? ''), String(c.n ?? '')].includes(lid)) ?? aimed(controls, step) ?? { kind: 'button', name: 'Submit', asks: true };
   const q = question({ ...ctx, screen: { ...ctx.screen, controls } }, curJob, step, target, [], false);
-  const qId = String(q.questionId || `q_${dec?.decisionId || Date.now()}`);
+  const qId = String(dec?.approvalBinding?.questionId || q.questionId || `q_${dec?.decisionId || Date.now()}`);
   const reqScope = dec?.operation?.isCommit !== false ? 'submit_or_pay' : 'cart_or_draft';
   curJob.asks = Object.freeze({ ...q, questionId: qId, approvalBinding: dec?.approvalBinding ? Object.freeze({ ...dec.approvalBinding, questionId: qId, requiredCommitScope: reqScope }) : null, requiredCommitScope: reqScope });
   return (noteFn?.('waiting', { ending: curJob.asks.words }), curJob.asks);
 }
 
 export function resolveAgreedYesOrReask(ctx, job, asked, controls) {
-  if (!asked) return { agreedYes: null, reaskWords: '' };
+  if (!asked || !isConfirmSourceSame(asked.controls)) return { agreedYes: null, reaskWords: '' };
   const sigChanged = Boolean(asked.confirmSig && (!controls?.[0]?.confirmSig || controls[0].confirmSig !== asked.confirmSig));
   if (!sigChanged && isSame(asked.controls, controls, asked.pressed)) return { agreedYes: asked, reaskWords: '' };
   const step = { ...(asked.step ?? {}) };
@@ -430,6 +430,8 @@ export const isStaleOrInterceptedOutcome = (outcome, receipt) => Boolean(
 );
 
 export function reaskAfterInterceptOrMismatch(ctx, job, step, auth, outcome, receipt, controls, agreedYes = null) {
+  const [ab, db] = [agreedYes?.approvalBinding, auth?.decision?.approvalBinding];
+  if (ab && db && ((ab.surfaceKey && db.surfaceKey && ab.surfaceKey !== db.surfaceKey) || (ab.envInstanceId && db.envInstanceId && ab.envInstanceId !== db.envInstanceId))) return '';
   const mismatch = Boolean(agreedYes && auth?.decision?.verdict === 'refused' && auth?.decision?.reason === 'approval_binding_mismatch');
   if ((!mismatch && !isStaleOrInterceptedOutcome(outcome, receipt)) || ctx?.fixes?.asks === false) return '';
   const dr = outcome?.driverReceipt ?? null;

@@ -153,6 +153,7 @@ async function dictation() {
       note() {},
       end: assert.fail,
       screenshot: () => 'data:screen',
+      commandOf: (seg) => (String(seg).includes('开始听写') ? { command: 'start_dictation', language: 'Chinese' } : null),
       ask: async (parts, signal) => {
         // The loop of the computer asks as well. It gives way as soon as the dictation begins.
         if (parts.begins) asked.push(question(MODEL, parts, parts.sound, RATE));
@@ -649,7 +650,7 @@ function kindOf({ begins = '', before = [], after = [], form = '' }) {
   if (before.concat(after).some(({ image_url: image }) => image)) return 'looks';
   if (begins.startsWith('The speaker')) return 'talk';
   if (begins.startsWith('The job is')) return 'joined';
-  if (typeof form === 'string' && form.startsWith('(yes|')) return 'agreed';
+  if (typeof form === 'string' && (form.startsWith('(yes|') || form.includes('"answer"'))) return 'agreed';
   if (typeof first?.text === 'string' && first.text.startsWith('The job: Select')) return 'pairs';
   return last === writeDown() ? 'as said' : 'written';
 }
@@ -732,7 +733,7 @@ async function browserJobs() {
     if (best) add(`${isOn ? 'without' : 'with'} “${fix}”, ${best.like}`, best.body, best.like);
     else same.push(fix);
   }
-  add('helps that change no request here', same.filter((k) => k !== 'canvasWatch' && k !== 'gamePlay'));
+  add('helps that change no request here', same.filter((k) => k !== 'canvasWatch' && k !== 'gamePlay' && k !== 'relational'));
 }
 
 // A body as lines, with nothing left out. A text of several lines is a list of them.

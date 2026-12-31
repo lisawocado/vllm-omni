@@ -96,13 +96,13 @@ that could be a name, as in "ketchup, that one there", the page leaves the choic
 picture.
 
 You may call a square what you like: "click this hedgehog twice" means the square under the mouse. In the recording that
-often sounds like a color or a remark to the model. So if you asked for something and no square came out, and you said
-"again" or "this" with such a word, the page asks one more question, in `models/qwen_omni/pointing.mjs`. It sends only the words, no
-sound, and gets one word back: a color, a place, this square, the last one or nothing. This adds a short wait to those
-requests and to no others.
+often sounds like a color or a remark to the model. When structured pointing metadata (`correctedWish`, `denied`, `repeatsOnly`,
+or `candidates`) accompanies the transcript, `tasks/squares/words.mjs` reconciles it language-agnostically against the pointed
+square without natural-language word lists; otherwise `models/qwen_omni/pointing.mjs` asks one short text question and gets one
+token back: a color, a place, this square, the last one or nothing.
 
-All of this works in English only. In other languages, or if the page doesn't know the words, the model's judgement
-stays. `wordRule: true` in `tasks/squares/screen.mjs` turns this on. If no answer comes, the model decides as if there were no mouse.
+`wordRule: true` in `tasks/squares/screen.mjs` turns this reconciliation on across languages. If no structured or model answer
+comes, the model decides as if there were no mouse.
 
 The page takes a square as pointed at when the mouse was moved onto it and stopped there for 0.4 seconds, or when you
 clicked it. Close beside a square is enough, and a trembling hand or a circle is fine. The square counts for as long as
@@ -125,16 +125,15 @@ is off by default, and the other tasks don't have it.
 
 The page then asks the model to write down what you said:
 
-- After words that can't be the end, such as "Click the", the click waits until 2 seconds after the server has reported
+- When the utterance is marked incomplete (`unfinished` / `incomplete`) or ends in trailing pause punctuation (such as `,`, `;`, `:`, `…`, `..`, `、`, `，`), the click waits until 2 seconds after the server has reported
   the end of the sentence. If you go on, it is dropped.
 - After any other sentence the click comes at once. So if you then change your mind, as in "Click the red one. No, wait,
   the blue one", it can click red first, or stay with red, as with Normal. Then say the colour again.
 - If your words aren't there yet, a click that is ready waits for them, but at most until 0.5 seconds after that report.
   So it can come a little later than with Normal.
 
-The words that can't be the end are English and stand in `tasks/squares/decider.mjs`. In other languages only a comma or dots at the end
-help, and a word that looks the same, like the German "er", makes the page wait for nothing. It needs
-`--allowed-origins`, as all questions of the page do.
+`tasks/squares/decider.mjs` uses structured incomplete-turn flags and cross-script trailing pause punctuation rather than an English
+word list, so short words in other languages do not trigger false waits. It needs `--allowed-origins`, as all questions of the page do.
 
 ## Dictation, an experiment
 
@@ -152,8 +151,8 @@ sentence begins a new line, so "new line" leaves an empty one.
 
 Pause before and after each of them. Without a pause a small model can leave them out.
 
-You can also start and stop it in Chinese, Spanish, German and French. It writes in the language in which you started it.
-There the short phrases are misheard more often. If one of them gets typed, say it again or press **Stop**.
+You can start, control, and stop dictation across languages. It writes in the language in which you speak.
+Short spoken commands can occasionally be misheard; if one gets typed, say it again or press **Stop**.
 
 - It types everything that the microphone hears, also what you say to somebody else. "Scratch that" takes it back.
 - The words are what the model has understood, so a name can be wrong. It writes numbers as words, and a full stop where
@@ -162,8 +161,9 @@ There the short phrases are misheard more often. If one of them gets typed, say 
   into a frame that shows another page.
 - What you say in one breath after "stop dictation" is not done. The page asks you to say it again.
 
-The phrases are fixed, in `runtime/dictation.mjs`, which stands before the loop of the task. The model only writes the words
-down, with one more short question for every sentence while the box is ticked, and one for every short piece of it
+Command classification runs in `runtime/dictation.mjs` via the model-driven `createDictationCommandClassifier` / `dictating` schema
+before the loop of the task (with a minimal exact ASCII command-token fallback only when no structured classifier envelope is returned). The model writes the words
+down, with one short question for every sentence while the box is ticked, and one for every short piece of it
 between pauses. If the box isn't ticked, nothing changes. The screen of a task types the words in `dictate(words)` and
 takes them back in `unsay()`. It needs `--allowed-origins`, as all questions of the page do.
 
@@ -715,7 +715,7 @@ and its screen has `controls()` and `take(step)`.
 
 ## What stands where
 
-The code is split into four one-way layers under `apps/vlive/web/`, with browser and extension entrypoints at the root (`0` regular expressions across JS/HTML/tools, `0` natural-language word lists across `apps/vlive/web/` enforced by `tools/check_zero_wordlists.mjs`, `0` circular imports, `loop.mjs <= 445` lines, and every `.mjs` file `<= 450` lines):
+The code is split into four one-way layers under `apps/vlive/web/`, with browser and extension entrypoints at the root (`0` regular expressions across JS/HTML/tools, `0` natural-language word lists across all `118` policy and control modules (`lib/`, `runtime/`, `tasks/`, and non-prompt `models/`) enforced by `tools/check_zero_wordlists.mjs`, `0` circular imports, `loop.mjs <= 445` lines, and every `.mjs` file `<= 450` lines):
 
 | Where | What it does |
 | --- | --- |

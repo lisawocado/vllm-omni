@@ -13,7 +13,7 @@ import {
   getGraphHooks, isTransportDropError, LOST_ACK_MESSAGE, reconcileBeforeRetry,
   resolveTargetCandidates, SCREENSHOT_TTL_OBSERVATIONS, VERIFICATION_STATUS,
 } from '../../lib/records.mjs';
-import { normalizeTokens, numericValuesEqual } from '../../lib/text.mjs';
+import { compareFieldValues, normalizeTokens, numericValuesEqual, tellsApart } from '../../lib/text.mjs';
 import {
   authorizeOperation, inferIntentSemantics, recordConfirmationIntent,
   recordScreenObservation, runAuthorizedStep, syncJobIntent,
@@ -43,6 +43,8 @@ const OUTCOME_CODE_MESSAGES = Object.freeze({
 const NON_TARGET_KINDS = { page: 1, text: 1, picture: 1, 'scroll area': 1 };
 const QTY_FIELD_KINDS = { 'number field': 1, slider: 1, dropdown: 1, list: 1, 'text field': 1 };
 const isFocusedCtrl = (c) => Boolean(c && c.n !== 0 && (c.isFocused === true || c.focused === true || String(c.now ?? '').split('; ').some((p) => p === 'has the cursor')));
+const isCtrlChecked = (c, v = '') => typeof c?.checked === 'boolean' ? c.checked : typeof c?.marked === 'boolean' ? c.marked : normalizeTokens(v || c?.now || '').some((t, i, a) => ['on', 'checked', 'marked', 'selected'].includes(t) && a[i - 1] !== 'not');
+const digitsOf = (s) => [...String(s ?? '')].filter((c) => c >= '0' && c <= '9').join('');
 const isSensitiveRefusalText = (s) => { const low = String(s ?? '').toLowerCase(); return low === 'sensitive_control' || low === 'only_a_person' || low.includes('sensitive_control') || (low.split(': ').at(-1) ?? low) === 'only the person types a password, a code or the number of a card'; };
 const isHumanChallengeText = (s) => { const low = String(s ?? '').toLowerCase(); return low === 'human_challenge_deferred' || low.includes('human_challenge') || ((low.split(': ').at(-1) ?? low).split('.')[0].split(';')[0]) === 'this checks whether a person is there'; };
 function hitTestPoint(step, controls = []) {
@@ -208,7 +210,8 @@ export function createExecutionGraph({ frameStore: externalFrameStore = null } =
       return Object.freeze({ decision: dec, dispatch: disp });
     },
     appendIntent: (r) => {
-      let rec = r.recordType === 'intent' ? r : inferIntentSemantics(r);
+      const p = r?.priorIntent, priorPerms = p ? { withholdsCommit: Boolean(p.withholds_commit ?? p.permissions?.withholdsCommit ?? p.permissions?.stopBeforeCommit), authorizedCommit: p.authorized_commit ?? p.permissions?.authorizedCommit ?? 'none', authorizedDelete: Boolean(p.authorized_delete ?? p.permissions?.authorizedDelete) } : (r?.priorPermissions ?? null);
+      let rec = r.recordType === 'intent' ? r : inferIntentSemantics(r, priorPerms);
       const [prevSameId, prevSameTurn] = [intents.findLast((i) => i.intentId === rec.intentId), intents.findLast((i) => i.turnId === rec.turnId)];
       if (prevSameId || (prevSameTurn && !rec.supersedesIntentId)) rec = createIntentRecord({ ...rec, intentId: prevSameId ? '' : rec.intentId, supersedesIntentId: rec.supersedesIntentId || prevSameId?.intentId || prevSameTurn?.intentId || '' });
       return push(intents, rec);
@@ -277,16 +280,15 @@ function checkQuantityAndCoverage(intent, graph, allDecs, latestObs) {
     return intent.requestedQuantity > 1 && subjCount < intent.requestedQuantity ? `Unsatisfied quantity: ${subjCount} of ${intent.requestedQuantity} confirmed.` : null;
   }
   if (!(intent.requestedQuantity > 1)) return null;
-  const twinKeyOf = (c) => `${String(c?.kind ?? '').toLowerCase()}|${normalizeTokens(c?.name ?? '').join(' ')}`;
+  const [roleOf, ctxStr, cidOf, rawU] = [(c) => `${String(c?.kind ?? '').toLowerCase()}|${normalizeTokens(c?.name ?? '').join(' ')}`, (c) => `${c?.of ?? ''} ${c?.inCard?.title ?? ''} ${c?.cell?.row ?? ''} ${c?.where ?? c?.place ?? ''}`, (c) => String(c?.id ?? c?.tag ?? c?.n ?? ''), String(intent.rawUtterance ?? '')];
+  const matchesTwin = (c, tw) => tw.some((o) => cidOf(o) !== cidOf(c) && tellsApart(rawU, ctxStr(c), ctxStr(o)));
   for (const e of okEntries) {
-    if (!e.ctrl) continue;
-    const tk = twinKeyOf(e.ctrl);
-    const twins = new Set(obsCtrls.filter((c) => twinKeyOf(c) === tk).map((c) => String(c.id ?? c.tag ?? c.n ?? '')));
-    if (twins.size > 1) return 'Target item could not be verified among multiple matching controls.';
+    const tw = e.ctrl ? obsCtrls.filter((x) => roleOf(x) === roleOf(e.ctrl)) : [];
+    if (new Set(tw.map(cidOf)).size > 1 && (!matchesTwin(e.ctrl, tw) || tw.some((m) => matchesTwin(m, tw) && !okEntries.some((o) => o.ctrl && cidOf(o.ctrl) === cidOf(m))))) return 'Target item could not be verified among multiple matching controls.';
   }
-  const byCtrl = new Map();
-  for (const e of okEntries) { const ck = e.ctrl ? String(e.ctrl.id ?? e.ctrl.tag ?? e.ctrl.n ?? '') : String(e.d.operation?.targetKey ?? ''); byCtrl.set(ck, (byCtrl.get(ck) ?? 0) + 1); }
-  const bestCount = Math.max(0, ...byCtrl.values());
+  const byRole = new Map();
+  for (const e of okEntries) { const rk = e.ctrl ? roleOf(e.ctrl) : String(e.d.operation?.targetKey ?? ''); byRole.set(rk, (byRole.get(rk) ?? 0) + 1); }
+  const bestCount = Math.max(0, ...byRole.values());
   return bestCount < intent.requestedQuantity ? `Unsatisfied quantity: ${bestCount} of ${intent.requestedQuantity} confirmed.` : null;
 }
 
@@ -312,9 +314,12 @@ export function verifyGoal({ intent: explicitIntent = null, graph, latestObs: ex
     const submitAttempted = Boolean(sd.formSubmitted || sd.submitCancelled || sd.browserPath?.submitAttempted);
     const existingChanged = Boolean(sd.targetChanged || sd.valueChanged || sd.changedControlIds?.length || hasExistingControlDelta(ev.sourceObs, ev.causalObservations.at(-1)));
     const errNotice = ev.causalNotices.find((n) => n.kind === 'error' && (n.inActedForm !== false || submitAttempted || !existingChanged));
-    if (errNotice || ev.receipt?.code === 'VALIDATION_ERROR' || ev.receipt?.code === 'HTTP_ERROR' || sd.invalidCount > 0) {
+    if (errNotice || ev.receipt?.code === 'VALIDATION_ERROR' || ev.receipt?.code === 'HTTP_ERROR' || ev.receipt?.code === 'RECONCILED_ERROR' || sd.invalidCount > 0) {
       const detail = errNotice?.text || (ev.receipt?.code === 'HTTP_ERROR' ? OUTCOME_CODE_MESSAGES.HTTP_ERROR : ev.receipt?.error) || 'validation error';
       return verdict(VERIFICATION_STATUS.CONFIRMED_FAILURE, [], cIds, [], `The requested action failed: ${detail}`);
+    }
+    if (sd.submitCancelled && !sd.formSubmitted) {
+      return verdict(VERIFICATION_STATUS.UNKNOWN, [], cIds.length ? cIds : ['c_commit'], [], 'Form submission was cancelled before completion.');
     }
   }
   if (intent.permissions.withholdsCommit && allDecs.some((d) => d.operation?.isCommit && !isUserApproved(d) && evOf(d).dispatches.length > 0)) return verdict(VERIFICATION_STATUS.CONFIRMED_FAILURE, [], ['c_no_commit'], [], 'A commit was dispatched despite a withhold constraint.');
@@ -338,7 +343,7 @@ export function verifyGoal({ intent: explicitIntent = null, graph, latestObs: ex
       const wantToks = normalizeTokens(eq.field);
       const ctrl = latestObs ? (latestObs.controls ?? []).find((c) => wantToks.every((t) => normalizeTokens(`${c.name ?? ''} ${c.of ?? ''}`).includes(t))) : null;
       const curVal = ctrl ? (ctrl.value || ctrl.now || '') : '';
-      const ok = Boolean(ctrl && (typeof eq.value === 'number' ? numericValuesEqual(curVal, eq.value) : normalizeTokens(curVal).join(' ') === normalizeTokens(String(eq.value)).join(' ')));
+      const ok = Boolean(ctrl && (typeof eq.value === 'boolean' ? isCtrlChecked(ctrl, curVal) === eq.value : typeof eq.value === 'number' ? numericValuesEqual(curVal, eq.value) : normalizeTokens(curVal).join(' ') === normalizeTokens(String(eq.value)).join(' ')));
       (ok ? satEq : unsatEq).push(eq.id);
     }
     if (fieldEqs.length > 0 && unsatEq.length === 0 && (intent.goalKind === 'state_value' || cIds.length === fieldEqs.length)) {
@@ -390,6 +395,15 @@ export function verifyGoal({ intent: explicitIntent = null, graph, latestObs: ex
   }
   const qtyFail = checkQuantityAndCoverage(intent, graph, allDecs, latestObs);
   if (qtyFail) return verdict(VERIFICATION_STATUS.UNKNOWN, [], ['c_quantity'], [], qtyFail);
+  if (!commitVerified && latestObs?.coverage === 'full') {
+    for (let i = 0; i < allDecs.length; i += 1) {
+      const d = allDecs[i], op = d.operation, txt = String(op?.step?.text ?? '').trim(), lid = String(op?.targetSpec?.localControlId ?? op?.step?.on ?? '');
+      if (d.verdict !== 'authorized' || op?.isCommit || op?.actionKind !== 'type' || !txt || txt.includes('\n') || txt.includes('\r') || !lid || evOf(d).receipt?.status !== 'ok') continue;
+      if ((op?.targetSpec?.surfaceKey && latestObs.surfaceKey && op.targetSpec.surfaceKey !== latestObs.surfaceKey) || allDecs.slice(i + 1).some((x) => x.verdict === 'authorized' && (x.operation?.isCommit || (x.operation?.actionKind === 'type' && String(x.operation?.targetSpec?.localControlId ?? x.operation?.step?.on ?? '') === lid)))) continue;
+      const live = findControlStrictIdFirst(latestObs.controls ?? [], lid, op?.step?.on, { allowOrdinal: true }), liveVal = live && !live.redacted ? String(live.value ?? (live.now && live.now !== 'empty' ? live.now : '')).trim() : '';
+      if (liveVal && !compareFieldValues(liveVal, txt) && !liveVal.toLowerCase().includes(txt.toLowerCase()) && !(digitsOf(txt) && digitsOf(liveVal) === digitsOf(txt))) return verdict(VERIFICATION_STATUS.CONFIRMED_FAILURE, [], cIds, [], `Target control reverted to "${liveVal}" instead of "${txt}".`);
+    }
+  }
   if (commitVerified) return verdict(VERIFICATION_STATUS.CONFIRMED_SUCCESS, ['c_commit'], [], [], 'Submission confirmed.');
   if (latestObs && (latestObs.coverage === 'empty_loading' || latestObs.coverage === 'access_denied') && !turnRcpts.some((r) => r.status === 'ok')) return verdict(VERIFICATION_STATUS.UNKNOWN, [], [], [], `Surface is ${latestObs.coverage}.`);
   if (allChallengeDeferred || (allDecs.length > 0 && allDecs.every((d) => isHumanChallengeText(d.reason) || evOf(d).receipt?.code === 'HUMAN_CHALLENGE_DEFERRED' || isHumanChallengeText(evOf(d).receipt?.stateDelta?.prose)))) return verdict(VERIFICATION_STATUS.CONFIRMED_SUCCESS, cIds, [], [], 'Deferred human challenge to user.');
@@ -421,17 +435,11 @@ export function finalizeJobVerification(job, ending, endedText = '', opts = {}) 
   if (!ending) return { ending: '', state: job.state };
   if (job.asks) { job.verification = Object.freeze({ ...v, status: VERIFICATION_STATUS.AWAITING_AUTHORIZATION }); return { ending, state: 'halted' }; }
   if (v.status === VERIFICATION_STATUS.ATTEMPTED_UNVERIFIED) return { ending: LOST_ACK_MESSAGE, state: 'halted' };
-  const doneAns = String(job.doneAnswer ?? '').trim();
+  const [doneAns, isDoneClaim] = [String(job.doneAnswer ?? '').trim(), String(ending).split(',')[0] === 'Done' || Boolean(job.doneAnswer && (ending === String(job.doneAnswer).trim() || ending === `In my own words, not those of the page: ${String(job.doneAnswer).trim()}`))];
   const isDoneAnswerEnding = Boolean(doneAns && (ending === doneAns || ending === `In my own words, not those of the page: ${doneAns}`));
-  const isDoneClaim = String(ending).split(',')[0] === 'Done' || isDoneAnswerEnding;
   if (v.status === VERIFICATION_STATUS.CONFIRMED_FAILURE) return { ending: cleanMsg(isDoneAnswerEnding ? `${v.message} ${ending}` : (ending && !isDoneClaim && ending !== endedText ? ending : v.message), false), state: 'halted' };
-  const cur = job.currentIntent;
-  const explicitGoal = ['commit_send', 'state_value', 'staged_draft', 'delivery_check'].includes(cur?.goalKind) || (cur?.constraints?.length ?? 0) > 0;
-  const refusedOnlyDone = v.status === VERIFICATION_STATUS.REFUSED && !allChallengeDeferred && isDoneClaim;
+  const cur = job.currentIntent, explicitGoal = ['commit_send', 'state_value', 'staged_draft', 'delivery_check'].includes(cur?.goalKind) || (cur?.constraints?.length ?? 0) > 0, refusedOnlyDone = v.status === VERIFICATION_STATUS.REFUSED && !allChallengeDeferred && isDoneClaim;
   const mustVerify = doneCheckEnabled || graph.hasFailedOnlyTurn() || refusedOnlyDone || cur?.goalKind === 'delivery_check' || job.latestObs?.coverage === 'empty_loading' || job.latestObs?.coverage === 'access_denied' || (job.latestObs?.notices?.length ?? 0) > 0 || graph.dispatches().length > 0 || (explicitGoal && isDoneClaim);
-  if (job.state === 'done' && ending !== endedText && mustVerify && v.status !== VERIFICATION_STATUS.CONFIRMED_SUCCESS && v.status !== VERIFICATION_STATUS.ALREADY_SATISFIED) {
-    const keepAnswer = !isDoneClaim;
-    return { ending: cleanMsg(keepAnswer ? ending : (isDoneAnswerEnding ? `${v.message} ${ending}` : v.message), false), state: keepAnswer ? 'done' : 'halted' };
-  }
+  if (job.state === 'done' && ending !== endedText && mustVerify && v.status !== VERIFICATION_STATUS.CONFIRMED_SUCCESS && v.status !== VERIFICATION_STATUS.ALREADY_SATISFIED) return { ending: cleanMsg(!isDoneClaim ? ending : (isDoneAnswerEnding ? `${v.message} ${ending}` : v.message), false), state: !isDoneClaim ? 'done' : 'halted' };
   return { ending: cleanMsg(ending, job.state === 'done'), state: job.state === 'done' ? 'done' : 'halted' };
 }

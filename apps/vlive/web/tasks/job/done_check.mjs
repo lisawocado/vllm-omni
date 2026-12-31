@@ -69,10 +69,18 @@ export function openSuggestions(controlsOrObs, pastOrGraph) {
   return items.length ? { key: `suggest:${field?.name || typed}`, field: field?.name || 'the field', suggestions: items.slice(0, 3).map((i) => `"${i.name}"`).join(', ') } : null;
 }
 
-export function unappliedFilter(controlsOrObs) {
-  const { controls } = unwrapObs(controlsOrObs);
+export function unappliedFilter(controlsOrObs, pastOrGraph) {
+  const [{ controls }, graph] = [unwrapObs(controlsOrObs), resolveExecGraph(pastOrGraph)];
   const flagged = controls.find((one) => one.n && one.kind === 'button' && !one.asks && !one.opens && normalizeTokens(one.now ?? '').join('_').includes('not_pressed_yet_since'));
-  return flagged ? { key: `apply:${flagged.n}`, target: flagged } : null;
+  if (flagged) return { key: `apply:${flagged.n}`, target: flagged };
+  const lastDec = graph?.decisions?.().filter((d) => d.verdict === 'authorized' && graph.deriveOperationEvidence(d.operationId).receipt?.status === 'ok').at(-1);
+  if (lastDec?.operation?.actionKind === 'type') {
+    const lid = String(lastDec.operation.targetSpec?.localControlId ?? lastDec.operation.step?.on ?? '');
+    const field = controls.find((one) => one.n && isFieldControl(one) && [String(one.id ?? ''), String(one.tag ?? ''), String(one.n ?? '')].includes(lid));
+    const btn = field?.name ? controls.find((one) => one.n && one.kind === 'button' && !one.asks && !one.opens && one.of && bare(one.of) === bare(field.name)) : null;
+    if (btn) return { key: `apply:${btn.n}`, target: btn };
+  }
+  return null;
 }
 
 const isToggleChecked = (one) => typeof one?.checked === 'boolean' ? one.checked : typeof one?.marked === 'boolean' ? one.marked : isMarked(one) || normalizeTokens(one?.now ?? '').some((t, i, a) => ['on', 'checked', 'selected', 'marked'].includes(t) && a[i - 1] !== 'not');
@@ -105,7 +113,7 @@ function normalizeControlForConstraint(ctrl) {
   return { ...base, value: ctrl?.value, now: contentOf(ctrl) };
 }
 
-const isPlaceholderStr = (v) => !normalizeTokens(v).length;
+const isPlaceholderStr = (v, ctrl = null) => !normalizeTokens(v).length || Boolean(Array.isArray(ctrl?.options) && ctrl.options.length > 0 && String(ctrl.options[0] ?? '').trim() === String(v ?? '').trim());
 
 function evalStructuredConstraint(normCtrl, rawC) {
   const op = rawC?.operator || 'eq';
@@ -205,10 +213,10 @@ export function missingRequestedValues(jobOrText, controlsOrObs = [], explicitCo
       let matched = resolveControlsForConstraint(controls, compat);
       for (const liveCtrl of matched) coveredControls.add(liveCtrl);
       if (!matched.length && obs && obs.coverage !== 'full') continue;
-      if (graph && (!matched.length || matched.every((m) => isPlaceholderStr(normalizeControlForConstraint(m).value)))) {
+      if (graph && (!matched.length || matched.every((m) => isPlaceholderStr(normalizeControlForConstraint(m).value, m)))) {
         const commitEv = graph.decisions().filter((d) => d.operation?.isCommit).map((d) => graph.deriveOperationEvidence(d.operationId)).findLast((ev) => ev.dispatches.length > 0 && ev.receipt?.status === 'ok');
         const pre = commitEv?.sourceObs ? resolveControlsForConstraint(formStateToControls(commitEv.sourceObs), compat) : [];
-        if (pre.length) matched = pre;
+        if (pre.length && pre.some((p) => !isPlaceholderStr(normalizeControlForConstraint(p).value, p))) matched = pre;
       }
       for (const ctrl of matched) {
         const normCtrl = normalizeControlForConstraint(ctrl);

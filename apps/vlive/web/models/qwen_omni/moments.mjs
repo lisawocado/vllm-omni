@@ -15,6 +15,7 @@ const are = ({ length }) => (length > 1 ? 'are' : 'is');
 export const HEARD = 'what the person says in the recording';
 export const inEnglish = (asSaid, written) => (asSaid === written ? written : `${asSaid} In English: ${written}`);
 const cleanQuote = (words) => String(words ?? '').replaceAll('"', "'");
+const cleanOneLine = (words) => String(words ?? '').replaceAll('\r', ' ').replaceAll('\n', ' ').replaceAll('\u2028', ' ').replaceAll('\u2029', ' ');
 export const HEARD_AND_WRITTEN = (written) => `${HEARD}. Written down from it, where a name may be spelled differently: ${written}`;
 export const HEARD_SHORT = (asSaid, written = asSaid) =>
   asSaid === written
@@ -35,7 +36,7 @@ export const UNWRITTEN = 'Do something on this web page.';
 // ---- how far the page goes on, and what isn't in sight
 export const THE_PAGE = 'The page';
 export const scrollArea = (letter, x, y) => `Scroll area ${letter} (at ${x},${y})`;
-export const namedArea = (name, letter) => `The ${name}${letter ? `, ${letter},` : ''}`;
+export const namedArea = (name, letter) => `The ${cleanOneLine(name)}${letter ? `, ${letter},` : ''}`;
 export const goesOnBelow = (area, down, isAbove) => `${area} goes on below, ${down} more to the end${isAbove ? ', and above' : ''}.`;
 export const endsHere = (area, isAbove) => `${area} ${isAbove ? 'ends here, it only goes on above' : 'is all in sight'}.`;
 export { ACTION_FIRST_PROMPTS, hasMultiTabCue, MULTI_TAB_RULE } from './rules.mjs';
@@ -66,7 +67,7 @@ export const listLine = ({ letter, thing, sign, beside, under, seat, now, opens,
     beside && besideIt(beside),
     under && `under ${quoted(under)}`,
     seat && `in row ${seat.row} from the top, column ${seat.column}${seat.isPlain ? ' from the left' : ''}`,
-    now && `now: ${now}`,
+    now && `now: ${cleanOneLine(now)}`,
     opens && 'it opens more',
     colour && `colour ${colour}`,
     at && `at ${at}`,
@@ -91,7 +92,7 @@ export const countedInLine = (fact, line, nr) => replaceWhich(fact, `${line} ${n
 const because = (why) => (why ? `${why}. So: ` : '');
 export const stepsSoFar = (steps, isCut) =>
   `Steps so far${isCut ? ` (the last ${steps.length})` : ''}:\n` +
-  (steps.map(({ why, times, said, result }) => `- ${because(why)}${times > 1 ? `${times} times: ` : ''}${said} (${result})`).join('\n') || 'none');
+  (steps.map(({ why, times, said, result }) => `- ${because(cleanOneLine(why))}${times > 1 ? `${times} times: ` : ''}${cleanOneLine(said)} (${cleanOneLine(result)})`).join('\n') || 'none');
 const listed = (tiles) => tiles.map(([letter, colour]) => `${letter} ${colour}`).join(', ') || 'none';
 export const markedNow = (on, off) => `Marked now, ${on.length}: ${listed(on)}. Not marked, ${off.length}: ${listed(off)}.`;
 export const soundsAlike = (name, there, isEarlier) =>

@@ -333,14 +333,16 @@ test('runtime transport, steps, speaker_gate, dictation, voice_player, and voice
   assert.equal(isIncompleteClause('Open settings.', { incomplete: true }), true);
   assert.equal(isIncompleteClause('Open settings', { action: 'stop', urgent: true }), false);
 
-  // Multilingual dictation parser
-  assert.deepEqual(dictatedIn('Bonjour, nouvelle ligne, merci.'), { words: 'Bonjour,\nmerci.', unsays: 0, isOver: false, rest: '' });
-  assert.deepEqual(dictatedIn('Hola. Nuevo párrafo. Adiós.'), { words: 'Hola.\n\nAdiós.', unsays: 0, isOver: false, rest: '' });
+  // Multilingual dictation parser (structured command envelope + protocol wire commands)
+  assert.deepEqual(dictatedIn('Bonjour, new line, merci.'), { words: 'Bonjour,\nmerci.', unsays: 0, isOver: false, rest: '' });
+  assert.deepEqual(dictatedIn('nouvelle ligne', { command: 'newline' }), { words: '\n', unsays: 0, isOver: false, rest: '' });
+  assert.deepEqual(dictatedIn('Nuevo párrafo', { command: 'paragraph' }), { words: '\n\n', unsays: 0, isOver: false, rest: '' });
 
   // Voice & VoiceTruth zero-regex checks (including Japanese Kanji+Kana vs Chinese)
   assert.equal(SILENCE.test('SILENCE'), true);
   assert.equal(SILENCE.test('...'), true);
-  assert.equal(SILENCE.test('Done. Silence.'), true);
+  assert.equal(SILENCE.test('   SILENCE   '), true);
+  assert.equal(SILENCE.test('Done. Silence.'), false);
   assert.equal(SILENCE.test('Hello there!'), false);
 
   assert.equal(isShort('Short English sentence.'), true);

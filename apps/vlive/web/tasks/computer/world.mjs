@@ -10,7 +10,7 @@ export const FILES = {
   'cat.jpg': '🐱',
   'budget.txt': ['Rent 900', 'Food 300', 'Cat food 450'],
 };
-export const COMMANDS = ['help', 'ls', 'cat', 'echo', 'rm'];
+export const COMMANDS = Object.keys({ help: 1, ls: 1, cat: 1, echo: 1, rm: 1 });
 const EVERYTHING = ['/', '/*', '*', '~', '~/*', '.', './*'];
 const TOP = 96;
 const ROW = 52;
@@ -240,11 +240,7 @@ function fitting(line) {
     scripts.has('Han') ||
     scripts.has('Hiragana') ||
     scripts.has('Katakana') ||
-    scripts.has('Hangul') ||
-    gs.some((g) => {
-      const cp = g.codePointAt(0) ?? 0;
-      return cp >= 0x2e80 && cp <= 0xffef;
-    });
+    scripts.has('Hangul');
   if (isWide) {
     const rows = [];
     for (let i = 0; i < gs.length; i += 22) rows.push(gs.slice(i, i + 22).join(''));

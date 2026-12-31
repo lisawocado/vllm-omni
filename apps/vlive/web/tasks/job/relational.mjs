@@ -306,7 +306,7 @@ function buildExclusionResult(basePool, exclSeedNodes, past) {
 function resolveReferenceSpec(rawSpec, nodes, { past = [], graph = SESSION_GRAPH, surfaceId = DEFAULT_SURFACE_ID, sessionHistory = null, controls = [], scope = {} } = {}) {
   const spec = asReferenceSpec(rawSpec), acted = graph.actedNodes();
   if (spec.scope === 'session_history') {
-    if (sessionHistory) { const sh = resolveSessionHistoryQuery(rawSpec, sessionHistory, controls, scope); if (sh) return sh; }
+    if (sessionHistory && (rawSpec?.surfaceHint || rawSpec?.kind === 'job' || !acted.length)) { const sh = resolveSessionHistoryQuery(rawSpec, sessionHistory, controls, scope); if (sh) return sh; }
     if (spec.relation === 'other') {
       const [actedKeys, col] = [new Set(acted.map((a) => a.key)), extractColours(spec.anchorLabel)[0] ?? ''];
       const hit = filterKind(nodes.filter((n) => n.n && !actedKeys.has(n.key)), spec.controlRole || spec.anchorLabel).find((n) => (col ? n.colour === col : !spec.anchorLabel || containsTokenSequence(`${n.name} ${n.of}`, spec.anchorLabel)));
@@ -342,7 +342,7 @@ export function resolveGraphQuery(controls, query, opts = {}) {
   const explicitScope = { ...(opts.scope ?? {}), ...(opts.envInstanceId && { envInstanceId: opts.envInstanceId }), ...((opts.surfaceKey || opts.surfaceId) && { surfaceKey: opts.surfaceKey || opts.surfaceId }) };
   const isObj = Boolean(query && typeof query === 'object' && !Array.isArray(query));
   const text = isObj ? String(query.written ?? query.text ?? '').trim() : String(query ?? '').trim();
-  if (sessionHistory) { const sh = resolveSessionHistoryQuery(query, sessionHistory, controls, explicitScope); if (sh) return sh; }
+  if (sessionHistory && (query?.surfaceHint || query?.kind === 'job' || !graph.actedNodes().length)) { const sh = resolveSessionHistoryQuery(query, sessionHistory, controls, explicitScope); if (sh) return sh; }
   const nodes = graph.observe(controls, { jobText: text, surfaceId });
   if (!nodes.length) return null;
   if (isObj && (query.relation || query.scope || query.ordinal !== undefined || query.excludeLabels || query.anchorLabel || query.anchorId !== undefined)) {
@@ -391,6 +391,7 @@ export function relationalFacts(opts = {}) {
   const specs = references ?? (typeof job === 'object' ? (job?.turnIntent?.references ?? job?.references) : null);
   if (Array.isArray(specs) && specs.length) for (const spec of specs) push(formatFact(resolveGraphQuery(controls, spec, qOpts)));
   else if (job && typeof job === 'object') push(formatFact(resolveGraphQuery(controls, job, qOpts)));
+  if (sessionHistory && typeof job === 'object' && (job?.turnIntent?.references_prior_turn || job?.turnIntent?.referencesPriorTurn)) push(formatFact(resolveSessionHistoryQuery(job, sessionHistory, controls, qOpts.scope)));
   const st = graph.stateStatus(controls, surfaceId);
   if (st.cycle) push(asFact(`Revisited page (cycle avoided): already tried ${st.tried.map((t) => `"${t}"`).join(', ')} from here; unexplored options: ${st.unexplored.map(labelOf).join(', ') || 'none'}.`));
   if (st.pendingApply) push(asFact(`Pending apply control after filter edit: ${labelOf(st.pendingApply)}.`, true));

@@ -33,8 +33,7 @@ function buildIntlUnits(unitName) {
   for (const loc of BCP47_LOCALES) for (const unitDisplay of ['short', 'narrow', 'long']) for (const n of [1, 2]) {
     try {
       for (const p of new Intl.NumberFormat(loc, { style: 'unit', unit: unitName, unitDisplay }).formatToParts(n)) {
-        const raw = p.type === 'unit' ? p.value.trim().toLowerCase() : '';
-        const clean = raw.endsWith('.') ? raw.slice(0, -1) : raw;
+        const raw = p.type === 'unit' ? p.value.trim().toLowerCase() : '', clean = raw.endsWith('.') ? raw.slice(0, -1) : raw;
         if (clean) out.add(clean);
       }
     } catch {}
@@ -294,12 +293,11 @@ export const inOrder = (things, what = '') =>
 
 function meantIn(kinds, job) {
   if (kinds.length < 2) return kinds;
-  const text = jobTextOf(job);
-  const bareWords = bare(text).split(' ');
-  const said = kinds.filter(({ all: [one] }) =>
-    (hasUnspacedScript(one.word) && text.includes(one.word)) ||
-    (one.word && one.word.length > 1 && bareWords.some((w) => w === one.word || w === `${one.word}s` || `${w}s` === one.word)),
-  );
+  const unit = typeof job === 'object' && job?.unitKind ? String(job.unitKind).toLowerCase() : '';
+  const byUnit = unit ? kinds.filter(({ label, all: [one] }) => label.toLowerCase() === unit || one.word === unit) : [];
+  if (byUnit.length) return byUnit;
+  const [text, bareWords] = [jobTextOf(job), bare(jobTextOf(job)).split(' ')];
+  const said = kinds.filter(({ all: [one] }) => (hasUnspacedScript(one.word) && text.includes(one.word)) || (one.word && one.word.length > 1 && bareWords.some((w) => w === one.word || w === `${one.word}s` || `${w}s` === one.word)));
   return said.length ? said : kinds;
 }
 

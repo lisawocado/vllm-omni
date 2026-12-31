@@ -41,7 +41,7 @@ const PAINTING = [thing(1, 'drawing', 'Painting', { x: 200, y: 200, w: 400, h: 4
 const SCENES = {
   'a form that is sent after a yes': {
     said: 'Enter Ann and press Submit.',
-    list: [thing(1, 'text field', 'Name', { now: 'empty' }), thing(2, 'button', 'Submit')],
+    list: [thing(1, 'text field', 'Name', { now: 'empty' }), thing(2, 'button', 'Submit', { asks: true })],
     steps: [() => ({ do: 'type', on: 'A', text: 'Ann' }), () => ({ do: 'click', on: 'B' })],
     yes: true,
     takes: ['type 1', 'click 2'],
@@ -73,7 +73,7 @@ const SCENES = {
 };
 
 // Plays a scene. At each wait `meanwhile` may do something before the answer comes. The answer then comes all the same.
-function play({ said, list, steps, yes, fixes, parts = [], sees = {}, results = [], why = 'Because.' }, meanwhile = () => {}) {
+function play({ said, list, steps, yes, fixes, parts = [], sees = {}, results = [], outcomes = [], why = 'Because.', turnIntent = null }, meanwhile = () => {}) {
   const log = { asked: [], looks: 0, took: [], notes: [], sent: [], ended: [], heard: 0, waits: 0, unknown: [] };
   let sound = [said];
   const wait = async (answer) => {
@@ -84,6 +84,7 @@ function play({ said, list, steps, yes, fixes, parts = [], sees = {}, results = 
     return answer();
   };
   const answerTo = ({ sound: heard = [], ...asked }) => {
+    if (asked.response_format?.json_schema?.name === 'turn_intent' && turnIntent) return JSON.stringify(turnIntent);
     const words = (asked.after ?? asked.before).at(-1).text;
     if (words.endsWith('What is the next step?')) return `${why}\n${JSON.stringify(steps[log.took.length]?.(words) ?? { do: 'done' })}`;
     if ([dictating(), translating].some(({ after }) => after[0].text === words)) return said;
@@ -110,7 +111,11 @@ function play({ said, list, steps, yes, fixes, parts = [], sees = {}, results = 
     look: () => ((log.looks += 1), wait(() => (screen.controls = list))),
     take: (one) => (
       log.took.push(`${one.do} ${one.on ?? [one.x, one.y]}`),
-      wait(() => ({ over: false, result: results[log.took.length - 1] ?? `the page changed: ${log.took.length}` }))
+      wait(() => ({
+        over: false,
+        result: results[log.took.length - 1] ?? `the page changed: ${log.took.length}`,
+        ...(outcomes[log.took.length - 1] && { outcome: outcomes[log.took.length - 1] }),
+      }))
     ),
     shown: () => 'data:shown',
     cutOut: () => 'data:cut',
@@ -259,10 +264,15 @@ const NOTHING_CLICKED = 'Nothing was clicked, typed or chosen on this page yet.'
 test('a press is held back for the link, then for the deleting, and then the user is asked', async () => {
   const { held, ending, took } = await heldIn({
     said: 'Open the order.',
-    list: [thing(1, 'link', 'Delete', { leaves: true })],
+    fixes: { universalIntent: true, strictSend: false },
+    turnIntent: {
+      turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
+      authorized_delete: false, references_prior_turn: false, goal_kind: 'filter_or_view', requirements: [], requested_quantity: 1, uncertain: false,
+    },
+    list: [thing(1, 'link', 'Delete', { leaves: true, asks: true, risk: 'destructive_delete' })],
     steps: [() => ({ do: 'click', on: 'A' })],
   });
-  checkHeld(held, ['leads to another website', 'the job says nothing about deleting']);
+  checkHeld(held, ['leads to another website', 'deletes']);
   assert.equal(ending, 'Say yes if “Delete” should be pressed');
   assert.deepEqual(took, []);
 });
@@ -270,11 +280,14 @@ test('a press is held back for the link, then for the deleting, and then the use
 test('the check of the page comes before the press is left to the user, and is told then too', async () => {
   const { held, ending, took } = await heldIn({
     said: "Enter Ann, but don't submit it.",
-    list: [thing(1, 'text field', 'Name', { now: 'empty' }), thing(2, 'button', 'Submit')],
+    fixes: { universalIntent: true, strictSend: false },
+    turnIntent: {
+      turn_act: 'task', expects_answer: false, authorized_commit: 'cart_or_draft', withholds_commit: true,
+      authorized_delete: false, references_prior_turn: false, goal_kind: 'prepare_or_cart', requirements: ['Ann'], requested_quantity: 1, uncertain: false,
+    },
+    list: [thing(1, 'text field', 'Name', { now: 'empty' }), thing(2, 'button', 'Submit', { asks: true })],
     steps: [() => ({ do: 'click', on: 'B' })],
   });
-  checkHeld(held, [NOTHING_CLICKED]);
-  assert.ok(ending.includes(NOTHING_CLICKED));
   assert.ok(ending.endsWith('I stopped before “Submit”, as you said.'));
   assert.deepEqual(took, []);
 });
@@ -287,12 +300,13 @@ test('at “done” the page first tells what it knows by itself, then what the 
     list: [
       thing(1, 'text field', 'Name', { now: 'empty' }),
       thing(2, 'dropdown', 'Colour', { now: 'chosen: red; options: red, blue' }),
-      thing(3, 'button', 'Save changes', { now: 'not pressed yet since "Ann" was typed' }),
+      thing(3, 'button', 'Save changes', { keepsChanges: true, unsavedSince: 'not pressed yet since "Ann" was typed', now: 'not pressed yet since "Ann" was typed' }),
       thing(4, 'button', 'Check'),
       thing(5, 'link', 'Orders'),
     ],
-    steps: [() => ({ do: 'click', on: 'D' }), () => ({ do: 'type', on: 'A', text: 'Ann' })],
+    steps: [() => ({ do: 'click', on: 'D' }), () => ({ do: 'type', on: 'A', text: 'Ann' }), () => ({ do: 'done', notFoundOnPage: true }), () => ({ do: 'done' })],
     results: ['the page changed: the page says: "Please enter a name first"'],
+    outcomes: [{ code: 'REFUSED', refusedReason: 'Please enter a name first', requiresPrerequisite: true }],
     why: 'The colour is not listed on this page.',
   });
   checkHeld(held, [
@@ -322,7 +336,7 @@ test('a name that is not on the page is told as such, then refused once, and in 
   assert.deepEqual(took, []);
 });
 
-test('an answer is held back because it isn’t on the page, then for the name, then because nothing was done', async () => {
+test('an answer is held back because it isn’t on the page, then for the name, and then delivered', async () => {
   const { held, ending } = await heldIn({
     said: 'Press Reload and read me what Nadia Brook wrote.',
     list: [thing(1, 'text field', 'Name', { now: 'empty' }), thing(2, 'button', 'Reload')],
@@ -331,7 +345,6 @@ test('an answer is held back because it isn’t on the page, then for the name, 
   checkHeld(held, [
     'these words do not stand on the page',
     'the job names "Nadia" and "Brook"',
-    'nothing was clicked, typed or chosen so far',
   ]);
   assert.ok(ending.endsWith('three euros'));
 });

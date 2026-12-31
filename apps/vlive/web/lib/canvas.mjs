@@ -78,17 +78,12 @@ export function isPanOrMaskedSecret(raw) {
 export function mainWorldActGuard(phase, opts = {}) {
   const g = globalThis;
   const cur = g.__vliveMainGuard;
-  if (phase === 'guard_settle') {
-    if (!cur) return null;
-    cur.settle();
-    return { blocked: cur.state.blocked, interceptedCommit: cur.state.interceptedCommit };
-  }
-  if (phase === 'guard_uninstall') {
-    if (!cur) return null;
-    return cur.uninstall();
+  const inToken = String(opts?.guardToken ?? '');
+  if (phase === 'guard_settle' || phase === 'guard_uninstall') {
+    return typeof cur === 'function' ? cur(phase, inToken) : null;
   }
   if (phase !== 'guard_install') return null;
-  if (cur) cur.uninstall();
+  if (typeof cur === 'function') cur('guard_uninstall', String(opts?.prevToken ?? inToken));
 
   const state = {
     blocking: opts?.confirmedCommit !== true,
@@ -203,9 +198,17 @@ export function mainWorldActGuard(phase, opts = {}) {
     }
   };
   const onCaptureSubmit = (ev) => {
-    if (!state.blocking || !state.interceptCommits) return;
+    if (!state.blocking) return;
     const form = ev?.target;
     const sub = ev?.submitter;
+    const fa = sub?.getAttribute?.('formaction') || form?.getAttribute?.('action') || form?.action || '';
+    if (!state.allowCrossOrigin && isExternalHref(fa)) {
+      ev.preventDefault?.();
+      ev.stopImmediatePropagation?.();
+      state.blocked ||= 'cross_origin_navigation_blocked';
+      return;
+    }
+    if (!state.interceptCommits) return;
     const fm = String(sub?.getAttribute?.('formmethod') || form?.getAttribute?.('method') || form?.method || 'get').trim().toLowerCase();
     if (fm === 'dialog') return;
     if (fm === 'post' || !isStructuralSearchForm(form)) {
@@ -257,9 +260,14 @@ export function mainWorldActGuard(phase, opts = {}) {
         return origAnchorClick.apply(this, a);
       };
     }
-    if (FormProto && state.interceptCommits) {
+    if (FormProto && (state.interceptCommits || !state.allowCrossOrigin)) {
       if (typeof origFormSubmit === 'function') {
         FormProto.submit = function (...a) {
+          const fa = this?.getAttribute?.('action') || this?.action || '';
+          if (state.blocking && !state.allowCrossOrigin && isExternalHref(fa)) {
+            state.blocked ||= 'cross_origin_navigation_blocked';
+            return undefined;
+          }
           const fm = String(this?.getAttribute?.('method') || this?.method || 'get').trim().toLowerCase();
           if (state.blocking && state.interceptCommits && fm !== 'dialog' && (fm === 'post' || !isStructuralSearchForm(this))) {
             state.blocked = 'unconfirmed_commit_blocked';
@@ -272,6 +280,11 @@ export function mainWorldActGuard(phase, opts = {}) {
       }
       if (typeof origFormReqSubmit === 'function') {
         FormProto.requestSubmit = function (sub, ...rest) {
+          const fa = sub?.getAttribute?.('formaction') || this?.getAttribute?.('action') || this?.action || '';
+          if (state.blocking && !state.allowCrossOrigin && isExternalHref(fa)) {
+            state.blocked ||= 'cross_origin_navigation_blocked';
+            return undefined;
+          }
           const fm = String(sub?.getAttribute?.('formmethod') || this?.getAttribute?.('method') || this?.method || 'get').trim().toLowerCase();
           if (state.blocking && state.interceptCommits && fm !== 'dialog' && (fm === 'post' || !isStructuralSearchForm(this))) {
             state.blocked = 'unconfirmed_commit_blocked';
@@ -395,18 +408,16 @@ export function mainWorldActGuard(phase, opts = {}) {
     if (nav && origBeacon) {
       try { nav.sendBeacon = origBeacon; } catch {}
     }
-    if (g.__vliveMainGuard === record) delete g.__vliveMainGuard;
-    return {
-      blocked: state.blocked,
-      interceptedCommit: state.interceptedCommit,
-      inFlightRequestCount: state.inFlight,
-      beaconCount: state.beaconCount,
-      httpErrorCount: state.httpErrorCount,
-      lastErrorStatus: state.lastErrorStatus,
-    };
+    if (g.__vliveMainGuard === ctrl) delete g.__vliveMainGuard;
+    return { blocked: state.blocked, interceptedCommit: state.interceptedCommit, inFlightRequestCount: state.inFlight, beaconCount: state.beaconCount, httpErrorCount: state.httpErrorCount, lastErrorStatus: state.lastErrorStatus };
   };
-  const record = { state, settle, uninstall };
-  Object.defineProperty(g, '__vliveMainGuard', { value: record, configurable: true, writable: true });
+  const expectedToken = inToken;
+  const ctrl = Object.freeze((phaseArg, tok = '') => {
+    if (expectedToken && String(tok ?? '') !== expectedToken) return null;
+    if (phaseArg === 'guard_settle') return (settle(), { blocked: state.blocked, interceptedCommit: state.interceptedCommit });
+    return phaseArg === 'guard_uninstall' ? uninstall() : null;
+  });
+  try { Object.defineProperty(g, '__vliveMainGuard', { value: ctrl, configurable: true, writable: false, enumerable: false }); } catch {}
   return { installed: true };
 }
 

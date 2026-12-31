@@ -107,11 +107,14 @@ export function createProposalRecord(spec = {}) {
 
 export function createDecisionRecord(spec = {}) {
   const verdict = ['authorized', 'held', 'refused'].includes(spec.verdict) ? spec.verdict : 'refused';
+  const op = spec.operation ? deepCloneFreeze(spec.operation) : null;
+  const reason = String(spec.reason || '');
+  const code = String(spec.code || (verdict === 'authorized' ? 'AUTHORIZED' : reason && !reason.includes(' ') ? reason : verdict.toUpperCase()));
   return Object.freeze({
     recordType: 'decision', decisionId: String(spec.decisionId || nextId('dec')), proposalId: String(spec.proposalId || ''),
-    intentId: String(spec.intentId || ''), operationId: String(spec.operationId || nextId('op')), verdict,
-    operation: spec.operation ? deepCloneFreeze(spec.operation) : null, approvalBinding: spec.approvalBinding ? deepCloneFreeze(spec.approvalBinding) : null,
-    reason: String(spec.reason || ''), recordedAt: Number(spec.recordedAt ?? Date.now()),
+    intentId: String(spec.intentId || ''), operationId: String(spec.operationId || op?.operationId || nextId('op')), verdict, code,
+    reason, targetKey: String(spec.targetKey ?? op?.targetKey ?? ''), commitScopeKey: String(spec.commitScopeKey ?? op?.commitScopeKey ?? ''),
+    operation: op, approvalBinding: spec.approvalBinding ? deepCloneFreeze(spec.approvalBinding) : null, recordedAt: Number(spec.recordedAt ?? Date.now()),
   });
 }
 

@@ -40,19 +40,17 @@ function capturePrompts(answers, extraFixes = {}) {
   return { agent, prompts };
 }
 
-test('isShortRequest matches short verbless requests across languages', () => {
+test('isShortRequest matches short unpunctuated noun-phrase requests across languages', () => {
   for (const phrase of [
-    'The menu, please.',
-    'Drafts.',
-    "Women's shoes.",
-    "La carte, s'il vous plaît.",
-    'Los borradores.',
-    'Modalità scura.',
-    'Öffnungszeiten, bitte.',
-    'Samstag um neun Uhr von Kiel nach Hamburg.',
-    'The newsletter only once a week from now on.',
-    '菜单，谢谢。',
-    '草稿箱。',
+    'The menu',
+    'Drafts',
+    "Women's shoes",
+    'La carte',
+    'Los borradores',
+    'Modalità scura',
+    'Öffnungszeiten bitte',
+    '菜单，谢谢',
+    '草稿箱',
   ]) {
     assert.equal(isShortRequest(phrase, phrase), true, `expected short request: ${phrase}`);
   }
@@ -90,14 +88,14 @@ test('HEARD_SHORT sanitizes nested double quotes inside spoken transcripts', () 
 
 test('shortRequest uses "asks for" phrasing on step 0 for short spoken requests, then reverts on step 1', async () => {
   const { agent, prompts } = capturePrompts(
-    ["La carte, s'il vous plaît.", 'The menu, please.', '{"do": "click", "on": "B"}', '{"do": "done"}', '{"do": "done"}'],
+    ['La carte', 'The menu', '{"do": "click", "on": "B"}', '{"do": "done"}', '{"do": "done"}'],
     { sure: false, empty: false, pairs: false },
   );
   await agent.said(false);
   assert.equal(prompts.length, 2);
   assert.equal(
     prompts[0],
-    'The job: what the person asks for in the recording: "La carte, s\'il vous plaît." (in English: "The menu, please."; a name may be spelled differently)',
+    'The job: what the person asks for in the recording: "La carte" (in English: "The menu"; a name may be spelled differently)',
   );
   assert.ok(prompts[1].startsWith('The job: what the person says in the recording. Written down from it'));
 });

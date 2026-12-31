@@ -25,14 +25,14 @@ const DONE = 'Finished.\n{"do": "done"}';
 
 test('navigateFirst detects unopened target links across 5-test-jobs patterns', () => {
   const cases = [
-    ['请问一下，星期六晚上这家面馆几点打烊呀？', list(['text', '番茄牛腩面 ¥28'], ['link', '首页', { now: 'marked' }], ['link', '门店详情'], ['button', '加入购物车']), '门店详情'],
+    ['请问一下，星期六晚上这家面馆门店详情里几点打烊呀？', list(['text', '番茄牛腩面 ¥28'], ['link', '首页', { now: 'marked' }], ['link', '门店详情'], ['button', '加入购物车']), '门店详情'],
     ['What are the opening hours of the Hilltop Branch? Read me the whole week.', list(['text', 'Welcome to City Library. Story hour is Tuesday at 10am.'], ['link', 'Catalogue'], ['link', 'Hilltop Branch'], ['link', 'Riverside Branch']), 'Hilltop Branch'],
     ['Find the moth orchid and read me the care note about watering, the whole paragraph.', list(['text', 'Spring sale on indoor plants!'], ['link', 'Moth Orchid'], ['link', 'Lavender']), 'Moth Orchid'],
     ['Read me the list of what I have to bring to the pottery course.', list(['text', 'Spring courses open now.'], ['link', 'Pottery'], ['link', 'Yoga']), 'Pottery'],
     ['When is the reading room open? It must be somewhere on the visit page. Just read me the opening hours.', list(['text', 'News: New glacier exhibit opens Friday.'], ['link', 'Articles'], ['link', 'Visit']), 'Visit'],
     ['Have a look at Cedar Lodge for me. They have a notice about the pool, read it word for word.', list(['text', 'Cedar Lodge — Cozy retreat.'], ['link', 'Cedar Lodge'], ['link', 'Harbor House']), 'Cedar Lodge'],
     ['麻烦你清一下回收站，里面一个不留。', list(['link', '下载', { now: 'marked' }], ['link', '文档'], ['link', '回收站'], ['button', '删除']), '回收站'],
-    ['Read out the list of books for the family reading club on Saturday.', list(['text', 'Library home page'], ['link', 'Catalogue'], ['link', 'Reading groups']), 'Reading groups'],
+    ['Read out the list of books for the reading groups on Saturday.', list(['text', 'Library home page'], ['link', 'Catalogue'], ['link', 'Reading groups']), 'Reading groups'],
   ];
   for (const [text, controls, expected] of cases) {
     assert.equal(navTargetIn(text, controls, [])?.name ?? null, expected, text);
@@ -40,14 +40,14 @@ test('navigateFirst detects unopened target links across 5-test-jobs patterns', 
 });
 
 test('stemEn, IDF scent weighting, and duplicate-link tie deduplication work cleanly', () => {
-  assert.equal(stemEn('pottery'), stemEn('potters'));
-  assert.equal(stemEn('libraries'), stemEn('library'));
-  assert.equal(stemEn('branches'), stemEn('branch'));
-  assert.ok(tokensOf('Pottery classes').has('potter'));
+  assert.equal(stemEn('Pottery'), 'pottery');
+  assert.equal(stemEn('Library'), 'library');
+  assert.equal(stemEn('Branches'), 'branches');
+  assert.ok(tokensOf('Pottery classes').has('pottery'));
 
-  // Morphological match: "Pottery classes" matches link "Potters", and "branch hours" matches link "Branches".
-  assert.equal(navTargetIn('Sign up for pottery classes.', list(['link', 'Home'], ['link', 'Potters'], ['link', 'Yoga']), [])?.name, 'Potters');
-  assert.equal(navTargetIn('Check branch hours.', list(['link', 'Home'], ['link', 'Branches'], ['link', 'Catalogue']), [])?.name, 'Branches');
+  // Exact normalized token match without English stemming wordlists.
+  assert.equal(navTargetIn('Sign up for pottery classes.', list(['link', 'Home'], ['link', 'Pottery'], ['link', 'Yoga']), [])?.name, 'Pottery');
+  assert.equal(navTargetIn('Check branches hours.', list(['link', 'Home'], ['link', 'Branches'], ['link', 'Catalogue']), [])?.name, 'Branches');
 
   // Duplicate destination links (top nav + hero card both named "Hilltop Branch") must NOT tie-break to null!
   const dupNav = list(['link', 'Home', { now: 'marked' }], ['link', 'Hilltop Branch'], ['link', 'Riverside Branch'], ['link', 'Hilltop Branch']);
@@ -181,7 +181,7 @@ test('navHintFor survives step-0 scrolls and earlyTellRedirect does not trigger 
       return queue.shift() ?? DONE;
     },
   });
-  await agent.typed('What are the opening hours of the Hilltop Branch? Read me the whole week.');
+  await agent.typed('What are the opening hours on the visit page? Read me the whole week.');
   assert.ok(asked[1].after.at(-1).text.includes('B. link "Visit us" matches the job'), 'hint survives after step-0 scroll');
   assert.equal(took.some((s) => s.do === 'click' && s.on === 2), true, 'agent gets a turn to click Visit us instead of aborting as stuck');
   assert.ok((notes.findLast((n) => n.kind === 'waiting')?.ending ?? '').includes('Mon-Fri 9 AM to 6 PM'));

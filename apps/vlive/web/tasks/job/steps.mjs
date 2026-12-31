@@ -178,7 +178,15 @@ function parseOne(step, why, fixes, controls, inBurst = false) {
     }
     case 'done': {
       const doneText = typeof step.text === 'string' && step.text.trim() ? step.text.trim() : '';
-      return { do: 'done', ...(doneText && { text: doneText }), ...(step.failed === true && { failed: true }), why };
+      return {
+        do: 'done',
+        ...(doneText && { text: doneText }),
+        ...(step.failed === true && { failed: true }),
+        ...(step.notFoundOnPage === true && { notFoundOnPage: true }),
+        ...(step.targetGone === true && { targetGone: true }),
+        ...(Array.isArray(step.missingTargets) && step.missingTargets.length && { missingTargets: step.missingTargets.map(String) }),
+        why,
+      };
     }
     case 'drag': {
       if (!fx.dragZoom) return null;
@@ -264,12 +272,13 @@ function isStandaloneLineStep(raw, { from, to }) {
   return beforeOk && afterOk;
 }
 
+const TOOL_STEP_OPS = { click: 1, hover: 1, type: 1, scroll: 1, open_tab: 1, navigate: 1, switch_tab: 1, back: 1, forward: 1, key: 1, hotkey: 1, done: 1, drag: 1, zoom: 1, wait: 1, tell: 1 };
 function unwrapCandidateStep(parsed) {
   if (typeof parsed?.do === 'string') return parsed;
   if (typeof parsed?.name === 'string' && parsed.arguments !== undefined) {
     try {
-      const args = typeof parsed.arguments === 'string' ? JSON.parse(parsed.arguments) : parsed.arguments;
-      if (typeof args?.do === 'string') return args;
+      const [args, verb] = [typeof parsed.arguments === 'string' ? JSON.parse(parsed.arguments) : parsed.arguments, parsed.name.trim().toLowerCase()];
+      if (args && typeof args === 'object' && !Array.isArray(args)) return typeof args.do === 'string' ? args : Object.hasOwn(TOOL_STEP_OPS, verb) ? { ...args, do: verb } : null;
     } catch { /* invalid tool arguments */ }
   }
   return null;

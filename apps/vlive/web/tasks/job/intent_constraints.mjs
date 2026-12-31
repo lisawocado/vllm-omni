@@ -8,7 +8,7 @@ import { hasDeliveryProof } from '../../lib/observation_store.mjs';
 import { createScopedControlKey, createTargetSpec, isSensitiveControl, registerGraphHook, VERIFICATION_STATUS } from '../../lib/records.mjs';
 import { compareFieldValues, containsTokenSequence, extractNumbers, hasCjkOrKana, normalizeTokens, parseLocalizedNumber, plain } from '../../lib/text.mjs';
 import { asValueConstraint, matchControlsForConstraint } from '../../models/contracts.mjs';
-import { normalizeAuthorizedCommit } from '../../models/fast_asr.mjs';
+import { normalizeAuthorizedCommit } from '../../lib/intent_cues.mjs';
 import { EXTENDED_CONSTRAINT_OPERATORS as TYPED_CONSTRAINT_OPERATORS } from '../../models/intent_prompts.mjs';
 import { deriveBoundedOperationEvidence } from './state_ledger.mjs';
 
@@ -122,7 +122,10 @@ function readCtrlValue(ctrl) {
 }
 
 const isCtrlOn = (c) => (typeof c?.checked === 'boolean' ? c.checked : typeof c?.marked === 'boolean' ? c.marked : normalizeTokens(c?.now ?? '').some((t, i, a) => ['on', 'checked', 'marked', 'selected'].includes(t) && a[i - 1] !== 'not'));
-const isPlaceholderVal = (v) => !normalizeTokens(v).length;
+const isPlaceholderVal = (v, ctrl = null) => {
+  if (!normalizeTokens(v).length) return true;
+  return Boolean(Array.isArray(ctrl?.options) && ctrl.options.length > 0 && String(ctrl.options[0] ?? '').trim() === String(v ?? '').trim());
+};
 const formStateToControls = (obs) => (obs?.formState?.length
   ? obs.formState.map((f, i) => ({ n: f.n ?? i + 1, id: f.localControlId, kind: f.kind || 'text field', name: f.name, of: f.of, value: f.value, now: f.value, redacted: f.redacted }))
   : (obs?.controls ?? []));
@@ -173,10 +176,10 @@ export function evaluateTypedConstraint(rawConstraint, { control = null, control
   if (!hits.length && !control && c.field) hits = matchPassiveCounterControls(pool, c.field);
   if (graph && !control) {
     const commitEv = graph.decisions().filter((d) => d.operation?.isCommit).map((d) => deriveBoundedOperationEvidence(graph, d.operationId)).findLast((ev) => ev.dispatches.length > 0 && ev.receipt?.status === 'ok');
-    if (commitEv?.sourceObs && (!hits.length || hits.every((h) => isPlaceholderVal(readCtrlValue(h))))) {
+    if (commitEv?.sourceObs && (!hits.length || hits.every((h) => isPlaceholderVal(readCtrlValue(h), h)))) {
       const prePool = formStateToControls(commitEv.sourceObs);
       const preHits = matchControlsForConstraint(prePool, compat);
-      if (preHits.length) [hits, fromPreSubmit] = [preHits, true];
+      if (preHits.length && preHits.some((ph) => !isPlaceholderVal(readCtrlValue(ph), ph))) [hits, fromPreSubmit] = [preHits, true];
     }
   }
   if (!hits.length) {
@@ -258,7 +261,8 @@ function verifyIntentConstraintsHook({ intent, graph, latestObs }) {
     return mkVerdict(VERIFICATION_STATUS.UNKNOWN, ev.satisfiedConstraints, ev.unsatisfiedConstraints, [], ev.unknownConstraints.length ? 'Target control is outside partial observation.' : `Unsatisfied constraints: ${ev.unsatisfiedConstraints.join(', ')}`);
   }
   const hasCommitFlow = allDecs.some((d) => d.operation?.isCommit) || intent.goalKind === 'commit_send' || intent.goalKind === 'staged_draft' || intent.goalKind === 'delivery_check' || (intent.constraints ?? []).some((c) => COMMIT_FLOW_OPS.has(String(c?.operator || '')));
-  if (turnDisps.length === 0 && !allDecs.length && !hasCommitFlow) {
+  const surfaceDecs = allDecs.filter((d) => d.operation?.actionKind !== 'done' && d.operation?.actionKind !== 'tell');
+  if (turnDisps.length === 0 && !surfaceDecs.length && !hasCommitFlow) {
     return mkVerdict(VERIFICATION_STATUS.ALREADY_SATISFIED, ev.satisfiedConstraints, [], [], 'Already at requested value.');
   }
   return null;
@@ -353,7 +357,7 @@ export function resolveSessionHistoryCore(query, sessionHistory, currentControls
   if (!jobs.length) return null;
   const isObj = Boolean(query && typeof query === 'object' && !Array.isArray(query));
   const isTwoBack = isObj && (query.ordinal === -2 || query.relation === 'previous');
-  const isPriorCue = isTwoBack || (isObj && (query.scope === 'session_history' || query.references_prior_turn === true || query.turnIntent?.references_prior_turn === true));
+  const isPriorCue = isTwoBack || (isObj && (query.scope === 'session_history' || query.references_prior_turn === true || query.referencesPriorTurn === true || query.turnIntent?.references_prior_turn === true || query.turnIntent?.referencesPriorTurn === true));
   if (!isPriorCue) return null;
   const targetJob = isTwoBack
     ? sessionHistory.resolvePriorJob(2)

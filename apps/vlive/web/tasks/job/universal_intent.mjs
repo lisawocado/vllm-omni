@@ -2,15 +2,15 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Zero-regex, zero-wordlist TurnIntent & monotonic ControlRisk contracts, typed constraints/references, and fail-closed guards.
+import { hasDuplicateJsonKeys, isConfirmedTurnIntent, normalizeAuthorizedCommit, parseTurnIntent as parseCoreTurnIntent, sliceTurnIntentJson, TURN_INTENT_SCHEMA } from '../../lib/intent_cues.mjs';
 import { registerGraphHook } from '../../lib/records.mjs';
 import * as textNs from '../../lib/text.mjs';
-import { asPermissions, asValueConstraint, checkControlSatisfiesConstraint, hasDuplicateJsonKeys, matchControlsForConstraint } from '../../models/contracts.mjs';
-import { TURN_INTENT_SCHEMA } from '../../models/fast_asr.mjs';
+import { asPermissions, asValueConstraint, checkControlSatisfiesConstraint, matchControlsForConstraint } from '../../models/contracts.mjs';
 import { buildControlRiskRequest, buildTurnIntentRequest, CONTROL_RISK_SCHEMA, EXTENDED_TURN_INTENT_SCHEMA } from '../../models/intent_prompts.mjs';
-import { evaluateIntentConstraints, evaluateTypedConstraint, normalizeAuthorizedCommit, normalizeTypedConstraint, normalizeTypedReference, TYPED_CONSTRAINT_OPERATORS, TYPED_OP_SET } from './intent_constraints.mjs';
+import { evaluateIntentConstraints, evaluateTypedConstraint, normalizeTypedConstraint, normalizeTypedReference, TYPED_CONSTRAINT_OPERATORS, TYPED_OP_SET } from './intent_constraints.mjs';
 import { bare } from './words.mjs';
 
-export { buildControlRiskRequest, buildTurnIntentRequest, CONTROL_RISK_SCHEMA, evaluateIntentConstraints, evaluateTypedConstraint, EXTENDED_TURN_INTENT_SCHEMA, normalizeAuthorizedCommit, normalizeTypedConstraint, normalizeTypedReference, TURN_INTENT_SCHEMA, TYPED_CONSTRAINT_OPERATORS };
+export { buildControlRiskRequest, buildTurnIntentRequest, CONTROL_RISK_SCHEMA, evaluateIntentConstraints, evaluateTypedConstraint, EXTENDED_TURN_INTENT_SCHEMA, hasDuplicateJsonKeys, isConfirmedTurnIntent, normalizeAuthorizedCommit, normalizeTypedConstraint, normalizeTypedReference, TURN_INTENT_SCHEMA, TYPED_CONSTRAINT_OPERATORS };
 
 export const HIGH_CONTROL_RISKS = new Set(['irreversible_commit', 'destructive_delete', 'security_bypass']);
 const [TURN_ACTS, GOAL_KINDS, COMMIT_AUTHS, CONTROL_RISKS] = [new Set(TURN_INTENT_SCHEMA.properties.turn_act.enum), new Set(TURN_INTENT_SCHEMA.properties.goal_kind.enum), new Set(TURN_INTENT_SCHEMA.properties.authorized_commit.enum), new Set(CONTROL_RISK_SCHEMA.properties.risk.enum)];
@@ -43,14 +43,7 @@ const hasExplicitNavFields = (p) => Boolean(p && typeof p === 'object' && ('allo
 const defHidden = (obj, map) => { for (const [k, v] of Object.entries(map)) if (v !== undefined) Object.defineProperty(obj, k, { value: v, enumerable: false }); return obj; };
 const trimUtterance = (raw) => String(raw ?? '').trim();
 
-function sliceJsonObject(raw) {
-  if (raw && typeof raw === 'object') return raw;
-  const txt = trimUtterance(raw), [i, j] = [txt.indexOf('{'), txt.lastIndexOf('}')];
-  if (i < 0 || j <= i) return null;
-  const slice = txt.slice(i, j + 1);
-  if (hasDuplicateJsonKeys(slice)) return null;
-  try { return JSON.parse(slice); } catch { return null; }
-}
+const sliceJsonObject = sliceTurnIntentJson;
 
 function attachContracts(target, rawPerms, rawConstraints, explicitNav, extra = {}) {
   const permissions = defHidden(asPermissions(rawPerms), { __explicitNav: Boolean(explicitNav) });
@@ -126,40 +119,16 @@ export function normalizeCodeSwitchedWritten(asSaid, inEnglish = asSaid) {
   return families.size >= 2 && (!families.has('Latin') || latinWords.length >= 2) ? eng : said;
 }
 
-const parseQtyFields = (o, reqs = [], utterance = '') => {
-  const raw = o?.requested_quantity ?? o?.requestedQuantity, hasExp = raw !== undefined && raw !== null && typeof raw !== 'boolean' && Number.isFinite(Number(raw)) && Number(raw) >= 1;
-  const refs = Array.isArray(o?.references) ? o.references.map(normalizeTypedReference) : [];
-  const fb = Number(textNs.parseStructuredQuantity(utterance ?? '', reqs, refs));
-  const n = hasExp ? Math.trunc(Number(raw)) : (Number.isFinite(fb) && fb >= 1 ? Math.trunc(fb) : null);
-  return n ? { requested_quantity: n, requestedQuantity: n, quantitySource: hasExp || refs.some((r) => r.quantitySource === 'explicit_structured') ? 'explicit_structured' : 'default_cap_one' } : {};
-};
-
 export function parseTurnIntent(raw, opts = {}) {
-  if (typeof raw === 'string' && hasDuplicateJsonKeys(raw)) return opts?.priorIntent || opts?.priorPermissions ? applyFailClosedIntent('', opts.priorIntent ?? opts.priorPermissions) : null;
-  const o = sliceJsonObject(raw);
-  if (!o) return opts?.priorIntent || opts?.priorPermissions ? applyFailClosedIntent('', opts.priorIntent ?? opts.priorPermissions) : null;
-  const conf = parseConf(o.confidence), lowConf = Number.isFinite(conf) && conf < 0.6;
-  const [uncertainFlag, confirmedFalse, stopFlag, allowFalse] = [isTrueFlag(o.uncertain) || lowConf, isFalseFlag(o.confirmed), isTrueFlag(o.stopBeforeCommit) || isTrueFlag(o.permissions?.stopBeforeCommit), isFalseFlag(o.permissions?.allowCommit)];
-  const extra = { utterance: opts?.utterance ?? o.utterance, references: o.references, uncertain: uncertainFlag, ...(confirmedFalse ? { confirmed: false } : o.confirmed === true ? { confirmed: true } : {}), ...(stopFlag ? { stopBeforeCommit: true } : {}) };
-  const reqsOf = (arr) => (Array.isArray(arr) ? arr.map((r) => String(r ?? '').trim()).filter(Boolean) : []);
-  const optMeta = { ...(o.language && { language: String(o.language) }), ...(o.canonicalGoal && { canonicalGoal: String(o.canonicalGoal) }), ...(typeof o.target_reference === 'string' && o.target_reference && { target_reference: o.target_reference }), ...(Number.isFinite(conf) && { confidence: conf }), ...parseQtyFields(o, reqsOf(o.requirements), opts?.utterance ?? o.utterance ?? '') };
-  if (!TURN_ACTS.has(o.turn_act) && o.action in ACTION_TO_TURN_ACT && typeof o.continuation === 'boolean' && o.permissions && typeof o.permissions === 'object') {
-    const [perms, rawAct] = [asPermissions(o.permissions), ACTION_TO_TURN_ACT[o.action]];
-    const badConfirm = rawAct === 'confirm_yes' && (uncertainFlag || confirmedFalse || stopFlag || allowFalse || isTrueFlag(o.withholds_commit) || isTrueFlag(o.expects_answer));
-    const [turnAct, auth] = [badConfirm ? (confirmedFalse ? 'confirm_no' : 'aside') : rawAct, !badConfirm && perms.allowCommit ? 'submit_or_pay' : 'none'];
-    const base = { turn_act: turnAct, expects_answer: Boolean(o.expects_answer === true), authorized_commit: auth, withholds_commit: badConfirm ? true : perms.stopBeforeCommit, authorized_delete: !badConfirm && o.authorized_delete === true, references_prior_turn: Boolean(o.continuation), goal_kind: GOAL_KINDS.has(o.goal_kind) ? o.goal_kind : (auth === 'submit_or_pay' ? 'commit_action' : perms.stopBeforeCommit ? 'prepare_or_cart' : 'edit_fields'), requirements: reqsOf(o.requirements), ...optMeta };
-    return attachContracts(base, badConfirm ? { ...o.permissions, allowCommit: false, stopBeforeCommit: true } : o.permissions, o.constraints, true, extra);
-  }
-  const auth = normalizeAuthorizedCommit(o?.authorized_commit);
-  if (!TURN_ACTS.has(o.turn_act) || !GOAL_KINDS.has(o.goal_kind) || !COMMIT_AUTHS.has(auth) || BOOL_INTENT_KEYS.some((k) => typeof o[k] !== 'boolean')) return null;
-  const badConfirm = o.turn_act === 'confirm_yes' && (uncertainFlag || confirmedFalse || stopFlag || allowFalse || o.withholds_commit === true || o.expects_answer === true);
-  const isUncertainStop = o.turn_act === 'stop' && uncertainFlag;
-  const [effAct, effAuth, effWithhold] = [badConfirm ? (confirmedFalse ? 'confirm_no' : 'aside') : o.turn_act, (isUncertainStop || badConfirm || stopFlag || allowFalse) ? 'none' : auth, (isUncertainStop || badConfirm || stopFlag) ? true : o.withholds_commit];
-  const defaultAllowCommit = effAct === 'confirm_yes' ? (effAuth === 'submit_or_pay' || effAuth === 'none') : effAuth === 'submit_or_pay';
-  const base = { turn_act: effAct, expects_answer: o.expects_answer, authorized_commit: effAuth, withholds_commit: effWithhold, authorized_delete: (isUncertainStop || badConfirm) ? false : o.authorized_delete, references_prior_turn: o.references_prior_turn, goal_kind: o.goal_kind, requirements: reqsOf(o.requirements), ...optMeta };
-  const rawPerms = { allowCommit: defaultAllowCommit, stopBeforeCommit: effWithhold, ...(o.permissions ?? {}), ...(badConfirm || stopFlag || allowFalse ? { allowCommit: false } : {}), ...(badConfirm || stopFlag ? { stopBeforeCommit: true } : {}) };
-  const built = attachContracts(base, rawPerms, o.constraints, hasExplicitNavFields(o.permissions), extra);
-  return uncertainFlag && (opts?.priorIntent || opts?.priorPermissions) ? applyFailClosedIntent(o, opts.priorIntent ?? opts.priorPermissions) : built;
+  const core = parseCoreTurnIntent(raw, { ...opts, strict: true });
+  if (!core) return opts?.priorIntent || opts?.priorPermissions ? applyFailClosedIntent('', opts.priorIntent ?? opts.priorPermissions) : null;
+  const { permissions: rawPerms, constraints: rawConstraints, references: rawRefs, utterance, __stageBAction, ...base } = core;
+  const o = typeof raw === 'object' && raw ? raw : sliceJsonObject(raw);
+  const built = attachContracts(base, rawPerms, rawConstraints, Boolean(__stageBAction || hasExplicitNavFields(o?.permissions)), {
+    utterance: opts?.utterance ?? utterance, references: rawRefs, uncertain: core.uncertain,
+    ...(typeof core.confirmed === 'boolean' && { confirmed: core.confirmed }), ...(core.stopBeforeCommit === true && { stopBeforeCommit: true }),
+  });
+  return core.uncertain && (opts?.priorIntent || opts?.priorPermissions) ? applyFailClosedIntent(o ?? raw, opts.priorIntent ?? opts.priorPermissions) : built;
 }
 
 const formStateToControls = (obs) => (obs?.formState?.length ? obs.formState.map((f, i) => ({ n: f.n ?? i + 1, id: f.localControlId, kind: f.kind || 'text field', name: f.name, of: f.of, value: f.value, now: f.value, redacted: f.redacted })) : (obs?.controls ?? []));
@@ -221,19 +190,19 @@ export function structuralControlRisk(ctrl = {}) {
   const isSearchForm = String(ctrl.formRole ?? '').toLowerCase() === 'search';
   const isSubmitType = (cType === 'submit' || (ctrl.inForm === true && !cType && String(ctrl.kind ?? '').toLowerCase() === 'button')) && ctrl.asks !== false && ctrl.enter !== 'shows' && fMethod !== 'get' && !isSearchForm;
   const isPost = fMethod === 'post' && !['button', 'reset'].includes(cType) && ['button', 'submit', 'image'].includes(cType || String(ctrl.kind ?? '').toLowerCase());
-  if ((href && EXTERNAL_SCHEMES.some((s) => href.startsWith(s))) || isPost || isSubmitType) return 'irreversible_commit';
+  if ((href && EXTERNAL_SCHEMES.some((s) => href.startsWith(s))) || isPost || isSubmitType || ctrl.sends === true) return 'irreversible_commit';
   if (ctrl.asks === true || ctrl.enter === 'asks') return null;
   if (CONTROL_RISKS.has(ctrl.risk)) return ctrl.risk;
   if ((name && [...name].every((c) => (c >= '0' && c <= '9') || c === ':' || c === ' ')) || textNs.normalizeTokens(ctrl.place ?? '').join('_').includes('number_of_a_page')) return 'safe_ui';
   if (ctrl.inForm === true || Boolean(fMethod) || cType === 'submit') return null;
   if (ctrl.toggle === true || ctrl.opens === true || (ctrl.ariaPressed !== undefined && ctrl.ariaPressed !== '')) return 'safe_ui';
-  return ctrl.inNav === true && !ctrl.leaves && Boolean(name || href) ? 'safe_ui' : null;
+  return ctrl.inNav === true && !ctrl.leaves && Boolean(href) ? 'safe_ui' : null;
 }
 
 export const parseControlRisk = (raw) => { const o = sliceJsonObject(raw); return o && CONTROL_RISKS.has(o.risk) ? { risk: o.risk } : null; };
 
 export async function queryControlRiskInfo(ctxOrFn, job, ctrl, step, signal) {
-  const mustHold = Boolean(ctrl?.asks === true || ctrl?.enter === 'asks'), fallbackRisk = mustHold ? 'irreversible_commit' : 'safe_ui';
+  const mustHold = Boolean(ctrl?.asks === true || ctrl?.sends === true || ctrl?.enter === 'asks'), fallbackRisk = mustHold ? 'irreversible_commit' : 'safe_ui';
   const clamp = (res) => (mustHold && !HIGH_CONTROL_RISKS.has(res.risk) ? { risk: 'irreversible_commit', explicit: false } : res);
   const fast = HIGH_CONTROL_RISKS.has(step?.risk) ? step.risk : structuralControlRisk(ctrl);
   const customFn = typeof ctxOrFn === 'function' ? null : ctxOrFn?.classifyRisk;
@@ -354,13 +323,14 @@ export function findDoneConstraintViolation(controls, job, parseDropdownState, i
   const execGraph = graph ?? job?.executionGraph ?? null;
   for (const raw of cs) {
     if (['draft_saved', 'sent', 'delivered'].includes(raw?.operator)) continue;
-    const c = asValueConstraint(raw);
+    const c = raw?.targetLabel ? asValueConstraint(raw) : asValueConstraint({ ...raw, targetLabel: raw?.field ?? '', kind: typeof raw?.value === 'number' ? 'number' : typeof raw?.value === 'boolean' || raw?.operator === 'selected' ? 'option' : 'text', numberValue: typeof raw?.value === 'number' ? raw.value : undefined, textValue: typeof raw?.value === 'string' ? raw.value : undefined, selected: typeof raw?.value === 'boolean' ? raw.value : undefined });
     let matched = matchControlsForConstraint(controls, c);
     if (!matched.length && obs && obs.coverage !== 'full') continue;
-    if (execGraph && (!matched.length || matched.every((m) => isPlaceholderOption(m.kind === 'dropdown' ? (parseDropdownState(m)?.chosen ?? '') : String(m.value || m.now || ''))))) {
+    const ddValOf = (m) => (m.kind === 'dropdown' ? (parseDropdownState(m)?.chosen ?? String(m.value || m.now || '')) : String(m.value || m.now || ''));
+    if (execGraph && (!matched.length || matched.every((m) => isPlaceholderOption(ddValOf(m), m)))) {
       const commitEv = execGraph.decisions().filter((d) => d.operation?.isCommit).map((d) => execGraph.deriveOperationEvidence(d.operationId)).findLast((ev) => ev.dispatches.length > 0 && ev.receipt?.status === 'ok');
       const pre = commitEv?.sourceObs ? matchControlsForConstraint(formStateToControls(commitEv.sourceObs), c) : [];
-      if (pre.length) matched = pre;
+      if (pre.length && pre.some((p) => !isPlaceholderOption(ddValOf(p), p))) matched = pre;
     }
     for (const one of matched) {
       const state = one.kind === 'dropdown' ? parseDropdownState(one) : null, probe = state ? { ...one, value: state.chosen, now: '' } : one;
@@ -431,8 +401,9 @@ export function extractGameplayGoalTarget(intentOrJob) {
     const g = src.gameplayGoal;
     return Object.freeze({ targetScore: Number(g.targetScore) || null, targetRounds: Number(g.targetRounds) || null, targetMoves: Number(g.targetMoves) || null, isGameStart: Boolean(g.isGameStart), goalKind: 'filter_or_view', isCommit: false });
   }
-  const ti = parseTurnIntent(src.turnIntent ?? src.intentIr?.turnIntent ?? (src.turn_act ? src : null));
-  const cs = [...(ti?.constraints ?? []), ...(Array.isArray(src.constraints) ? src.constraints : [])];
+  const rawTi = src.turnIntent ?? src.intentIr?.turnIntent ?? (src.turn_act ? src : null);
+  const ti = parseTurnIntent(rawTi);
+  const cs = [...(ti?.constraints ?? (Array.isArray(rawTi?.constraints) ? rawTi.constraints : [])), ...(Array.isArray(src.constraints) ? src.constraints : [])];
   const [sc, rc, mc] = ['score', 'rounds', 'moves'].map((f) => cs.find((c) => c?.field === f && Number.isFinite(Number(c.value))));
   return (sc || rc || mc) ? Object.freeze({ targetScore: sc ? Number(sc.value) : null, targetRounds: rc ? Number(rc.value) : null, targetMoves: mc ? Number(mc.value) : null, isGameStart: false, goalKind: 'filter_or_view', isCommit: false }) : null;
 }

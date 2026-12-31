@@ -87,14 +87,14 @@ export async function drawFacts(ctx, job, drawing, signal) {
   if (!known) {
     if (job.drawn.length >= MOST_DRAWINGS) return [];
     const ask = (question, maxTokens) => ctx.put({ silent: true, before: [picture(url), text(question)], maxTokens, patience: DRAWING_TIMEOUT_MS }, signal);
-    const isPlaces = isAboutPlace(line);
+    const isPlaces = isAboutPlace(job);
     const found = things(ctx, job, drawing, ask, signal).catch(() => NO_THINGS);
     const isWorthIt = isPlaces || (await found).things.length > 0;
     const [written, named, listed] = await Promise.all([isWorthIt && !signal.aborted ? ask(WRITTEN, MOST_IN_DRAWING) : '', isPlaces ? ask(NAMED, MOST_IN_DRAWING) : '', found]);
     if (signal.aborted) return [];
     const isBoard = Boolean(buildBoard({ ...listed, texts: thingsIn(written), called }));
     // Where the person is stands there as a label or a colour. Asked plainly first, since a place always comes when one is asked for.
-    const isThere = !isBoard && isPlaces && saysWhereIAm(line) ? await ask(locating(HERE), MOST_TOKENS) : '';
+    const isThere = !isBoard && isPlaces && saysWhereIAm(job) ? await ask(locating(HERE), MOST_TOKENS) : '';
     const here = isThere && !isNowhere(isThere) && !signal.aborted ? spotIn(await ask(locating(HERE, true), MOST_TOKENS)) : null;
     if (signal.aborted) return [];
     known = { url, look, first: look, ...(isBoard ? listed : NO_THINGS), texts: thingsIn(written), map: mapOf(written, named, here) };
@@ -107,6 +107,6 @@ export async function drawFacts(ctx, job, drawing, signal) {
     job.board = { board: buildBoard({ ...known, things: now, called, cut: drawing.cut }), drawing, controls: ctx.screen.controls };
     return [];
   }
-  return isAboutPlace(line) ? drawingFacts({ map: known.map, called }, line) : [];
+  return isAboutPlace(job) ? drawingFacts({ map: known.map, called }, job) : [];
 }
 export { bindAgentPlanSource, bindStepPlanSource } from './plan_source.mjs';

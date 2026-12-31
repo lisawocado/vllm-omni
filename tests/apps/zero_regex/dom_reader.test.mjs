@@ -716,11 +716,12 @@ test('Structural sensitive-field, search-form, URL-route, and aria-controls disc
   postForm.append(ccInput, postBtn);
 
   const safeLink = dom.el('a', { href: '/docs/overview', text: 'Documentation' }, { left: 20, top: 180, width: 140, height: 26 });
-  const logoutLink = dom.el('a', { href: '/account/sign-out?redirect=/', text: 'Continue' }, { left: 180, top: 180, width: 120, height: 26 });
+  const logoutLink = dom.el('a', { href: 'https://auth.example.org/account/sign-out', text: 'Continue' }, { left: 180, top: 180, width: 120, height: 26 });
+  const mailtoLink = dom.el('a', { href: 'mailto:billing@example.org', text: 'Email billing' }, { left: 180, top: 215, width: 120, height: 26 });
   const drawerPanel = dom.el('div', { id: 'nav-drawer' }, { left: 0, top: 0, width: 0, height: 0 }, { display: 'none' });
   const drawerToggle = dom.el('button', { 'aria-controls': 'nav-drawer', text: '☰' }, { left: 360, top: 20, width: 44, height: 32 });
 
-  dom.document.body.append(searchForm, postForm, safeLink, logoutLink, drawerPanel, drawerToggle);
+  dom.document.body.append(searchForm, postForm, safeLink, logoutLink, mailtoLink, drawerPanel, drawerToggle);
 
   const { controls } = dom.vlive.look(['letters', 'structuredIO']);
   const pageCtrl = controls[0];
@@ -732,7 +733,8 @@ test('Structural sensitive-field, search-form, URL-route, and aria-controls disc
   assert.equal(controls.find((c) => c.name === 'Card')?.isPersonal, true);
   assert.equal(controls.find((c) => c.name === 'Valider')?.asks, true);
   assert.equal(controls.find((c) => c.name === 'Documentation')?.asks, false);
-  assert.equal(controls.find((c) => c.name === 'Continue')?.asks, true);
+  assert.equal(controls.find((c) => c.name === 'Continue')?.leaves, true);
+  assert.equal(controls.find((c) => c.name === 'Email billing')?.asks, true);
   assert.equal(controls.find((c) => c.name === '☰')?.asks, false);
 });
 
@@ -1083,15 +1085,15 @@ test('facts visibility (!out), ISO YYYY-MM-DD dates, and done_check stopwords, u
   const rating = add('select', { 'aria-label': 'Rating' });
   rating.append(dom.el('option', { text: 'Any', selected: true }), dom.el('option', { text: '4.5+' }));
   add('input', { type: 'date', 'aria-label': 'Arrival', value: '2026-07-08' });
-  add('input', { type: 'text', 'aria-label': 'To', value: 'Ben' });
+  add('input', { type: 'email', 'aria-label': 'To:', value: 'Ben' });
   add('div', { role: 'option', text: 'Green', 'aria-selected': 'true' });
   add('input', { type: 'number', 'aria-label': 'Max price', value: '60.5' });
 
   const controls = dom.vlive.look(['letters']).controls;
   assert.equal(wholePage(controls).length, 9, 'out === "" controls from page_reader.js must all be visible in wholePage');
-  assert.deepEqual(addressOf({ controls, past: [], press: 'Send' }), { name: 'To', whom: 'Ben' });
+  assert.deepEqual(addressOf({ controls, past: [], press: 'Send' }), { name: 'To:', whom: 'Ben' });
   assert.equal(
-    wrongMail({ job: 'Forward the email from Ben to Ann.', controls, past: [], press: 'Send', entries: new Set() }).length,
+    wrongMail({ job: 'Forward the email from Ben to Ann.', controls, past: [], press: 'Send', entries: new Set(['Ben Hi']) }).length,
     1,
     'self-forward warning restored when out === ""',
   );
@@ -1104,9 +1106,12 @@ test('facts visibility (!out), ISO YYYY-MM-DD dates, and done_check stopwords, u
     [false],
   );
 
-  // Short stopword exclusion ("Maximum price 60" binds to Max price #8, never "To" #6) & number-before-unit ("4.5 stars")
-  assert.equal(missingRequestedValues('Maximum price 60', controls)?.key, 'val:8:60');
-  assert.equal(missingRequestedValues('4.5 stars', [controls.find((c) => c.name === 'Rating')])?.key, 'val:4:4.5');
+  // Short stopword exclusion ("To Max price 60" binds to Max price #8, never "To" #6) & structured Rating constraint ("4.5+")
+  assert.equal(missingRequestedValues('To Max price 60', controls)?.key, 'val:8:60');
+  assert.equal(
+    missingRequestedValues('', [controls.find((c) => c.name === 'Rating')], [{ operator: 'eq', field: 'Rating', value: 4.5, negated: false }])?.key,
+    'val:4:4.5',
+  );
 
   // Negative checkbox mismatch warning
   const giftCtrl = controls.find((c) => c.name === 'Gift wrap');
@@ -1114,13 +1119,13 @@ test('facts visibility (!out), ISO YYYY-MM-DD dates, and done_check stopwords, u
   assert.equal(missingRequestedValues('', [giftCtrl], [uncheckGift])?.key, 'opt:1:gift wrap');
 
   // Exact eq vs contains on structured constraints
-  const toCtrl = controls.find((c) => c.name === 'To');
+  const toCtrl = controls.find((c) => c.name === 'To:');
   assert.equal(
-    missingRequestedValues('', [{ ...toCtrl, value: 'Ann Marie', now: 'Ann Marie' }], [{ operator: 'eq', field: 'To', value: 'Ann', negated: false }])?.key,
+    missingRequestedValues('', [{ ...toCtrl, value: 'Ann Marie', now: 'Ann Marie' }], [{ operator: 'eq', field: 'To:', value: 'Ann', negated: false }])?.key,
     'val:6:Ann',
   );
   assert.equal(
-    missingRequestedValues('', [{ ...toCtrl, value: 'Ana+test@example.org', now: 'Ana+test@example.org' }], [{ operator: 'eq', field: 'To', value: 'Ana.test@example.org', negated: false }])?.key,
+    missingRequestedValues('', [{ ...toCtrl, value: 'Ana+test@example.org', now: 'Ana+test@example.org' }], [{ operator: 'eq', field: 'To:', value: 'Ana.test@example.org', negated: false }])?.key,
     'val:6:Ana.test@example.org',
   );
 

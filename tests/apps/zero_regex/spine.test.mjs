@@ -174,9 +174,9 @@ test('Intl.Segmenter text primitives handle multilingual tokens, diacritics, sen
   assert.equal(goesOn('Enter Ann and', 'Enter Ann and stop by at noon.'), true);
   assert.equal(goesOn('Write that on Friday', 'Write that on Friday I will stop by.'), true);
   assert.equal(goesOn('Press the button.', 'Press the button. Stop.'), false);
-  assert.equal(goesOn('Enter Ann', 'Enter Ann and press Submit, stop.'), false);
+  assert.equal(goesOn('Enter Ann', 'Enter Ann and press Submit, stop.', { turn_act: 'stop' }), false);
   for (const tail of ['stop.', 'hang on.', 'forget it.', '停', 'para', 'arrête', 'stopp', '止めて', '멈춰']) {
-    assert.equal(goesOn('Enter Ann and press Submit', `Enter Ann and press Submit, ${tail}`), false, `expected comma-stop false for ${tail}`);
+    assert.equal(goesOn('Enter Ann and press Submit', `Enter Ann and press Submit, ${tail}`, { turn_act: 'stop' }), false, `expected structured stop false for ${tail}`);
   }
   for (const [first, signOff] of [
     ['Enter Ann.', 'That is all.'],
@@ -189,7 +189,7 @@ test('Intl.Segmenter text primitives handle multilingual tokens, diacritics, sen
     ['送信して。', '以上です。'],
     ['입력해 주세요.', '감사합니다.'],
   ]) {
-    assert.equal(goesOn(first, `${first} ${signOff}`.replace('。 ', '。')), true, `expected 2-arg sign-off true for ${signOff}`);
+    assert.equal(goesOn(first, `${first} ${signOff}`.replace('。 ', '。'), { turn_act: 'aside' }), true, `expected structured aside true for ${signOff}`);
   }
   assert.equal(goesOn('Press the button, please.', "Press the button, please. That's all right."), false);
   assert.equal(goesOn('Press the button, please.', 'Press the button, please. Hang on. Thank you.'), false);

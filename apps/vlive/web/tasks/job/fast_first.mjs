@@ -189,7 +189,7 @@ export async function ffPairAndFind(ctx, job, signal, deps) {
   const shouldFind = (job.typed || job.written) && (job.past.length ? job.isAway || isAllSeen(job) : true);
   if (!shouldFind) return false;
   const { controls } = ctx.screen;
-  const pairQ = pairing(job.written, controls);
+  const pairQ = pairing(job, controls);
   const skipWhere = ffShouldSkipStep1Where(ctx, job, controls);
   const whereQ = skipWhere ? '' : whereDone(ctx.inWriting(job), controls);
   if (skipWhere) {

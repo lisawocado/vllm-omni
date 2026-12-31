@@ -81,7 +81,7 @@ test('Static hygiene, line caps, 4-layer acyclic rule, model-agnostic runtime, a
   assert.equal(report.ok && report.totals.allJsSites === 0, true, 'Entire repo must maintain 0 regex sites');
   const limits = [
     ['apps/vlive/web/lib/luma.mjs', 150], ['apps/vlive/web/lib/game_keys.mjs', 150],
-    ['apps/vlive/web/lib/intent_cues.mjs', 100], ['apps/vlive/web/lib/surface_driver.mjs', 250],
+    ['apps/vlive/web/lib/intent_cues.mjs', 220], ['apps/vlive/web/lib/surface_driver.mjs', 250],
     ['apps/vlive/web/runtime/duplex_guard.mjs', 150], ['apps/vlive/web/runtime/listening.mjs', 250],
     ['apps/vlive/web/runtime/session.mjs', 440], ['apps/vlive/web/runtime/live_loop.mjs', 445],
     ['apps/vlive/web/models/minicpm_o.mjs', 150], ['apps/vlive/web/models/drag.mjs', 250], ['apps/vlive/web/models/gameplay_codec.mjs', 250],

@@ -75,7 +75,7 @@ test('probing distinguishes stationary boards, idle motion, overrides and a rest
   assert.equal(tracker.overrideTempo('turn_based'), 'turn_based');
   assert.equal(tracker.overrideTempo('auto'), 'real_time');
   assert.equal(await tracker.probeTempo(), 'real_time');
-  tracker.resolveStepOutcome({ do: 'click', label: 'New Game' }, { result: 'clicked' }, a, b);
+  tracker.resolveStepOutcome({ do: 'click', sessionReset: true }, { result: 'clicked', changed: true }, a, b);
   assert.equal(await tracker.probeTempo(), 'turn_based');
   assert.deepEqual(sleeps, [180, 180, 180, 180]);
   assert.equal(await make().probeTempo(), 'turn_based');
@@ -170,7 +170,7 @@ test('canvas changes upgrade a no-change receipt and preserve preexisting state 
     code: 'OK', changed: true, stateDelta: { value: 7, domMutated: false, visualMutated: true, visualDigest: digest },
   });
   assert.equal(tracker.recordObservation({ sample: b }).gameState.lastVisualChanged, true);
-  for (const receipt of [{ ...raw, receiptStatus: 'refused' }, { result: 'nothing was done: held' }, { result: 'moved' }]) {
+  for (const receipt of [{ ...raw, receiptStatus: 'refused' }, { result: 'nothing was done: held', receiptStatus: 'held' }, { result: 'moved', changed: true }]) {
     assert.equal(tracker.resolveStepOutcome(wall, receipt, a, b), receipt);
   }
   assert.equal(tracker.isMoveBlocked(wall).blocked, false);

@@ -293,10 +293,11 @@ export class Agent extends Listening {
     const shouldWarm = Boolean(isFirst && !agreedYes && fixes.universalIntent && !job.turnIntent && !job.schemaMockUnsupported && rawKey && rawKey.toLowerCase() !== 'the job');
     let [warmPromise, warmTimer] = [null, null];
     const startWarm = () => (warmPromise ??= Promise.resolve().then(() => (signal.aborted ? null : ensureTurnIntent(ctx, job, signal))).catch(() => null));
-    if (shouldWarm && !(this.isSplit || fixes.progressBudget)) warmTimer = setTimeout(() => { warmTimer = null; startWarm(); }, 0);
+    if (shouldWarm && ((fixes.relational && (this.#sessionHistory?.jobs?.()?.length ?? 0) > 0) || (fixes.map && controls?.some((c) => c?.kind === 'drawing')))) (await startWarm(), syncJobIntent(job));
+    else if (shouldWarm && !(this.isSplit || fixes.progressBudget)) warmTimer = setTimeout(() => { warmTimer = null; startWarm(); }, 0);
     const runNext = async () => { try { return await this.#next(job, signal, controls); } finally { if (warmTimer !== null) { clearTimeout(warmTimer); warmTimer = null; } } };
     const rawWish = agreedYes ? bindStepPlanSource(this.screen, job, { ...agreedYes.step }, agreedYes.source) : await told.planWithPrefetch(runNext, startWarm, job, fixes, Boolean(this.isSplit), isFirst);
-    if (warmPromise) await warmPromise;
+    if (warmPromise || (shouldWarm && rawWish?.do === 'done')) await startWarm();
     syncJobIntent(job);
     if (signal.aborted) return { aborted: true };
     if (rawWish === undefined) return { ends: formatNoAnswerEnding(job, NO_ANSWER) };
@@ -351,7 +352,7 @@ export class Agent extends Listening {
       if (reaskWords) return { ends: reaskWords };
       const [{ result, over }, safeSaid] = [outcome, auth.decision?.operation?.said || curSaid];
       job.acted ||= !effectiveHeld && ['click', 'type', 'key', 'hover'].includes(current.do);
-      if (!transportDropped) job.past.push({ said: safeSaid, result, held: Boolean(effectiveHeld), ...(!effectiveHeld && current.why && { why: current.why }), ...(!effectiveHeld && current.spot && { at: [current.x, current.y] }), ...(fixes.careful && from) });
+      if (!transportDropped) job.past.push({ said: safeSaid, result, held: Boolean(effectiveHeld), ...(outcome?.outcome && { outcome: outcome.outcome }), ...(!effectiveHeld && current.why && { why: current.why }), ...(!effectiveHeld && current.spot && { at: [current.x, current.y] }), ...(fixes.careful && from) });
       if (agreedYes && index === 0 && String(result ?? '').split(':')[0] !== 'nothing was done') {
         job.pressed.push(agreedYes.about);
         (job.pressedMeta ??= []).push({ about: agreedYes.about, status: receipt?.status ?? (result === NOT_KNOWN ? 'unknown' : 'ok') });

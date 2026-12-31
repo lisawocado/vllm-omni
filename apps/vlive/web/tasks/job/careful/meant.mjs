@@ -46,36 +46,41 @@ function nameOf(text) {
 
 const withoutMarks = (word) => plain(String(word ?? '').toUpperCase().toLowerCase()).replaceAll(' ', '');
 
-function isAlike(...both) {
-  const [word, other] = both.map(withoutMarks);
-  if (word === other || (word.length >= 4 && other.includes(word)) || (other.length >= 4 && word.includes(other))) return true;
-  let same = 0;
-  while (same < word.length && word[same] === other[same]) same += 1;
-  return word.length >= 4 && other.length >= 4 && same >= 3 && !hasUnicodeDigit(word + other) && (oneEditAlike(word, other) || editDistance(word, other) <= 1);
-}
+const isAlike = (a, b) => withoutMarks(a) === withoutMarks(b);
+const refMatchesName = (job, name) => {
+  const refs = Array.isArray(job?.turnIntent?.references) ? job.turnIntent.references : (Array.isArray(job?.references) ? job.references : []);
+  const target = withoutMarks(name);
+  return Boolean(target) && refs.some((r) => withoutMarks(r?.anchorLabel ?? r?.hint ?? '') === target);
+};
 
 function shared(text, name) {
-  if (hasUnspacedCjkScript(name)) { const signs = [...name].filter(isWordGrapheme); return signs.slice(1).filter((sign, index) => String(text).includes(signs[index] + sign)).length; }
-  const [said, textHasCjk] = [wordsOf(text), hasUnspacedCjkScript(text)];
-  return wordsOf(name).filter((w) => isContentWord(w) && (said.some((o) => isAlike(w, o)) || (textHasCjk && lower(text).includes(w)))).length;
+  if (typeof text === 'object' && refMatchesName(text, name)) return Math.max(1, wordsOf(name).length);
+  const s = jobTextOf(text);
+  if (hasUnspacedCjkScript(name)) { const signs = [...name].filter(isWordGrapheme); return signs.slice(1).filter((sign, index) => s.includes(signs[index] + sign)).length; }
+  const [said, textHasCjk] = [wordsOf(s), hasUnspacedCjkScript(s)];
+  return wordsOf(name).filter((w) => isContentWord(w) && (said.some((o) => isAlike(w, o)) || (textHasCjk && lower(s).includes(w)))).length;
 }
 
 export function speaksOf(text, name) {
+  if (typeof text === 'object' && refMatchesName(text, name)) return true;
+  const s = jobTextOf(text);
   if (hasUnspacedCjkScript(name)) {
     const signs = [...name].filter(isWordGrapheme);
-    if (signs.length < 2) return String(text).includes(name);
+    if (signs.length < 2) return s.includes(name);
     const pairs = signs.slice(1).map((sign, index) => signs[index] + sign);
-    return pairs.filter((pair) => String(text).includes(pair)).length >= pairs.length / 2;
+    return pairs.filter((pair) => s.includes(pair)).length >= pairs.length / 2;
   }
-  const [words, said, textHasCjk] = [wordsOf(name).filter(isContentWord), wordsOf(text), hasUnspacedCjkScript(text)];
-  const found = words.filter((w) => said.some((o) => isAlike(w, o)) || (textHasCjk && lower(text).includes(w)));
+  const [words, said, textHasCjk] = [wordsOf(name).filter(isContentWord), wordsOf(s), hasUnspacedCjkScript(s)];
+  const found = words.filter((w) => said.some((o) => isAlike(w, o)) || (textHasCjk && lower(s).includes(w)));
   return !words.length || found.length >= Math.min(2, words.length / 2);
 }
 
 export function almostIn(job, name) {
+  if (typeof job === 'object' && refMatchesName(job, name)) return '';
+  const jobStr = jobTextOf(job);
   if (hasUnspacedCjkScript(name)) {
-    const [signs, said] = [[...name], [...String(job)]];
-    if (signs.length < 4 || String(job).includes(name)) return '';
+    const [signs, said] = [[...name], [...jobStr]];
+    if (signs.length < 4 || jobStr.includes(name)) return '';
     for (let from = 0; from + signs.length <= said.length; from += 1) {
       const there = said.slice(from, from + signs.length);
       const other = signs.flatMap((sign, index) => (sign === there[index] ? [] : [index]));
@@ -83,14 +88,15 @@ export function almostIn(job, name) {
     }
     return '';
   }
-  const [words, said] = [wordsOf(name), wordsOf(job)];
+  const [words, said] = [wordsOf(name), wordsOf(jobStr)];
   if (words.length < 2 || words.length > 7) return '';
   const windows = Array.from({ length: Math.max(0, said.length - words.length + 1) }, (_, from) => said.slice(from, from + words.length));
   const differing = (there) => there.flatMap((word, index) => (isAlike(word, words[index]) ? [] : [index]));
   if (windows.some((there) => !differing(there).length)) return '';
   const found = windows.find((there) => {
     const other = differing(there);
-    return other.length === 1 && words.some((w, idx) => !other.includes(idx) && isContentWord(w)) && isContentWord(there[other[0]]);
+    const rep = other.length === 1 ? there[other[0]] : '';
+    return Boolean(rep) && !isAsciiDigits(rep) && (rep.length >= 4 || !detectWritingScripts(rep).has('Latin')) && words.some((w, idx) => !other.includes(idx) && isContentWord(w));
   });
   return found?.join(' ') ?? '';
 }
@@ -261,9 +267,11 @@ function parseClickedSaid(said = '') {
 function inSight(result) {
   const out = [];
   for (const seg of String(result ?? '').split(';')) {
-    const col = seg.indexOf(':');
-    if (col <= 0 || normalizeTokens(seg.slice(0, col)).slice(-3).join('_') !== 'in_sight_now') continue;
-    const slice = seg.slice(col + 1);
+    let slice = '';
+    for (let col = seg.indexOf(':'); col > 0; col = seg.indexOf(':', col + 1)) {
+      if (normalizeTokens(seg.slice(0, col)).slice(-3).join('_') === 'in_sight_now') { slice = seg.slice(col + 1); break; }
+    }
+    if (!slice) continue;
     for (let i = slice.indexOf('"'); i !== -1; ) {
       const end = slice.indexOf('"', i + 1);
       if (end === -1) break;
@@ -282,8 +290,8 @@ const cameIn = (result, name) => inSight(result).includes(name) || isRenamed(res
 
 export function cameInstead(step, controls, past, job = '') {
   const target = controls.find(({ n }) => n && n === step.on);
-  const [jobText, ti] = [jobTextOf(job), jobIntentOf(job)];
-  if (step.do !== 'click' || !target?.name || ti?.authorized_delete || TAKES_BACK.test(jobText) || wantsTwice(jobText)) return undefined;
+  const [, ti] = [jobTextOf(job), jobIntentOf(job)];
+  if (step.do !== 'click' || !target?.name || ti?.authorized_delete || wantsTwice(job)) return undefined;
   const owner = nameOf(ownerOf(target));
   const last = past.findLast(({ said, result, held, from }) => {
     const [, name, of] = parseClickedSaid(said) ?? [];
@@ -295,7 +303,7 @@ export function cameInstead(step, controls, past, job = '') {
   const isLeft = (one) => one.n && one.name === before && (owner ? nameOf(ownerOf(one)) === owner : last.from && Math.hypot(one.x - last.from[0], one.y - last.from[1]) < 120);
   if (!isRenamed(last.result, target.name) && controls.some(isLeft)) return undefined;
   const [old, now] = [wordsOf(before), wordsOf(target.name)];
-  const isTurned = TAKES_BACK.test(target.name) && !TAKES_BACK.test(before);
+  const isTurned = TAKES_BACK.test(target);
   const isForm = old.length && old.length === now.length && old.every((w, i) => w === now[i] || (w.length > 3 && now[i].startsWith(w.slice(0, -1))));
   const other = old.findIndex((word, index) => word !== now[index]);
   const isPair = old.length >= 3 && old.length === now.length && other > 0 && !hasUnicodeDigit(old[other] + now[other]) && old.every((w, i) => i === other || w === now[i]);
@@ -307,8 +315,8 @@ export function cameInstead(step, controls, past, job = '') {
 const isLeadOnLabel = (label = '') => { const s = String(label).trim(); return Boolean(s) && LEAD_ON_SIGNS.some((sign) => s === sign || s.startsWith(sign) || s.endsWith(sign)); };
 const isWorkedGlyph = (words = '') => WORKED_GLYPHS.some((m) => String(words).includes(m));
 
-function workedAlreadyFromGraph(step, graph, jobText) {
-  if (wantsTwice(jobText) || (typeof step === 'object' && step?.do !== 'click')) return undefined;
+function workedAlreadyFromGraph(step, graph, job) {
+  if (wantsTwice(job) || (typeof step === 'object' && step?.do !== 'click')) return undefined;
   const obs = graph.latestObservation?.() ?? null;
   let [targetKey, stepCtrl] = [typeof step === 'object' ? (step.targetKey || step.targetSpec?.targetKey || '') : '', null];
   if (!targetKey && typeof step === 'object' && step?.on !== undefined && obs) {
@@ -326,10 +334,10 @@ function workedAlreadyFromGraph(step, graph, jobText) {
 }
 
 export function workedAlready(said, past, job = '') {
-  const [jobText, graph] = [jobTextOf(job), pickExecGraph(past, job)];
-  if (graph && (typeof said === 'object' || !Array.isArray(past))) return workedAlreadyFromGraph(said, graph, jobText);
+  const graph = pickExecGraph(past, job);
+  if (graph && (typeof said === 'object' || !Array.isArray(past))) return workedAlreadyFromGraph(said, graph, job);
   const last = Array.isArray(past) ? past.findLast(({ held }) => !held) : null;
-  if (!last || typeof said !== 'string' || !hasClickPrefix(said) || placeOf(last.said) !== placeOf(said) || wantsTwice(jobText)) return undefined;
+  if (!last || typeof said !== 'string' || !hasClickPrefix(said) || placeOf(last.said) !== placeOf(said) || wantsTwice(job)) return undefined;
   const out = last.outcome ? asOutcomeIR(last.outcome) : null;
   if (out && (!out.changed || out.code === 'REFUSED' || out.code === 'NO_CHANGE' || out.code === 'UNSUPPORTED' || Boolean(out.refusedReason))) return undefined;
   if (isLeadOnLabel(parseClickedSaid(said)?.[1] ?? '')) return undefined;
@@ -338,7 +346,7 @@ export function workedAlready(said, past, job = '') {
   return sign ? reply.workedAlready(sign) : undefined;
 }
 
-const isPlaceholderOption = (name) => !normalizeTokens(name).length;
+const isPlaceholderOption = (name, ctrl = null) => !normalizeTokens(name).length || Boolean(Array.isArray(ctrl?.options) && ctrl.options.length > 0 && String(ctrl.options[0] ?? '').trim() === String(name ?? '').trim());
 
 export function notChosen(controlsOrObs, job, past = []) {
   const obs = controlsOrObs?.recordType === 'observation' ? controlsOrObs : null;

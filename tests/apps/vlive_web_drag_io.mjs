@@ -1195,7 +1195,7 @@ test('non-text controls like checkbox#pin-review are never isPersonal, and CSS c
   };
 
   const pinCheckbox = makeEl('input', { id: 'pin-review', type: 'checkbox', 'aria-label': 'Flag selected month for review' }, { left: 40, top: 40, width: 22, height: 22 });
-  const pinText = makeEl('input', { id: 'card-pin', type: 'text', 'aria-label': 'Card PIN' }, { left: 40, top: 80, width: 120, height: 28 });
+  const pinText = makeEl('input', { id: 'card-pin', type: 'text', autocomplete: 'one-time-code', 'aria-label': 'Card PIN' }, { left: 40, top: 80, width: 120, height: 28 });
   const slotBtn = makeEl('div', { id: 'slot-cell', role: 'button', class: 'cell', 'aria-label': 'Tue 10:00' }, { left: 40, top: 130, width: 92, height: 92 });
   slotBtn.addEventListener('click', () => {
     pseudoCheck = !pseudoCheck;

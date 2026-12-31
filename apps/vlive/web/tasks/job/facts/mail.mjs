@@ -93,14 +93,17 @@ function typedPairIn(step) {
 
 function isRecipientField(c) {
   if (!isFieldKind(c?.kind)) return false;
-  if (c.kind === 'email field' || c.type === 'email' || c.autocomplete === 'email') return true;
-  return !c.of;
+  if (c.kind === 'email field' || c.type === 'email' || c.autocomplete === 'email' || c.isRecipient === true) return true;
+  if (c.kind !== 'text field' || c.of) return false;
+  const label = String(c.name ?? '').trim();
+  const val = String(c.value ?? c.now ?? '');
+  return label.endsWith(':') || val.includes('@');
 }
 
 export function addressOf({ controls, past = [], press }) {
   if (!String(press ?? '').trim()) return null;
   const fields = wholePage(controls).filter((c) => isFieldKind(c.kind));
-  const field = fields.find(isRecipientField) ?? fields[0];
+  const field = fields.find(isRecipientField);
   if (!field) return null;
   const typed = past.flatMap((step) => {
     const pair = typedPairIn(step);

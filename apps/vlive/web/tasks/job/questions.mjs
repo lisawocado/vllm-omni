@@ -4,6 +4,7 @@
 // Side questions asked between browser-job steps: similar-word pairing (`pairs`),
 // page location (`careful`), open parts (`careful`), and completion judgement (`careful`).
 import { ffBindFindDeps, ffPairAndFind, ffShouldAbortAfterBarrier, ffShouldConcise } from './fast_first.mjs';
+import { normalizeTokens } from '../../lib/text.mjs';
 import { whichParts } from '../../models/index.mjs';
 import { isEachDone, isMade, isMissing, isSecond, isUnmade, linkIn, openIn, partsIn, whereDone, whichIsTrue } from './careful/index.mjs';
 import { pairing, pairsIn } from './facts/pairs.mjs';
@@ -17,11 +18,14 @@ const text = (words) => ({ type: 'text', text: words });
 const picture = (url) => ({ type: 'image_url', image_url: { url } });
 
 // Whether all of the open page was looked through since the last other step, and where the job is done wasn't asked since then.
-const beforeScrolls = ({ past }) => past.findLastIndex(({ said }) => !said.startsWith('scroll '));
+const isScrollStep = (entry) => entry?.step?.do === 'scroll' || normalizeTokens(entry?.said ?? '')[0] === 'scroll';
+const isPageScroll = (entry) => (entry?.step ? entry.step.do === 'scroll' && !entry.step.on : normalizeTokens(entry?.said ?? '').slice(-3).join('_') === 'in_the_page');
+const hitScrollEnd = (entry) => entry?.outcome?.code === 'SCROLL_AT_BOUND' || entry?.driverReceipt?.code === 'SCROLL_AT_BOUND' || normalizeTokens(entry?.result ?? '').slice(-4).join('_') === 'the_end_is_reached';
+const beforeScrolls = ({ past }) => past.findLastIndex((entry) => !isScrollStep(entry));
 export const isAllSeen = (job) =>
   beforeScrolls(job) < job.past.length - 1 &&
-  String(job.past.at(-1)?.said ?? '').endsWith('in the page') &&
-  String(job.past.at(-1)?.result ?? '').includes('the end is reached') &&
+  isPageScroll(job.past.at(-1)) &&
+  hitScrollEnd(job.past.at(-1)) &&
   job.askedAfter !== beforeScrolls(job);
 
 ffBindFindDeps({ pairing, pairsIn, whereDone, linkIn, beforeScrolls, isAllSeen, MOST_TOKENS });
@@ -30,11 +34,11 @@ Object.assign(pairWords, { shouldSkip: ffShouldAbortAfterBarrier, isConcise: ffS
 export async function pairWords(ctx, job, signal) {
   if (pairWords.shouldSkip(job) || (await ffPairAndFind(ctx, job, signal, { pairing, pairsIn, whereDone, linkIn, beforeScrolls, isAllSeen, MOST_TOKENS }))) return;
   const { controls } = ctx.screen;
-  const question = pairing(job.written, controls);
+  const question = pairing(job, controls);
   if (!question) return;
   const answer = await ctx.put({ silent: true, before: [text(question)], maxTokens: MOST_TOKENS }, signal);
   if (signal.aborted) return;
-  job.pairs = pairsIn(answer, job.written, controls);
+  job.pairs = pairsIn(answer, job, controls);
   ctx.note('pairs', { pairs: job.pairs, text: answer });
 }
 

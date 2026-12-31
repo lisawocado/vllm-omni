@@ -3,6 +3,7 @@
 
 // Deterministic signed/target-aware council consensus (`rankCouncilPlans`), active-frame coordinate
 // & key validation (`planToJobStep`), and environment/task `supportedOps` intersection (zero RegExp).
+import { isConfirmedTurnIntent } from '../lib/intent_cues.mjs';
 import { createTargetSpec, validateCoordinateTransform, VERIFICATION_STATUS } from '../lib/records.mjs';
 import { bare, segmentWords } from '../lib/text.mjs';
 import {
@@ -28,23 +29,7 @@ export const isConfirmPhase = (ir, ctx) => Boolean(
   ctx?.parts?.turnPhase === 'confirm' || String(ctx?.parts?.form ?? '').includes('not_yes'),
 );
 
-export function isConfirmedIntentSafe(intent, rawReqScope = 'submit_or_pay') {
-  if (!intent || typeof intent !== 'object') return false;
-  const [ti, reqScope] = [intent.turnIntent && typeof intent.turnIntent === 'object' ? intent.turnIntent : null, rawReqScope || 'submit_or_pay'];
-  const checkConf = (o) => !o || !Object.hasOwn(o, 'confidence') || o.confidence === undefined || (typeof o.confidence === 'number' && Number.isFinite(o.confidence) && o.confidence >= 0.6);
-  if (!checkConf(intent) || !checkConf(ti)) return false;
-  for (const o of [intent, ti]) {
-    if (o && (isTruthyHold(o.uncertain) || isTruthyHold(o.withholds_commit) || isTruthyHold(o.withholdsCommit) || isTruthyHold(o.stopBeforeCommit) ||
-      isTruthyHold(o.permissions?.stopBeforeCommit) || isFalsyAllow(o.confirmed) || isFalsyAllow(o.allowCommit) || isFalsyAllow(o.permissions?.allowCommit))) return false;
-  }
-  if (ti || Object.hasOwn(intent, 'turn_act')) {
-    const src = ti ?? intent;
-    if (src.turn_act !== 'confirm_yes' || !VALID_COMMIT_SCOPES.has(src.authorized_commit) || typeof src.withholds_commit !== 'boolean' || typeof src.uncertain !== 'boolean') return false;
-  }
-  if ((ti?.authorized_commit ?? intent.authorized_commit) === 'cart_or_draft' && reqScope !== 'cart_or_draft') return false;
-  const act = intent.action || ti?.turn_act || '';
-  return act === 'agree_yes' || act === 'confirm_yes';
-}
+export const isConfirmedIntentSafe = isConfirmedTurnIntent;
 
 export function verifyRoleOutput(role, out) {
   if (role === 'speaker' && out && typeof out === 'object' && !out.irKind && ('text' in out || 'sound' in out)) {

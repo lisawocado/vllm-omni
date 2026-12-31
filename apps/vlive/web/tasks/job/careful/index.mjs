@@ -229,7 +229,7 @@ export function marksAt(past, step, said) {
   const isHere = (one) => (isThere(one, step) || one.said === said) && stepDidMutate(one);
   const run = did.slice(did.findLastIndex((one) => !isHere(one)) + 1);
   return {
-    isToggled: run.some((one, idx) => one.outcome?.reverted === true || (idx > 1 && one.result === run[idx - 2].result && one.result !== run[idx - 1].result)),
+    isToggled: run.some((one, idx) => one.outcome?.reverted === true || normalizeTokens(one.result ?? '').slice(-5).join('_') === 'looks_as_it_was_before' || (idx > 1 && one.result === run[idx - 2].result && one.result !== run[idx - 1].result)),
     isOn: run.length % 2 === 1,
   };
 }
@@ -281,7 +281,7 @@ const formatStateUndoWhy = (past, baseWhy) => {
 export function takesBack(past, step, said, job, target) {
   const last = past.findLast(({ held }) => !held);
   if (step?.do !== 'click' || !last || placeOf(last.said) !== placeOf(said) || wantsTwice(job)) return undefined;
-  if (step.spot) return isThere(last, step) && stepDidMutate(last) ? { isSure: false, why: reply.DRAWING_TAKEN_BACK } : undefined;
+  if (step.spot) return isThere(last, step) && normalizeTokens(last.result ?? '').slice(-4).join('_') === 'looks_different_there_now' ? { isSure: false, why: reply.DRAWING_TAKEN_BACK } : undefined;
   const parsedCell = parseCellClick(said);
   const [cell, stood, jobStr] = [parsedCell?.cell ?? '', parsedCell?.stood ?? '', typeof job === 'string' ? job : String(job?.text ?? job?.written ?? '')];
   const says = cell ? extractNowSays(last) : '';

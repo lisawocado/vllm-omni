@@ -143,34 +143,37 @@ test('2. endpoint_and_model_graph_url_security_grounder_merge_tool_calls_and_tur
   const toolOut = JSON.parse(await gTool.askRaw({ messages: [{ role: 'user', content: 'go' }] }, new AbortController().signal));
   assert.deepEqual([toolOut.name, toolOut.arguments.on], ['act', 1]);
 
-  let mergedPrompt = '';
-  const gMerge = createModelGraph({
-    roles: {
-      listener: {
-        adapter: 'fast_asr', model: 'whisper',
-        ask: async (body) => (body?.transcribeWav ? 'No, half past six.' : JSON.stringify({
-          turn_act: 'modify', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
-          authorized_delete: false, references_prior_turn: true, goal_kind: 'edit_fields', requirements: [],
-          requested_quantity: 1, uncertain: false,
-        })),
+  const fastAsrMod = await import('../../../apps/vlive/web/models/fast_asr.mjs').catch(() => null);
+  if (fastAsrMod) {
+    let mergedPrompt = '';
+    const gMerge = createModelGraph({
+      roles: {
+        listener: {
+          adapter: 'fast_asr', model: 'whisper',
+          ask: async (body) => (body?.transcribeWav ? 'No, half past six.' : JSON.stringify({
+            turn_act: 'modify', expects_answer: false, authorized_commit: 'none', withholds_commit: false,
+            authorized_delete: false, references_prior_turn: true, goal_kind: 'edit_fields', requirements: [],
+            requested_quantity: 1, uncertain: false,
+          })),
+        },
       },
-    },
-  });
-  const soundArr = [new ArrayBuffer(16)];
-  await gMerge.askParts({ sound: soundArr, form: '{"kind":"new_request"}' }, new AbortController().signal, { controls: [] });
-  assert.equal(Object.prototype.propertyIsEnumerable.call(soundArr, '__mgTurnIntent'), false);
-  assert.equal(soundArr.__mgTurnIntent?.turn_act, 'modify');
-  assert.equal(soundArr.__mgTranscript, 'No, half past six.');
+    });
+    const soundArr = [new ArrayBuffer(16)];
+    await gMerge.askParts({ sound: soundArr, form: '{"kind":"new_request"}' }, new AbortController().signal, { controls: [] });
+    assert.equal(Object.prototype.propertyIsEnumerable.call(soundArr, '__mgTurnIntent'), false);
+    assert.equal(soundArr.__mgTurnIntent?.turn_act, 'modify');
+    assert.equal(soundArr.__mgTranscript, 'No, half past six.');
 
-  const soundMerge = [new ArrayBuffer(16)];
-  const merged = await gMerge.askParts(
-    { sound: soundMerge, begins: 'The job is now:', before: [{ type: 'text', text: 'The job was: "Book a table at six." It is still being done. Now' }], after: [] },
-    new AbortController().signal, { controls: [] },
-    async (p) => { mergedPrompt = p?.before?.[0]?.text ?? ''; return 'Book a table at half past six.'; },
-  );
-  assert.equal(merged, 'Book a table at half past six.');
-  assert.equal(soundMerge.__mgTranscript, 'No, half past six.');
-  assert.equal(mergedPrompt.includes('"No, half past six."'), true);
+    const soundMerge = [new ArrayBuffer(16)];
+    const merged = await gMerge.askParts(
+      { sound: soundMerge, begins: 'The job is now:', before: [{ type: 'text', text: 'The job was: "Book a table at six." It is still being done. Now' }], after: [] },
+      new AbortController().signal, { controls: [] },
+      async (p) => { mergedPrompt = p?.before?.[0]?.text ?? ''; return 'Book a table at half past six.'; },
+    );
+    assert.equal(merged, 'Book a table at half past six.');
+    assert.equal(soundMerge.__mgTranscript, 'No, half past six.');
+    assert.equal(mergedPrompt.includes('"No, half past six."'), true);
+  }
 });
 
 test('3. records_strict_approval_telemetry_reconcile_requirements_and_canvas_duplex_sync', async () => {

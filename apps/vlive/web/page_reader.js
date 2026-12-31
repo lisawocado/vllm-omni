@@ -2797,7 +2797,7 @@ globalThis.vlive ??= (() => {
 
     const steady = is.filter(({ restless }) => !restless);
     const mine = on && steady.find((one) => old.get(one)?.id === on);
-    const hasCursor = (one) => Boolean(one?.isFocused);
+    const hasCursor = (one) => Boolean(one?.isFocused && hasFieldKind(one.kind));
     const mineDiff = mine && changeOf(mine, old.get(mine), 'it');
     const changedItems = steady.filter((one) => one !== mine && old.has(one)).map((one) => ({ one, text: changeOf(one, old.get(one), called(one)) })).filter(({ text }) => Boolean(text));
     const changed = changedItems.map(({ text }) => text);

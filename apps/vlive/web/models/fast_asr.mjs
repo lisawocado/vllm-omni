@@ -3,30 +3,19 @@
 
 // Fast `/v1/audio/transcriptions` (Whisper / Qwen3-ASR) listener adapter, chunk-safe RIFF/WAV encoder,
 // zero-regex vLLM `json_schema` `TURN_INTENT_SCHEMA` classifier, and typed 2-model escalation.
+import { normalizeAuthorizedCommit, parseTurnIntent as parseCanonicalTurnIntent, TURN_INTENT_SCHEMA } from '../lib/intent_cues.mjs';
 import { SAMPLE_RATE } from '../lib/protocol.mjs';
 import { inferLanguageFromScripts } from '../lib/text.mjs';
+
+export { normalizeAuthorizedCommit, TURN_INTENT_SCHEMA };
 
 const [WAV_HEADER_BYTES, RIFF_TAIL_OFFSET, FMT_CHUNK_BYTES, PCM_FORMAT_CODE, MONO_CHANNELS, PCM_BYTES_PER_SAMPLE, PCM_BITS_PER_SAMPLE] = [44, 36, 16, 1, 1, 2, 16];
 const [WAV_BASE64_CHUNK_BYTES, DEFAULT_STUCK_THRESHOLD, DEFAULT_MAX_ROUNDS, DEFAULT_MAX_CALLS, ESCALATION_PRIORITY, INTENT_MAX_TOKENS] = [8192, 2, 2, 14, 20, 200];
 const [CONF_STOP, CONF_AGREE, CONF_ASIDE, CONF_DEFAULT, CONF_DEFER] = [0.99, 0.98, 0.92, 0.9, 0.65];
 export const DEFAULT_ASR_MODEL = 'openai/whisper-large-v3-turbo';
 const [DEFAULT_PRIMARY_PLANNER, DEFAULT_SECONDARY_PLANNER] = ['http://127.0.0.1:8092/allenai/molmoweb2_9B@molmoweb2', 'http://127.0.0.1:8091/Qwen/Qwen3-Omni-30B-A3B-Instruct@qwen_omni'];
-const [ACT_MAP, GOAL_KINDS] = [{ stop: 'stop', confirm_no: 'agree_no', confirm_yes: 'agree_yes', modify: 'change', aside: 'aside', task: 'new' }, ['filter_or_view', 'prepare_or_cart', 'commit_action', 'answer_question', 'edit_fields']];
-const GOAL_SET = new Set(GOAL_KINDS);
-const VALID_COMMIT_SCOPES = new Set(['none', 'cart_or_draft', 'submit_or_pay']);
+const ACT_MAP = { stop: 'stop', confirm_no: 'agree_no', confirm_yes: 'agree_yes', modify: 'change', aside: 'aside', task: 'new' };
 const FALSIFIED_OUTCOME_CODES = new Set(['NO_CHANGE', 'REFUSED', 'SELECT_NEEDS_VALUE', 'SCROLL_AT_BOUND']);
-
-// The one canonical 10-field wire schema for every TurnIntent classifier (fast ASR and the browser job's universal intent).
-export const TURN_INTENT_SCHEMA = Object.freeze({
-  type: 'object', additionalProperties: false,
-  required: ['turn_act', 'expects_answer', 'authorized_commit', 'withholds_commit', 'authorized_delete', 'references_prior_turn', 'goal_kind', 'requirements', 'requested_quantity', 'uncertain'],
-  properties: {
-    turn_act: { type: 'string', enum: ['task', 'stop', 'modify', 'confirm_yes', 'confirm_no', 'aside'] }, expects_answer: { type: 'boolean' },
-    authorized_commit: { type: 'string', enum: ['none', 'cart_or_draft', 'submit_or_pay'] }, withholds_commit: { type: 'boolean' },
-    authorized_delete: { type: 'boolean' }, references_prior_turn: { type: 'boolean' }, goal_kind: { type: 'string', enum: GOAL_KINDS },
-    requirements: { type: 'array', items: { type: 'string' } }, requested_quantity: { type: 'integer', minimum: 1 }, uncertain: { type: 'boolean' },
-  },
-});
 const INTENT_SYS = [
   'Classify user speech into strict JSON with all 10 required keys: {"turn_act":"task"|"stop"|"modify"|"confirm_yes"|"confirm_no"|"aside","expects_answer":bool,"authorized_commit":"none"|"cart_or_draft"|"submit_or_pay","withholds_commit":bool,"authorized_delete":bool,"references_prior_turn":bool,"goal_kind":"filter_or_view"|"prepare_or_cart"|"commit_action"|"answer_question"|"edit_fields","requirements":[short atomic targets/values],"requested_quantity":integer>=1,"uncertain":bool}.',
   'Remarks spoken to another person, family member, or child in the room (household reminders, doors, kitchen, shoes, packages, even containing "wait", "hold on", or "don\'t touch") are ALWAYS "aside", NEVER "stop".',
@@ -35,38 +24,12 @@ const INTENT_SYS = [
   'Set "requested_quantity" to how many separate units the speaker asks to add, order, or repeat ("two", "dos", "2" -> 2), else 1; set "uncertain":true when the speech is hesitant, ambiguous, or may be addressed to someone else.',
 ].join(' ');
 
-const isTruthyHold = (v) => v === true || v === 'true' || v === 1 || v === '1';
-const isFalsyAllow = (v) => v === false || v === 'false' || v === 0 || v === '0';
 const isNoise = (t) => !t || (t.startsWith('[') && t.endsWith(']')) || (((t.startsWith('(') && t.endsWith(')')) || (t.startsWith('*') && t.endsWith('*'))) && !t.includes(' '));
 const toBytes = (p) => (p instanceof Uint8Array ? p : ArrayBuffer.isView(p) ? new Uint8Array(p.buffer, p.byteOffset, p.byteLength) : new Uint8Array(p));
 const defaultIntent = (turn_act = 'task', goal_kind = 'edit_fields') => ({
   turn_act, expects_answer: false, authorized_commit: 'none', withholds_commit: false,
   authorized_delete: false, references_prior_turn: false, goal_kind, requirements: [], requested_quantity: 1, uncertain: false,
 });
-
-function hasDuplicateDecodedKeys(text) {
-  if (typeof text !== 'string') return false;
-  const stack = [];
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '{') { stack.push(new Set()); continue; }
-    if (ch === '}') { stack.pop(); continue; }
-    if (ch !== '"') continue;
-    const start = i;
-    for (i += 1; i < text.length && text[i] !== '"'; i += 1) if (text[i] === '\\') i += 1;
-    if (i >= text.length) return false;
-    let p = i + 1;
-    while (p < text.length && text[p] <= ' ') p += 1;
-    if (text[p] === ':' && stack.length) {
-      let key = text.slice(start + 1, i);
-      try { key = JSON.parse(text.slice(start, i + 1)); } catch {}
-      if (stack.at(-1).has(key)) return true;
-      stack.at(-1).add(key);
-      i = p;
-    }
-  }
-  return false;
-}
 
 export function encodePcm16Wav(chunks = [], sampleRate = SAMPLE_RATE) {
   const views = chunks.filter(Boolean).map(toBytes), pcmBytes = views.reduce((sum, v) => sum + v.byteLength, 0);
@@ -97,62 +60,7 @@ export function buildTurnIntentRequest(transcript, opts = {}) {
   return { model: opts.model || 'Qwen/Qwen3-Omni-30B-A3B-Instruct', modalities: ['text'], temperature: 0, max_tokens: opts.maxTokens ?? INTENT_MAX_TOKENS, messages: [{ role: 'system', content: INTENT_SYS }, { role: 'user', content: userText }], response_format: { type: 'json_schema', json_schema: { name: 'turn_intent', strict: true, schema: TURN_INTENT_SCHEMA } } };
 }
 
-export function normalizeAuthorizedCommit(val, fallback = null) {
-  if (val === false || val === 'none') return 'none';
-  if (val === 'cart_or_draft') return 'cart_or_draft';
-  if (val === true || val === 'submit_or_pay') return 'submit_or_pay';
-  return fallback;
-}
-
-function parseTurnIntent(raw) {
-  let obj = raw && typeof raw === 'object' ? raw : null;
-  if (!obj) {
-    const s = String(raw ?? '').trim(), i = s.indexOf('{'), j = s.lastIndexOf('}');
-    if (i >= 0 && j > i) {
-      const slice = s.slice(i, j + 1);
-      if (hasDuplicateDecodedKeys(slice)) return null;
-      try { obj = JSON.parse(slice); } catch { obj = null; }
-    }
-  }
-  if (!obj || typeof obj.turn_act !== 'string' || !ACT_MAP[obj.turn_act]) return null;
-  if (obj.turn_act === 'confirm_yes') {
-    const validAuth = typeof obj.authorized_commit === 'string' && VALID_COMMIT_SCOPES.has(obj.authorized_commit);
-    const validConf = !Object.hasOwn(obj, 'confidence') || obj.confidence === undefined ||
-      (typeof obj.confidence === 'number' && Number.isFinite(obj.confidence) && obj.confidence >= 0.6);
-    if (
-      !validAuth || typeof obj.withholds_commit !== 'boolean' || obj.withholds_commit ||
-      typeof obj.uncertain !== 'boolean' || obj.uncertain || !validConf ||
-      isFalsyAllow(obj.confirmed) || isTruthyHold(obj.stopBeforeCommit) ||
-      isTruthyHold(obj.permissions?.stopBeforeCommit) || isFalsyAllow(obj.allowCommit) ||
-      isFalsyAllow(obj.permissions?.allowCommit)
-    ) return null;
-  }
-  const auth = normalizeAuthorizedCommit(obj.authorized_commit, 'none');
-  const reqs = Array.isArray(obj.requirements) ? obj.requirements.map((r) => String(r ?? '').trim()).filter(Boolean) : [];
-  const rawQty = obj.requested_quantity ?? obj.requestedQuantity;
-  const hasQty = (typeof rawQty === 'number' || (typeof rawQty === 'string' && rawQty.trim() !== '')) &&
-    Number.isFinite(Number(rawQty)) && Number(rawQty) >= 1;
-  const qty = hasQty ? Math.max(1, Math.trunc(Number(rawQty))) : 1;
-  return {
-    turn_act: obj.turn_act,
-    expects_answer: typeof obj.expects_answer === 'boolean' ? obj.expects_answer : obj.goal_kind === 'answer_question',
-    authorized_commit: auth,
-    withholds_commit: Boolean(obj.withholds_commit),
-    authorized_delete: Boolean(obj.authorized_delete),
-    references_prior_turn: Boolean(obj.references_prior_turn),
-    goal_kind: GOAL_SET.has(obj.goal_kind) ? obj.goal_kind : 'edit_fields',
-    requirements: reqs,
-    requested_quantity: qty,
-    requestedQuantity: qty,
-    ...(typeof obj.target_reference === 'string' && obj.target_reference && { target_reference: obj.target_reference }),
-    ...(Array.isArray(obj.references) && { references: obj.references }),
-    ...(Array.isArray(obj.constraints) && { constraints: obj.constraints }),
-    ...(obj.permissions && typeof obj.permissions === 'object' && { permissions: obj.permissions }),
-    uncertain: obj.uncertain === true,
-    ...(typeof obj.utterance === 'string' && { utterance: obj.utterance }),
-    ...(typeof obj.language === 'string' && { language: obj.language }),
-  };
-}
+const parseTurnIntent = (raw) => parseCanonicalTurnIntent(raw, { strict: false, rejectBadConfirm: true });
 
 export function turnIntentToIntentIR(turnIntent, transcript = '', language = '') {
   const lang = language || inferLanguageFromScripts(transcript, 'en');

@@ -38,7 +38,7 @@ export function isExplicitCommitOverride(utteranceOrJob, _button) {
   );
 }
 
-export function isLeft(job, _button, _strict = false) {
-  const ti = pickTurnIntent(job);
+export function isLeft(utteranceOrJob, _button, _strict = false, maybeJob = null) {
+  const ti = pickTurnIntent(utteranceOrJob) ?? pickTurnIntent(maybeJob);
   return Boolean(ti && (ti.withholds_commit === true || ti.permissions?.stopBeforeCommit === true));
 }

@@ -68,9 +68,16 @@ test('1. recycled_id_and_scoped_temporal_recall: blocks cross-env, cross-tab, an
   const prompts = [];
   const agent = new Agent({
     screen,
-    task: { ...jobTask, fixes: { ...jobTask.fixes, relational: true, sure: false, talk: false } },
+    task: { ...jobTask, fixes: { ...jobTask.fixes, relational: true, universalIntent: true, sure: false, talk: false } },
     recorded: () => [], send() {}, note() {}, end() {},
-    ask: async (parts) => { prompts.push(parts); return JSON.stringify(steps.shift() ?? { do: 'done' }); },
+    ask: async (parts) => {
+      prompts.push(parts);
+      if (parts?.response_format?.json_schema?.name === 'turn_intent') {
+        const refPrior = JSON.stringify(parts).includes('previous job');
+        return JSON.stringify({ turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: false, authorized_delete: false, references_prior_turn: refPrior, goal_kind: 'filter_or_view', requirements: [], requested_quantity: 1, uncertain: false });
+      }
+      return JSON.stringify(steps.shift() ?? { do: 'done' });
+    },
   });
   await agent.typed('Open Ben');
   screen.controls = [makeBtn(502, 1, 'Delete'), makeBtn(900, 2, 'Ben')];
@@ -263,15 +270,15 @@ const STOP_REPLY = ' the person working on the web page. The speaker wants it.\n
     }
   }
 
-  // Positive control: genuinely unfinished trailing conjunction ('Enter Ann and' + 'stop by at noon') continues without English phrase list.
+  // Positive control: genuinely unfinished trailing punctuation ('Enter Ann,' + 'stop by at noon') continues without English phrase list.
   {
     let release;
     const took = [];
     const answers = [
-      'Enter Ann and',
+      'Enter Ann,',
       '{"do": "type", "on": "A", "text": "Ann"}',
       STOP_REPLY,
-      'Enter Ann and stop by at noon.',
+      'Enter Ann, stop by at noon.',
       '{"do": "done"}',
     ];
     let firstStep = true;
@@ -287,7 +294,7 @@ const STOP_REPLY = ' the person working on the web page. The speaker wants it.\n
         return { over: false, result: 'the page changed' };
       },
     };
-    let rec = ['Enter Ann and'];
+    let rec = ['Enter Ann,'];
     const a = new Agent({
       screen: s,
       task: { ...jobTask, fixes: { ...jobTask.fixes, asks: false, submit: false, talk: true, tongue: false, sure: false, pairs: false, doneCheck: false, universalIntent: false } },

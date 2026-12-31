@@ -38,40 +38,54 @@ test('M6: TURN_INTENT_SCHEMA stays frozen at exact 10 fields with zero schema dr
   assert.deepEqual(Object.keys(TURN_INTENT_SCHEMA.properties), EXPECTED_SCHEMA_KEYS);
 });
 
-test('extractGameplayGoalTarget parses score, round, and move targets without misclassifying play/start game as commit_action', () => {
+test('extractGameplayGoalTarget parses structured score, round, and move targets without misclassifying play/start game as commit_action', () => {
   assert.equal(typeof extractGameplayGoalTarget, 'function');
 
-  // 1. Score + round targets from TurnIntent requirements[] and rawUtterance
+  // 1. Score + round targets from structured TurnIntent constraints[]
   const g1 = extractGameplayGoalTarget({
     turnIntent: {
       turn_act: 'task',
       goal_kind: 'filter_or_view',
       authorized_commit: 'none',
       requirements: ['play 1 round', 'reach score 64'],
+      constraints: [
+        { id: 'c_r', operator: 'eq', field: 'rounds', value: 1 },
+        { id: 'c_s', operator: 'gte', field: 'score', value: 64 },
+      ],
     },
     rawUtterance: 'Start game, play 1 round, and reach score 64.',
   });
   assert.ok(g1);
   assert.equal(g1.targetScore, 64);
   assert.equal(g1.targetRounds, 1);
-  assert.equal(g1.isGameStart, true);
   assert.equal(g1.isCommit, false);
   assert.notEqual(g1.goalKind, 'commit_action');
 
-  // 2. Word numbers & move targets without treating game title "2048" as score
-  const g2 = extractGameplayGoalTarget('Open 2048 and make fifteen moves for us');
+  // 2. Move targets via structured constraints without treating game title "2048" as score
+  const g2 = extractGameplayGoalTarget({
+    rawUtterance: 'Open 2048 and make fifteen moves for us',
+    constraints: [{ id: 'c_m', operator: 'eq', field: 'moves', value: 15 }],
+  });
   assert.ok(g2);
   assert.equal(g2.targetMoves, 15);
   assert.equal(g2.targetScore, null);
   assert.equal(g2.isCommit, false);
 
-  // 3. Tile / points phrasing and CJK round/score phrasing
-  const g3 = extractGameplayGoalTarget({ requirements: ['get 128 points', 'two rounds'] });
+  // 3. Explicit gameplayGoal envelope and multilingual constraints parity
+  const g3 = extractGameplayGoalTarget({
+    constraints: [
+      { id: 'c_pts', operator: 'gte', field: 'score', value: 128 },
+      { id: 'c_rnd', operator: 'eq', field: 'rounds', value: 2 },
+    ],
+  });
   assert.ok(g3);
   assert.equal(g3.targetScore, 128);
   assert.equal(g3.targetRounds, 2);
 
-  const gZh = extractGameplayGoalTarget('开始游戏玩两局，打到64分');
+  const gZh = extractGameplayGoalTarget({
+    rawUtterance: '开始游戏玩两局，打到64分',
+    gameplayGoal: { targetRounds: 2, targetScore: 64, isGameStart: true },
+  });
   assert.ok(gZh);
   assert.equal(gZh.targetRounds, 2);
   assert.equal(gZh.targetScore, 64);
@@ -80,7 +94,7 @@ test('extractGameplayGoalTarget parses score, round, and move targets without mi
 
   // 4. Benign "Play" / "Start game" buttons are never treated as unasked form commits,
   //    while real-money purchase commits remain gated when authorized_commit === 'none'.
-  const playOnly = extractGameplayGoalTarget('start game');
+  const playOnly = extractGameplayGoalTarget({ rawUtterance: 'start game', gameplayGoal: { isGameStart: true } });
   assert.ok(playOnly);
   assert.equal(playOnly.isGameStart, true);
   assert.equal(playOnly.isCommit, false);

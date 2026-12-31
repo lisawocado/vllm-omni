@@ -311,11 +311,12 @@ test('Replay 6: Cross-job SessionHistoryView resolves "Actually, go back to the 
   sessionHistory.recordJob('job_2', g2, { summary: 'Opened Draft B for Clara' });
 
   const navControls = [ctrl(1, 'link', 'Draft A', { id: 'nav_draft_a' }), ctrl(2, 'link', 'Draft B', { id: 'nav_draft_b' })];
-  const resolvedBack = resolveSessionHistoryQuery('Actually, go back to the one before that', sessionHistory, navControls);
+  const priorTwoBackQuery = { scope: 'session_history', ordinal: -2, relation: 'previous', references_prior_turn: true };
+  const resolvedBack = resolveSessionHistoryQuery(priorTwoBackQuery, sessionHistory, navControls);
   assert.deepEqual([resolvedBack?.jobId, resolvedBack?.surfaceKey, resolvedBack?.control?.id, resolvedBack?.entities?.some((e) => e.hint === 'Draft A')], ['job_1', 'tab:draft-a', 'nav_draft_a', true]);
-  const viaGraphQuery = resolveGraphQuery(navControls, 'Actually, go back to the one before that', { sessionHistory });
+  const viaGraphQuery = resolveGraphQuery(navControls, priorTwoBackQuery, { sessionHistory });
   assert.deepEqual([viaGraphQuery?.surfaceKey, viaGraphQuery?.control?.id], ['tab:draft-a', 'nav_draft_a']);
-  const facts = relationalFacts({ job: 'Actually, go back to the one before that', controls: navControls, sessionHistory });
+  const facts = relationalFacts({ job: { written: 'Actually, go back to the one before that', turnIntent: { references_prior_turn: true, references: [priorTwoBackQuery] } }, controls: navControls, sessionHistory });
   assert.equal(facts.some((f) => f.text.includes('tab:draft-a') || f.text.includes('Draft A')), true);
 
   for (const secret of ['UltraSecret!99', '4532-9999-8888-7777']) {
@@ -395,13 +396,11 @@ test('Replay 7: workedAlready, done_check, state_ledger, and relational read typ
 
   const ledgerText = buildTurnStateLedger(gSubmit, obsPreSubmit);
   assert.equal(ledgerText.startsWith('Turn ledger: ') && ledgerText.includes('City="Paris"'), true);
-
   const jobObj = { turnIntent: romeTi, executionGraph: gSubmit };
   assert.equal(missingRequestedValues(jobObj, obsCleared, null, gSubmit)?.value, 'Rome');
   assert.deepEqual([deterministicDoneCheck(jobObj, obsCleared, gSubmit)?.kind, deterministicDoneCheck(jobObj, obsCleared, gSubmit)?.value], ['value', 'Rome']);
   const ncMsg = notChosen(obsCleared, jobObj, gSubmit);
   assert.equal(ncMsg.includes('Rome') && ncMsg.includes('Paris'), true);
-
   const goalVerdict = verifyGoal({ intent: intentRome, graph: gSubmit, latestObs: obsCleared });
   assert.deepEqual([goalVerdict.status, goalVerdict.unsatisfiedConstraints.includes('c_city_rome')], [VERIFICATION_STATUS.CONFIRMED_FAILURE, true]);
 
@@ -434,17 +433,17 @@ test('Replay 7: workedAlready, done_check, state_ledger, and relational read typ
     assert.deepEqual([verifyGoal({ graph: gC }).status, verifyGoal({ graph: gC }).unsatisfiedConstraints], [VERIFICATION_STATUS.UNKNOWN, ['city']]);
   }
   for (const negNotice of ['Not delivered to Martin', 'No entregado a Martin', '未送达 Martin', 'Non livré à Martin', 'Nicht zugestellt an Martin']) {
-    const gD = createExecutionGraph(); gD.appendIntent({ rawUtterance: 'Check whether Martin received it' }); gD.appendObservation({ controls: [], notices: [negNotice] });
+    const gD = createExecutionGraph(); gD.appendIntent({ rawUtterance: 'Check whether Martin received it', goalKind: 'delivery_check', recipient: 'Martin' }); gD.appendObservation({ controls: [], notices: [negNotice] });
     assert.equal(verifyGoal({ graph: gD }).status, VERIFICATION_STATUS.UNKNOWN);
   }
-  const gEmptyDraft = createExecutionGraph(); gEmptyDraft.appendIntent({ rawUtterance: 'Prepare a draft and wait' }); gEmptyDraft.appendObservation({ controls: [], notices: [] });
+  const gEmptyDraft = createExecutionGraph(); gEmptyDraft.appendIntent({ rawUtterance: 'Prepare a draft and wait', goalKind: 'staged_draft' }); gEmptyDraft.appendObservation({ controls: [], notices: [] });
   assert.equal(verifyGoal({ graph: gEmptyDraft }).status, VERIFICATION_STATUS.UNKNOWN);
 
   const ringG = createEpisodicGraph(), ringBtns = Array.from({ length: 20 }, (_, i) => ctrl(i + 1, 'button', `Item ${i + 1}`, { id: 77 + i }));
   ringG.observe(ringBtns);
   for (const b of ringBtns) ringG.record(b);
   assert.deepEqual([ringG.lifetimeCount(), ringG.actedNodes()[0].ordinal, ringG.actedNodes().at(-1).ordinal], [20, 9, 20]);
-  assert.deepEqual([resolveGraphQuery(ringBtns, 'Click the first one you clicked.', { graph: ringG })?.found, resolveGraphQuery(ringBtns, 'Click the first one you clicked.', { graph: ringG })?.evicted], [false, true]);
+  assert.deepEqual([resolveGraphQuery(ringBtns, { scope: 'session_history', ordinal: 1 }, { graph: ringG })?.found, resolveGraphQuery(ringBtns, { scope: 'session_history', ordinal: 1 }, { graph: ringG })?.evicted], [false, true]);
   const shScope = createSessionHistoryView(), gOld = createExecutionGraph(); gOld.appendObservation({ surfaceKey: 'tab:old', envInstanceId: 'old', controls: [ctrl(1, 'text field', 'City', { value: 'York' })] }); shScope.recordJob('j_old', gOld);
   assert.equal(resolveSessionHistoryQuery({ scope: 'session_history', surfaceKey: 'tab:new', envInstanceId: 'new' }, shScope, [ctrl(1, 'button', 'York')])?.control, null);
 });

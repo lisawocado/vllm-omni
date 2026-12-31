@@ -65,8 +65,9 @@ function extractAnswerPairs(answer) {
 
 function isNamedActionButton(job, control) {
   if (control?.kind !== 'button' || !control?.n || !control?.name) return false;
-  if (control.type === 'submit' && containsTokenSequence(job, control.name)) return true;
-  const jobTokens = normalizeTokens(job);
+  const jobStr = typeof job === 'object' ? String(job?.written ?? job?.typed ?? '') : String(job ?? '');
+  if (control.type === 'submit' && containsTokenSequence(jobStr, control.name)) return true;
+  const jobTokens = normalizeTokens(jobStr);
   const nameTokens = normalizeTokens(control.name);
   if (!nameTokens.length || nameTokens.length >= jobTokens.length) return false;
   for (let i = 1; i <= jobTokens.length - nameTokens.length; i += 1) {

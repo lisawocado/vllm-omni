@@ -81,7 +81,7 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
   const { board } = boardOf(job, controls);
   const shown = board ? [...controls.filter((one) => one !== drawing), board] : controls;
   const note = job.elsewhere && job.askedAt === past.length ? elsewhereNote(job.elsewhere) : fixes.navigateFirst ? navHintFor(typed || written, controls, past) : '';
-  const now = moment({ job: line, written, spoken: !typed, past, controls, seen, met, pairs, larger, drawn, board, note, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope, latestObs: job.latestObs }, fixes);
+  const now = moment({ job: line, written, spoken: !typed, past, controls, seen, met, pairs, larger, drawn, board, note, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope, latestObs: job.latestObs, turnIntent: job.turnIntent ?? null }, fixes);
   for (const name of namesOn(controls)) met.add(name);
   const supportedOps = typeof screen.supportedOps === 'function' ? screen.supportedOps(fixes) : (typeof task.supportedOps === 'function' ? task.supportedOps(fixes, controls) : undefined);
   const coverage = screen?.coverage || job?.latestObs?.coverage || 'full';
@@ -100,7 +100,7 @@ export async function buildPlannerRequest({ screen, task, sessionHistory, graph,
     instructions: rules(fixes, allowTell, fixes.map ? mapRules(shown) : '') + examples(fixes, fixes.map ? mapExamples(shown) : [], shown),
     after: [...(screenshotUrl ? [picturePart(screenshotUrl)] : []), ...extraImages.filter(Boolean).map(picturePart), textPart(now)], maxTokens,
   };
-  const begins = fixes.begin ? begun(checked({ written, controls, seen, past, pairs, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope }, fixes), past) : '';
+  const begins = fixes.begin ? begun(checked({ written, controls, seen, past, pairs, executionGraph: job.executionGraph, sessionHistory, scope: plannedScope, turnIntent: job.turnIntent ?? null }, fixes), past) : '';
   const request = { ...parts, silent: Boolean(typed), ...(begins && { begins }), ...(pairWords.isConcise?.(fixes, job, past, written, isQuestion) && { conciseAction: true }) };
   return { request, ir, controls, past, plannedSource };
 }

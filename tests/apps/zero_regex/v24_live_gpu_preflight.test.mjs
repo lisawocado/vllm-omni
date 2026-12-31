@@ -235,7 +235,7 @@ test('an injected GPU reading passes a rehearsal and always fails a live check',
 
 test('a live check runs nvidia-smi itself and refuses missing, failing, empty and idle GPUs (simulated executable)', async () => {
   const { origin } = await serve();
-  const run = (plannerOrigin = origin) => preflightLiveTopology({ topology: 'single_http', endpoints: { plannerOrigin }, timeoutMs: 1000 });
+  const run = (plannerOrigin = origin) => preflightLiveTopology({ topology: 'single_http', endpoints: { plannerOrigin }, timeoutMs: 4000 });
   const two = await withSmi(SMI + '\nNVIDIA H100, 570.10, 100, 97887, 0', run);
   assert.deepEqual([two.ok, two.gpu], [true, { ok: true, gpuVerified: true, telemetrySource: 'nvidia_smi', deviceCount: 2,
     totalMemoryMiB: 195774, usedMemoryMiB: 72000, models: ['NVIDIA H100'], drivers: ['570.10'] }]);

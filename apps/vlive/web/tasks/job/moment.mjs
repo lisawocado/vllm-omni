@@ -278,12 +278,12 @@ function stepsSoFar(past, fixes, controls = [], latestObs = null) {
   }
   const shown = steps.slice(-MOST_STEPS);
   const reasons = shown.map(({ entry, why }) => (fixes.careful && why && !didNothing(entry) ? cleanReason(why) : ''));
-  const told = shown.map(({ said, result, times }, index) => ({ said, result, times, why: reasons.indexOf(reasons[index]) === index && reasons[index] }));
+  const told = shown.map(({ said, result, times }, index) => ({ said, result, times, why: reasons.indexOf(reasons[index]) === index ? reasons[index] : '' }));
   if (fixes.stateLedger && told.length) inTime.applyLedger?.(told, past?.executionGraph ?? past, latestObs ?? controls);
   return moments.stepsSoFar(told, steps.length > shown.length);
 }
 
-export const checked = ({ written, controls, seen, past, pairs, executionGraph = null, sessionHistory = null, scope = null }, fixes) =>
+export const checked = ({ written, controls, seen, past, pairs, executionGraph = null, sessionHistory = null, scope = null, turnIntent = null }, fixes) =>
   fixes.check && written
     ? factsOf({
         job: written, controls, seen, past, pairs, more: fixes.finds, further: fixes.more, relational: Boolean(fixes.relational),
@@ -291,6 +291,7 @@ export const checked = ({ written, controls, seen, past, pairs, executionGraph =
         sessionHistory: sessionHistory ?? past?.sessionHistory ?? null,
         scope: scope ?? past?.scope ?? null,
         surfaceId: (scope ?? past?.scope)?.surfaceKey,
+        turnIntent,
       }).map(({ text }) => text)
     : [];
 
@@ -327,7 +328,7 @@ function hasLiveWatchControl(controls) {
   });
 }
 
-export function moment({ job: rawJob, written = '', spoken = true, past, controls, seen, pairs, met = [], larger = '', drawn = [], board = null, note = '', executionGraph = null, sessionHistory = null, scope = null, latestObs = null }, fixes) {
+export function moment({ job: rawJob, written = '', spoken = true, past, controls, seen, pairs, met = [], larger = '', drawn = [], board = null, note = '', executionGraph = null, sessionHistory = null, scope = null, latestObs = null, turnIntent = null }, fixes) {
   const asSaid = fixes.shortRequest && spoken && !past.length && written ? moments.unpackHeardWritten(rawJob, written) : '';
   const job = asSaid && isShortRequest(asSaid, written) ? moments.HEARD_SHORT(asSaid, written) : rawJob;
   const withBoard = board ? [...controls, board] : controls;
@@ -344,13 +345,13 @@ export function moment({ job: rawJob, written = '', spoken = true, past, control
   const similar = fixes.alike && spoken && written ? alike(written, names) : [];
   const earlier =
     fixes.alike && fixes.met && spoken && written
-      ? alike(written, [...names, ...met.map(sanitizeDomPromptText)]).filter(([name]) => !similar.some(([one]) => one === name))
+      ? alike(written, [...names, ...[...(met ?? [])].map(sanitizeDomPromptText)]).filter(([name]) => !similar.some(([one]) => one === name))
       : [];
   const asOnPage = similar.length ? asSeen(written, names) : written;
   const facts = [
     ...(fixes.dragZoom && controls.some((c) => !c.out && ['slider', 'drawing', 'corners'].includes(c.kind ?? '')) ? [moments.dragZoomRule(fixes).trim()] : []),
     ...(fixes.liveWatch && (past?.some((p) => p?.said === 'wait') || hasLiveWatchControl(controls)) ? [moments.liveWatchRule(fixes)] : []),
-    ...(fixes.begin ? [] : checked({ written, controls, seen, past, pairs, executionGraph, sessionHistory, scope }, fixes)),
+    ...(fixes.begin ? [] : checked({ written, controls, seen, past, pairs, executionGraph, sessionHistory, scope, turnIntent }, fixes)),
     ...(fixes.closed && written ? closedEntry({ job: asOnPage, controls }) : []),
     ...similar.map(([name, there]) => moments.soundsAlike(name, there)),
     ...earlier.map(([name, there]) => moments.soundsAlike(name, there, true)),

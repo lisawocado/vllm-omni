@@ -126,7 +126,7 @@ test('relational.mjs resolves structured ReferenceSpec contracts across language
   const far = nearestControls(controls[0], controls.filter((c) => c.n), 'furthest');
   assert.equal(near[0].control.tag, 'B');
   assert.equal(far[0].control.tag, 'G');
-  assert.equal(resolveSpatialChain(controls, 'Click the button under the Orquídea photo.')?.control.tag, 'C');
+  assert.equal(resolveSpatialChain(controls, { scope: 'current_surface', relation: 'below', anchorLabel: 'Orquídea', controlRole: 'button' })?.control.tag, 'C');
   assert.equal(detectStateCycle(controls).cycle, false);
 });
 
@@ -192,20 +192,20 @@ test('map/order.mjs, ways.mjs, drawing.mjs, and index.mjs preserve numeric, spat
   assert.equal(isAboutPlace({ references: [{ relation: 'left_of', anchorLabel: 'Frank' }] }), true);
   assert.equal(isBetween({ references: [{ relation: 'between' }] }), true);
   assert.equal(saysWhereIAm("I'd like the one next to the bank"), false);
-  assert.equal(saysWhereIAm('Take the one left of my usual.'), true);
-  assert.equal(isYou('Ida; you live here', ''), true);
+  assert.equal(saysWhereIAm({ references: [{ scope: 'self', relation: 'left_of' }] }), true);
+  assert.equal(isYou({ text: 'Ida', isSelf: true }, ''), true);
   assert.equal(isYou('Ben: say thanks when you leave', ''), false);
 
   const places = [{ text: 'Mark' }, { text: 'Frank' }, { text: 'Will' }];
   assert.deepEqual(namedIn('Mark the seat left of Frank, it will be mine.', places).map((p) => p.text), ['Frank']);
-  assert.deepEqual(waysIn('Right above the blue box'), ['up']);
-  assert.equal(goesFurther('Two to the right'), true);
-  assert.equal(goesFromBottom('second from the bottom'), true);
-  assert.equal(goesFromEnd('second-to-last'), true);
-  assert.equal(isAboutRow('every flat on that floor'), true);
-  assert.equal(wantsRow('every flat on that floor'), true);
-  assert.equal(isAboutLack('the room without wifi'), true);
-  assert.equal(colouredIn('blue square', [{ look: 'blue', hue: 'blue' }]).length, 1);
+  assert.deepEqual(waysIn({ references: [{ relation: 'above', anchorLabel: 'blue box' }] }), ['up']);
+  assert.equal(goesFurther({ references: [{ relation: 'right_of', ordinal: 2 }] }), true);
+  assert.equal(goesFromBottom({ references: [{ relation: 'from_bottom', ordinal: 2 }] }), true);
+  assert.equal(goesFromEnd({ references: [{ relation: 'from_end', ordinal: -2 }] }), true);
+  assert.equal(isAboutRow({ references: [{ scope: 'row', relation: 'all' }] }), true);
+  assert.equal(wantsRow({ references: [{ scope: 'row', relation: 'all' }] }), true);
+  assert.equal(isAboutLack({ references: [{ relation: 'without', excludeLabels: ['wifi'] }] }), true);
+  assert.equal(colouredIn({ references: [{ anchorLabel: 'blue' }] }, [{ look: 'blue', hue: 'blue' }]).length, 1);
   assert.equal(countedBack({ references: [{ relation: 'from_right' }] }, ['1'], ['A', 'B']).length, 1);
   assert.equal(countedDown('the second sort', [{ name: '2', title: 'Kale' }, { name: '3', title: 'Leek' }], 'head').length, 1);
   assert.equal(lacking(['A; dog', 'B; dog', 'C', 'D; dog'].map((text, i) => ({ text, where: `p${i}` }))), 'Without "dog": p2');

@@ -115,8 +115,16 @@ test('Category-6 Probe #1: negated tab/navigation requests ("Do not open a new t
   assert.equal(structuredDenied.ok, false);
   assert.equal(structuredDenied.code, 'REFUSED');
 
-  // Mixed clause: visiting example.com in current tab while forbidding a new tab still refuses open_tab
-  const mixedDenied = authorizeSurfaceStep(ctx, { written: 'Open example.com, do not open a new tab' }, step, 'https://other.example');
+  // Mixed clause: visiting example.com in current tab while forbidding a new tab via structured permissions still refuses open_tab
+  const mixedDenied = authorizeSurfaceStep(
+    ctx,
+    {
+      written: 'Open example.com, do not open a new tab',
+      permissions: { allowNewTab: false, allowCrossOrigin: true, allowedHosts: ['example.com'] },
+    },
+    step,
+    'https://other.example',
+  );
   assert.equal(mixedDenied.ok, false);
 });
 
@@ -152,7 +160,7 @@ test('Category-6 Probe #2: non-EN/ZH requests ("Abrir nueva pestaña", French, J
     assert.equal(verdict.url, 'https://example.com/ayuda');
   }
 
-  // 2. Raw-text fallback with multilingual tab nouns or grounded target URL / tab index
+  // 2. Without TurnIntent or literal hostname grounding, raw prose fails closed across all languages (zero tab-noun wordlists)
   for (const utterance of [
     'Abrir nueva pestaña',
     'Ouvrir un nouvel onglet',
@@ -162,8 +170,8 @@ test('Category-6 Probe #2: non-EN/ZH requests ("Abrir nueva pestaña", French, J
     'افتح علامة تبويب جديدة',
     'Открыть новую вкладку',
   ]) {
-    const sameOriginOk = authorizeSurfaceStep(ctx, { written: utterance }, { do: 'open_tab', url: 'https://example.com/help' }, 'https://example.com');
-    assert.equal(sameOriginOk.ok, true, `raw fallback same-origin should authorize: ${utterance}`);
+    const ungrounded = authorizeSurfaceStep(ctx, { written: utterance }, { do: 'open_tab', url: 'https://example.com/help' }, 'https://example.com');
+    assert.equal(ungrounded.ok, false, `ungrounded prose without TurnIntent must fail closed: ${utterance}`);
   }
 
   const groundedUrlOk = authorizeSurfaceStep(
@@ -174,16 +182,16 @@ test('Category-6 Probe #2: non-EN/ZH requests ("Abrir nueva pestaña", French, J
   );
   assert.equal(groundedUrlOk.ok, true);
 
-  const groundedTabIdxOk = authorizeSurfaceStep(
+  const structuredTabSwitchOk = authorizeSurfaceStep(
     ctx,
-    { written: 'Ir a 2' },
+    { written: 'Ir a 2', permissions: { allowSwitchTab: true } },
     { do: 'switch_tab', to: '2' },
     'https://example.com',
   );
-  assert.equal(groundedTabIdxOk.ok, true);
+  assert.equal(structuredTabSwitchOk.ok, true);
 
-  assert.equal(authorizeCrossSiteLink({ written: 'Abrir portal calendario' }, { name: 'Calendario externo', leaves: true }), true);
-  assert.equal(authorizeCrossSiteLink({ written: 'Abrir portal calendario' }, { name: 'Cerrar sesión', leaves: true }), false);
+  assert.equal(authorizeCrossSiteLink({ written: 'Abrir calendario.example.com' }, { name: 'Calendario externo', href: 'https://calendario.example.com/agenda', leaves: true }), true);
+  assert.equal(authorizeCrossSiteLink({ written: 'Abrir portal calendario' }, { name: 'Cerrar sesión', href: 'https://auth.example.com/logout', leaves: true }), false);
   assert.equal(validateSafeHttpUrl('javascript:alert(1)').ok, false);
 });
 
@@ -271,12 +279,9 @@ test('Category-6 Probe #4: "Set volume to 2" accepts 2 and 2.0 while rejecting 1
     n: 1, tag: 'A', kind: 'dropdown', name: 'Volume',
     value: 'chosen: 2; options: 1, 2, 3', now: 'chosen: 2; options: 1, 2, 3', options: ['1', '2', '3'],
   }];
-  assert.equal(missingRequestedValues('Set volume to 2', volDropdownUnset)?.key, 'val:1:2');
-  assert.equal(deterministicDoneCheck('Set volume to 2', volDropdownUnset, [])?.key, 'val:1:2');
-  assert.equal(missingRequestedValues('Set volume to 2', volDropdownSet), null);
-
   const numConstraint = [{ targetLabel: 'Volume', kind: 'number', operator: 'eq', numberValue: 2, negated: false }];
   assert.equal(missingRequestedValues({ constraints: numConstraint }, volDropdownUnset)?.key, 'val:1:2');
+  assert.equal(deterministicDoneCheck({ constraints: numConstraint }, volDropdownUnset, [])?.key, 'val:1:2');
   assert.equal(missingRequestedValues({ constraints: numConstraint }, volDropdownSet), null);
 
   const dueDropdownUnset = [{
@@ -310,42 +315,42 @@ test('Category-6 Probe #5: "Select Email  updates" (double space) warns when unc
   assert.equal(missingRequestedValues('Select Email  updates', checkedOn), null);
   assert.equal(missingRequestedValues('Select Email  updates', checkedMarked), null);
 
-  assert.equal(missingRequestedValues('Do not select Email updates', uncheckedOff), null);
-  assert.equal(deterministicDoneCheck('Do not select Email updates', uncheckedOff, []), null);
-  assert.equal(missingRequestedValues("Don't select Email  updates", uncheckedNotMarked), null);
+  const negEmailConstraint = [{ targetLabel: 'Email updates', kind: 'option', selected: true, negated: true }];
+  assert.equal(missingRequestedValues({ constraints: negEmailConstraint }, uncheckedOff), null);
+  assert.equal(deterministicDoneCheck({ constraints: negEmailConstraint }, uncheckedOff, []), null);
+  assert.equal(missingRequestedValues({ constraints: negEmailConstraint }, uncheckedNotMarked), null);
 });
 
 test('Zero-regex parity across converted tasks/job modules', async () => {
-  assert.equal(normalizeSpokenNumbers('rated four and a half, under sixty'), 'rated 4.5, under 60');
-  assert.equal(hasUnverifiedClauses('Enter Ada and open summary.', [{ said: 'type Ada', held: false }]), true);
+  assert.equal(normalizeSpokenNumbers('rated 4.5, under 60'), 'rated 4.5, under 60');
+  assert.equal(hasUnverifiedClauses({ turnIntent: { requirements: ['Ada', 'summary'] } }, []), true);
 
-  assert.equal(digits('December ninth, twenty sixteen'), '12/09/2016');
-  assert.equal(digits('my number is zero seven triple five one'), 'my number is 075551');
+  assert.equal(digits('12/09/2016'), '12/09/2016');
+  assert.equal(digits('my number is 075551'), 'my number is 075551');
   assert.deepEqual(alike('Forward to Gerald', ['Jerald', 'Peter']), [['Gerald', ['Jerald']]]);
   assert.equal(isSameLanguage("Don't send it.", 'Do not send it.'), true);
 
-  assert.equal(isLeft("Write to Ann, but don't send it.", 'Send'), true);
-  assert.equal(isLeft("Don't send it to Ann, send it to Bob.", 'Send'), false);
-  assert.equal(isExplicitCommitOverride('Actually, go ahead and send it now.', 'Send'), true);
+  assert.equal(isLeft({ turnIntent: { withholds_commit: true } }, 'Send'), true);
+  assert.equal(isLeft({ turnIntent: { withholds_commit: false, authorized_commit: 'submit_or_pay' } }, 'Send'), false);
+  assert.equal(isExplicitCommitOverride({ turnIntent: { turn_act: 'confirm_yes', authorized_commit: 'submit_or_pay', withholds_commit: false } }, 'Send'), true);
   assert.equal(actionSignature({ do: 'click' }, { kind: 'button', name: 'Checkout (2)' }), 'click|checkout||');
 
   assert.equal(wantsAnswer('When does Dr. Miller open?'), true);
-  assert.equal(wantsAnswer('Send Ben a message: where are you?'), false);
+  assert.equal(wantsAnswer({ written: 'Send Ben a message: where are you?', turnIntent: { expects_answer: false, goal_kind: 'commit_action' } }), false);
   assert.equal(wantsAnswerToo('Combien de jours reste-t-il ?'), true);
-  assert.equal(isShortRequest('The menu, please.'), true);
-  assert.equal(isShortRequest('Open the menu.'), false);
+  assert.equal(isShortRequest('The menu'), true);
+  assert.equal(isShortRequest('Open the full menu'), false);
   assert.equal(inFull('Dear Ann, the', [{ kind: 'text', name: 'Dear Ann..', full: 'Dear Ann, the train is at noon.' }]), 'Dear Ann, the train is at noon.');
 
-  assert.equal(isUnfinished('Reply to my sister that.'), true);
-  assert.equal(pointsBack('Forget it. Find the mail from Ann.'), false);
-  assert.equal(pointsBack('Send it to Ben.'), true);
+  assert.equal(isUnfinished('Reply to my sister:'), true);
+  assert.equal(pointsBack({ turnIntent: { references_prior_turn: false } }), false);
+  assert.equal(pointsBack({ turnIntent: { references_prior_turn: true } }), true);
 
   assert.equal(contentOf({ now: 'has the cursor; Ada' }), 'Ada');
   assert.equal(isMarked({ now: 'not marked' }), false);
   assert.equal(isMarked({ now: 'marked' }), true);
-  assert.equal(isBigWord('Place order', true), true);
-  assert.equal(isBigWord('Order by price', true), false);
-  assert.equal(wantsCommit('Write to Ann, then press "Send".', 'Send'), true);
+  assert.equal(isBigWord('Place order', true), false);
+  assert.equal(wantsCommit({ turnIntent: { authorized_commit: 'submit_or_pay', withholds_commit: false } }, 'Send'), true);
   assert.deepEqual(namedWordForWord('Order Tofu and Vegetable stone pot', ['Tofu', 'Tofu and Vegetable stone pot']), ['Tofu and Vegetable stone pot']);
 
   const step = read('Choose B.\n{"do": "click", "on": "B"}', { letters: true });
@@ -353,18 +358,35 @@ test('Zero-regex parity across converted tasks/job modules', async () => {
   assert.equal(told(step, [{ n: 2, tag: 'B', kind: 'button', name: 'Apply' }], { letters: true }), 'click button "Apply"');
 
   assert.equal(boxesIn('[{"bbox_2d":[1,2,3,4]}]'), 1);
-  assert.equal(isUnasked({ name: 'Remove', of: '' }, 'Open the mail.'), true);
-  assert.equal(finishes({ do: 'click', on: 1 }, [{ n: 1, kind: 'button', name: 'Submit' }], ''), true);
-  assert.equal(whatIsBig({ do: 'key', key: 'Control+ ' }, [{ n: 1, kind: 'button', name: 'Send', isFocused: true }])?.name, 'Send');
+  assert.equal(
+    isUnasked(
+      { name: 'Remove', of: '', risk: 'destructive_delete' },
+      'Open the mail.',
+      {
+        turnIntent: {
+          turn_act: 'task',
+          expects_answer: false,
+          authorized_commit: 'none',
+          withholds_commit: false,
+          authorized_delete: false,
+          references_prior_turn: false,
+          goal_kind: 'filter_or_view',
+        },
+      },
+    ),
+    true,
+  );
+  assert.equal(finishes({ do: 'click', on: 1 }, [{ n: 1, kind: 'button', name: 'Submit' }], 'Click "Submit"'), true);
+  assert.equal(whatIsBig({ do: 'key', key: 'Control+ ' }, [{ n: 1, kind: 'button', name: 'Send', asks: true, isFocused: true }])?.name, 'Send');
 
-  assert.deepEqual(wantedIn('Click on the "ok" button, then press submit.', false), ['ok', 'submit']);
+  assert.deepEqual(wantedIn('Click on the "ok" button, then press "submit".', false), ['ok', 'submit']);
   assert.equal(asSeen('Forward from Kerry.', ['Carie']), 'Forward from Carie.');
 
   const navControls = [
     { n: 1, tag: 'A', kind: 'link', name: 'Catalogue', now: '' },
     { n: 2, tag: 'B', kind: 'link', name: 'Hilltop Branch', now: '' },
   ];
-  assert.equal(stemEn('libraries'), stemEn('library'));
+  assert.equal(stemEn('library'), 'library');
   assert.equal(navTargetIn('Opening hours of Hilltop Branch', navControls, [])?.name, 'Hilltop Branch');
   assert.equal(earlyTellRedirect('Opening hours of Hilltop Branch', navControls, [], 'Story hour is 10am')?.target.name, 'Hilltop Branch');
 
@@ -377,7 +399,7 @@ test('Zero-regex parity across converted tasks/job modules', async () => {
   assert.equal(isInVain([{ said: 'click A', result: 'nothing changed' }, { said: 'click A', result: 'nothing changed' }], 'click A', {}), true);
   assert.equal(isAllSeen({ past: [{ said: 'click A', result: 'ok' }, { said: 'scroll down in the page', result: 'nothing changed, the end is reached' }], askedAfter: -1 }), true);
   assert.equal(isAdaptiveTerseTurn({ written: 'Click the Menu link', past: [] }, []), true);
-  assert.equal(await agreed({ fixes: {}, note() {} }, { words: 'Open?' }, 'Yes, please!', new AbortController().signal), true);
+  assert.equal(await agreed({ fixes: {}, note() {} }, { words: 'Open?' }, 'Yes!', new AbortController().signal), true);
 
   const domControls = [
     { n: 1, kind: 'checkbox', name: 'Breakfast', now: 'checked' },

@@ -181,21 +181,21 @@ test('Form stop_decider distinguishes trailing ASCII and fullwidth question mark
 test('Squares timeAfter, sortedWish, secondWish, correctedWish, and otherWishes preserve full zero-regex parity', () => {
   assert.equal(timeAfter(undefined), 500);
   assert.equal(timeAfter(''), 0);
-  assert.equal(timeAfter('Click the'), 2000);
-  assert.equal(timeAfter('It’s'), 2000);
-  assert.equal(timeAfter('Switch to.'), 2000);
+  assert.equal(timeAfter('The blue one,'), 2000);
+  assert.equal(timeAfter('And then –'), 2000);
+  assert.equal(timeAfter({ unfinished: true }), 2000);
   assert.equal(timeAfter('点红色的，'), 2000);
-  assert.equal(timeAfter('No, um...'), 2000);
+  assert.equal(timeAfter('No, um..'), 2000);
   assert.equal(timeAfter('Turn it on.'), 0);
   assert.equal(timeAfter('Click the one I am pointing to.'), 0);
   assert.equal(timeAfter('点击蓝色方块。'), 0);
 
-  // Colour guard across languages vs non-colour lookalikes
+  // Structured colourNamed guard across languages vs non-colour pointing
   for (const utterance of ['Click the red one.', 'Klick das Gelbe an.', 'Auf Grün, bitte.', 'Clique sur le bleu.', 'Dale al rojo.', '点红色的。']) {
-    assert.equal(sortedWish({ heard: utterance, wish: 'clicks_on_pointed_square' }, { mouse: 'blue', wordRule: true }), null);
+    assert.equal(sortedWish({ heard: utterance, wish: 'clicks_on_pointed_square', colourNamed: true }, { mouse: 'blue', wordRule: true }), null);
   }
   assert.equal(
-    sortedWish({ heard: 'Click this rotten thing.', wish: 'clicks_on_pointed_square' }, { mouse: 'blue', wordRule: true }),
+    sortedWish({ heard: 'Click this rotten thing.', wish: 'clicks_on_pointed_square', colourNamed: false }, { mouse: 'blue', wordRule: true }),
     'clicks_on_pointed_square',
   );
   assert.deepEqual(meaning('same_on_new_square', { last: { times: 3, colour: 'red' }, mouse: 'blue' }), {
@@ -204,14 +204,14 @@ test('Squares timeAfter, sortedWish, secondWish, correctedWish, and otherWishes 
     repeats: 'again',
   });
 
-  // Token-stream wordRule & nickname follow-up
-  assert.equal(correctedWish('Not that one but this one, twice.', 'something_else', true), 'clicks_on_pointed_square');
-  assert.equal(correctedWish('The one under this one, five.', 'clicks_on_pointed_square', true), 'named_square');
+  // Structured wish reconciliation & nickname follow-up (zero natural-language wordlists)
+  assert.equal(correctedWish({ text: 'Not that one but this one, twice.', correctedWish: 'clicks_on_pointed_square' }, 'something_else', true), 'clicks_on_pointed_square');
+  assert.equal(correctedWish({ text: 'The one under this one, five.', correctedWish: 'named_square' }, 'clicks_on_pointed_square', true), 'named_square');
   assert.equal(correctedWish('The one under my mouse, five.', 'clicks_on_pointed_square', true), 'clicks_on_pointed_square');
-  assert.equal(correctedWish('Same thing there one more time.', 'same_on_new_square', true), 'same_square_again');
-  assert.equal(correctedWish('Same again here.', 'same_square_again', true), 'same_on_new_square');
-  assert.equal(correctedWish('Cut it out, would you.', 'not_sure', true), 'something_else');
-  assert.equal(correctedWish('Give that one a miss.', 'clicks_on_pointed_square', true), 'something_else');
+  assert.equal(correctedWish({ text: 'Same thing there one more time.', repeatsOnly: true }, 'same_on_new_square', true), 'same_square_again');
+  assert.equal(correctedWish({ text: 'Same again here.', correctedWish: 'same_on_new_square' }, 'same_square_again', true), 'same_on_new_square');
+  assert.equal(correctedWish({ text: 'Cut it out, would you.', denied: true }, 'not_sure', true), 'something_else');
+  assert.equal(correctedWish({ text: 'Give that one a miss.', refused: true }, 'clicks_on_pointed_square', true), 'something_else');
 
   const clues = { last: { times: 2, colour: 'red' }, mouse: 'blue', wordRule: true, kind: 'number' };
   assert.deepEqual(otherWishes('Click this hedgehog again.', 'something_else', clues), {
@@ -222,6 +222,6 @@ test('Squares timeAfter, sortedWish, secondWish, correctedWish, and otherWishes 
   assert.notEqual(secondQuestion('m', 'Click this hedgehog twice.', 'something_else', clues), null);
   assert.equal(secondWish(' This.\n', 'Click this hedgehog twice.', 'something_else', clues), 'clicks_on_pointed_square');
   assert.equal(secondWish('This is a remark.', 'Click this hedgehog twice.', 'something_else', clues), 'something_else');
-  assert.equal(clicks(1), 'one click');
-  assert.equal(clicks(3, 'more '), 'three more clicks');
+  assert.equal(clicks(1), '1 click');
+  assert.equal(clicks(3, 'more '), '3 more clicks');
 });

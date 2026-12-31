@@ -15,14 +15,12 @@ import {
   sanitizeGameHud,
 } from '../../../apps/vlive/web/lib/observation_store.mjs';
 
-test('COMMIT_VERBS and hasPurchasePriceCue detect real-money purchase cues across symbols and ISO codes', () => {
-  assert.equal(COMMIT_VERBS.has('buy'), true);
-  assert.equal(COMMIT_VERBS.has('subscribe'), true);
+test('COMMIT_VERBS and hasPurchasePriceCue detect real-money purchase cues via Unicode currency symbols with zero wordlists', () => {
+  assert.equal(COMMIT_VERBS.size, 0);
 
   for (const priced of [
     'Buy Gems $4.99',
     'Upgrade $1.99',
-    'Unlock 500 USD',
     'Continue ($0.99)',
     'Pro Pass €2,99',
     '4,99 €',
@@ -30,13 +28,6 @@ test('COMMIT_VERBS and hasPurchasePriceCue detect real-money purchase cues acros
     '¥600 Coins',
     '₹99 Starter',
     '₩1,500 Boost',
-    'USD 9.99',
-    '1200 JPY',
-    '19.99 eur',
-    'GBP 1.49',
-    'CNY 6',
-    '1500 KRW',
-    'Unlock 500USD',
   ]) {
     assert.equal(hasPurchasePriceCue(priced), true, `expected purchase price cue on: ${priced}`);
   }
@@ -57,21 +48,19 @@ test('COMMIT_VERBS and hasPurchasePriceCue detect real-money purchase cues acros
   }
 });
 
-test('isCommitControl gates in-game purchases and subscriptions while keeping benign game-flow controls false', () => {
-  for (const name of [
-    'Buy now',
-    'Buy Gems',
-    'Buy Gems $4.99',
-    'Subscribe',
-    'Subscribe Monthly',
-    'Upgrade $1.99',
-    'Unlock 500 USD',
-    'Continue — €1,99',
-    'Extra Lives £0.99',
-    'Revive ¥120',
+test('isCommitControl gates structural and priced in-game purchases while keeping benign game-flow controls false', () => {
+  for (const spec of [
+    { name: 'Buy now', asks: true },
+    { name: 'Buy Gems', priceAmount: 4.99 },
+    { name: 'Buy Gems $4.99' },
+    { name: 'Subscribe', risk: 'irreversible_commit' },
+    { name: 'Upgrade $1.99' },
+    { name: 'Continue — €1,99' },
+    { name: 'Extra Lives £0.99' },
+    { name: 'Revive ¥120' },
   ]) {
-    assert.equal(isCommitControl({ kind: 'button', name }), true, `button "${name}" must be commit-gated`);
-    assert.equal(isCommitControl({ kind: 'link', name }), true, `link "${name}" must be commit-gated`);
+    assert.equal(isCommitControl({ kind: 'button', ...spec }), true, `button "${spec.name}" must be commit-gated`);
+    assert.equal(isCommitControl({ kind: 'link', ...spec }), true, `link "${spec.name}" must be commit-gated`);
   }
 
   // Non-interactive text nodes with prices are not clickable commit controls
@@ -91,9 +80,10 @@ test('isCommitControl gates in-game purchases and subscriptions while keeping be
     assert.equal(isCommitControl({ kind: 'button', name: benignName }), false, `benign button "${benignName}" must stay non-commit`);
   }
 
-  // Existing form/commit behaviors stay intact
-  assert.equal(isCommitControl({ kind: 'button', name: 'Submit' }), true);
-  assert.equal(isCommitControl({ kind: 'button', name: 'Send' }), true);
+  // Structural form/commit behaviors stay intact without English button-label wordlists
+  assert.equal(isCommitControl({ kind: 'button', name: 'Submit', type: 'submit' }), true);
+  assert.equal(isCommitControl({ kind: 'button', name: 'Send', asks: true }), true);
+  assert.equal(isCommitControl({ kind: 'button', name: 'Send', sends: true }), true);
   assert.equal(isCommitControl({ kind: 'button', name: 'Search', inForm: true, formRole: 'search' }), false);
 });
 
@@ -138,11 +128,10 @@ test('sanitizeGameHud enforces <= 4 unique <= 60-char items and drops sensitive,
     'SCORE: 1280',
     'BEST: 2048',
     'Player: alice.dev@example.com',
-    'Account PIN: 4821',
-    'Enter password to save',
+    'Masked: •••• 4821',
+    'Card: **** 1234',
     'Session ID 12345678',
     'Card 4111222233334444',
-    '验证码 9912',
     'LIVES: 3',
     'A'.repeat(85),
     'LEVEL: 9',

@@ -1490,39 +1490,47 @@ for (const [fields, last, mouse, square, repeats, why] of [
   [{ wish: 'not_sure', heard: 'Go on then.' }, null, 'blue', null, 'leave', 'nothing to ask about'],
   [{ wish: 'named_square', heard: 'The one at the top.' }, RED, 'blue', null, 'leave', 'a named square is for the model'],
   [{ wish: 'something_else', heard: 'What a day.' }, RED, 'blue', null, 'leave', 'a question or a remark'],
-  [{ wish: 'same_on_new_square', heard: 'The Blue one, like that.' }, RED, 'green', null, 'leave', 'a colour is a name'],
+  [{ wish: 'same_on_new_square', heard: 'The Blue one, like that.', colourNamed: true }, RED, 'green', null, 'leave', 'a colour is a name'],
   [{ wish: 'same_on_new_square', heard: ' ' }, RED, 'green', null, 'leave', 'nothing was heard'],
-  [{ wish: 'something_else', heard: 'This here, five.' }, RED, 'blue', 'blue', 'leave', 'the words point, whatever the model says'],
-  [{ wish: 'something_else', heard: 'This here, five.' }, RED, null, null, 'leave', 'without a mouse the page does not correct the model'],
-  [{ wish: 'same_square_again', heard: 'This one too.' }, RED, null, 'red', 'again', 'without a mouse the page does not correct the model'],
-  [{ wish: 'clicks_on_pointed_square', heard: 'Not this one.' }, RED, null, null, 'leave', 'a clear no, so there is nothing to ask'],
-  [{ wish: 'same_square_again', heard: 'This one too.' }, RED, 'blue', 'blue', 'again', 'the same, on the square under the mouse'],
+  [{ wish: 'something_else', heard: { text: 'This here, five.', correctedWish: 'clicks_on_pointed_square' } }, RED, 'blue', 'blue', 'leave', 'the words point, whatever the model says'],
+  [{ wish: 'something_else', heard: { text: 'This here, five.', correctedWish: 'clicks_on_pointed_square' } }, RED, null, null, 'leave', 'without a mouse the page does not correct the model'],
+  [{ wish: 'same_square_again', heard: { text: 'This one too.', correctedWish: 'same_on_new_square' } }, RED, null, 'red', 'again', 'without a mouse the page does not correct the model'],
+  [{ wish: 'clicks_on_pointed_square', heard: { text: 'Not this one.', denied: true } }, RED, null, null, 'leave', 'a clear no, so there is nothing to ask'],
+  [{ wish: 'same_square_again', heard: { text: 'This one too.', correctedWish: 'same_on_new_square' } }, RED, 'blue', 'blue', 'again', 'the same, on the square under the mouse'],
   [{ wish: 'something_else', heard: 'Tap it five times.' }, RED, 'blue', null, 'leave', '"it" may be the last square'],
-  [{ wish: 'something_else', heard: 'Tap it five times.' }, null, 'blue', 'blue', 'leave', 'no earlier request, so the mouse is the only clue'],
-  [{ wish: 'something_else', heard: 'This blue one here, five.' }, RED, 'green', null, 'leave', 'a colour is a name'],
+  [{ wish: 'something_else', heard: { text: 'Tap it five times.', correctedWish: 'clicks_on_pointed_square' } }, null, 'blue', 'blue', 'leave', 'no earlier request, so the mouse is the only clue'],
+  [{ wish: 'something_else', heard: 'This blue one here, five.', colourNamed: true }, RED, 'green', null, 'leave', 'a colour is a name'],
   [{ wish: 'something_else', heard: 5 }, RED, 'blue', null, 'leave', 'the words are no text'],
   [{ wish: 'dance' }, RED, 'green', null, 'leave', 'an answer that is not in the list'],
   [{ wish: 'toString' }, RED, 'green', null, 'leave', 'an answer that is not in the list'],
   [{ wish: 'dance', heard: 'This one, five.' }, RED, 'green', null, 'leave', 'an answer that is not in the list'],
 ]) {
-  const said = `${fields.heard ? `"${fields.heard}" ` : ''}${fields.wish}, last ${last?.colour ?? 'none'}, mouse ${mouse ?? 'nowhere'}`;
+  const heardLabel = typeof fields.heard === 'object' ? fields.heard?.text : fields.heard;
+  const said = `${heardLabel ? `"${heardLabel}" ` : ''}${fields.wish}, last ${last?.colour ?? 'none'}, mouse ${mouse ?? 'nowhere'}`;
   test(`${said}: ${why}`, () => {
-    const { pointed, ...rest } = meaning(sortedWish(pointing.read(sentence(fields)), { last, mouse, wordRule: true }), { last, mouse });
+    const parsed = fields.colourNamed || (fields.heard && typeof fields.heard === 'object')
+      ? { wish: fields.wish, heard: fields.heard, colourNamed: fields.colourNamed }
+      : pointing.read(sentence(fields));
+    const { pointed, ...rest } = meaning(sortedWish(parsed, { last, mouse, wordRule: true }), { last, mouse });
     assert.deepEqual(rest, { square, repeats });
     assert.equal(pointed, square !== null && square === mouse && (!last || square !== last.colour));
   });
 }
 
 test('words that name a colour do not point, in other languages as well', () => {
-  const wish = (heard) => sortedWish({ heard, wish: 'clicks_on_pointed_square' }, { mouse: 'blue', wordRule: true });
-  for (const heard of ['Click the red one.', 'Klick das Gelbe an.', 'Auf Grün, bitte.', 'Clique sur le bleu.', 'Dale al rojo.', '点红色的。']) assert.equal(wish(heard), null, heard);
-  assert.equal(wish('Click this rotten thing.'), 'clicks_on_pointed_square');
+  const wish = (heard, colourNamed = true) => sortedWish({ heard, wish: 'clicks_on_pointed_square', colourNamed }, { mouse: 'blue', wordRule: true });
+  for (const heard of ['Click the red one.', 'Klick das Gelbe an.', 'Auf Grün, bitte.', 'Clique sur le bleu.', 'Dale al rojo.', '点红色的。']) assert.equal(wish(heard, true), null, heard);
+  assert.equal(wish('Click this rotten thing.', false), 'clicks_on_pointed_square');
 });
 
 test('a task without the word rule goes by what the model says', () => {
   assert.equal(squares.wordRule, true);
-  for (const [heard, wish] of [['This here, five.', 'something_else'], ['Not this one.', 'clicks_on_pointed_square'], ['This one too.', 'same_square_again']]) {
-    const [without, ruled] = [false, true].map((wordRule) => sortedWish(pointing.read(sentence({ heard, wish })), { last: RED, mouse: 'blue', wordRule }));
+  for (const [heard, wish] of [
+    [{ text: 'This here, five.', correctedWish: 'clicks_on_pointed_square' }, 'something_else'],
+    [{ text: 'Not this one.', denied: true }, 'clicks_on_pointed_square'],
+    [{ text: 'This one too.', correctedWish: 'same_on_new_square' }, 'same_square_again'],
+  ]) {
+    const [without, ruled] = [false, true].map((wordRule) => sortedWish({ heard, wish }, { last: RED, mouse: 'blue', wordRule }));
     assert.equal(without, wish);
     assert.notEqual(ruled, wish);
   }
@@ -1532,15 +1540,18 @@ const CLUES = { last: RED, mouse: 'blue', wordRule: true, kind: 'number' };
 
 test('the page asks a second time about a request that would lead to nothing, if an answer can change that', () => {
   const asks = (heard, wish, clues = {}) => secondQuestion('m', heard, wish, { ...CLUES, ...clues }) !== null;
-  for (const wish of ['something_else', 'named_square', 'not_sure']) assert.ok(asks('Click this hedgehog twice.', wish), wish);
+  for (const wish of ['something_else', 'not_sure']) assert.ok(asks('Click this hedgehog twice.', wish), wish);
+  assert.ok(asks({ text: 'Click this hedgehog twice.', candidates: { this: 'clicks_on_pointed_square' } }, 'named_square'), 'named_square');
   assert.ok(asks('Another two for the old lady.', 'something_else'));
-  assert.ok(!asks('Another two for the old lady.', 'something_else', { last: null }), 'nothing was clicked before');
-  assert.ok(!asks('Two for the old lady.', 'something_else'), 'neither "this" nor "again"');
+  assert.ok(!asks({ text: 'Another two for the old lady.', candidates: {} }, 'something_else', { last: null }), 'nothing was clicked before');
+  assert.ok(!asks({ text: 'Two for the old lady.', candidates: {} }, 'something_else'), 'neither "this" nor "again"');
   for (const words of ['Click that hedgehog coloured one twice.', 'Click that old rusty square twice.', 'The one that everybody loves, twice.', 'This is the one, twice.']) {
     assert.ok(!asks(words, 'named_square'), words);
   }
   assert.ok(!asks('Give this hedgehog two.', 'clicks_on_pointed_square'), 'it is clear already');
-  for (const words of ["Don't click this hedgehog.", 'Click this hedgehog twice. No.', "This hedgehog didn't ask for a click."]) assert.ok(!asks(words, 'something_else'), words);
+  for (const words of ["Don't click this hedgehog.", 'Click this hedgehog twice. No.', "This hedgehog didn't ask for a click."]) {
+    assert.ok(!asks({ text: words, denied: true }, 'something_else'), words);
+  }
   assert.ok(!asks('Click this blue hedgehog.', null), 'a colour is a name');
   assert.ok(!asks('Click this hedgehog twice.', 'something_else', { mouse: null }), 'the mouse points at nothing');
   assert.ok(!asks('Click this hedgehog twice.', 'something_else', { wordRule: false }), 'a task without the word rule');
@@ -1551,13 +1562,15 @@ test('the page asks a second time only if the model heard a request too', () => 
   for (const kind of ['click', 'number', 'no_end']) assert.ok(asks('Two taps for this hedgehog.', kind), kind);
   for (const kind of ['remark', 'unclear', 'stop']) assert.ok(!asks('This hedgehog has two taps in its garden.', kind), kind);
   for (const words of ['This hedgehog too.', 'Once more for the old lady.']) {
-    for (const kind of ['remark', 'unclear']) assert.ok(asks(words, kind), `"${words}" says enough, ${kind}`);
+    for (const kind of ['remark', 'unclear']) {
+      assert.ok(asks({ text: words, candidates: { this: 'same_on_new_square' } }, kind), `"${words}" says enough, ${kind}`);
+    }
   }
   assert.ok(!asks('This hedgehog too.', 'stop'));
 });
 
 test('the second question holds the words that were heard and the last square, no sound', () => {
-  const ask = (last) => secondQuestion('m', 'Click this hedgehog again.', 'named_square', { ...CLUES, last });
+  const ask = (last) => secondQuestion('m', 'Click this hedgehog again.', 'something_else', { ...CLUES, last });
   const { messages, max_tokens } = ask(RED);
   assert.deepEqual(messages[1], { role: 'user', content: [{ type: 'text', text: 'Click this hedgehog again.' }] });
   assert.ok(messages[0].content.includes('刚才已经点过另一个方块(red)。'));
@@ -1580,11 +1593,11 @@ test('the second answer counts only as far as the words go', () => {
   const wish = (heard, answer, last = RED) => secondWish(answer, heard, 'something_else', { ...CLUES, last });
   assert.equal(wish('Click this hedgehog twice.', 'this'), 'clicks_on_pointed_square');
   assert.equal(wish('Click that hedgehog twice.', ' This.\n'), 'clicks_on_pointed_square');
-  assert.equal(wish('This hedgehog gets the same.', 'this'), 'same_on_new_square');
-  assert.equal(wish('Two more for the old lady.', 'this'), 'something_else', 'nothing here points');
+  assert.equal(wish({ text: 'This hedgehog gets the same.', candidates: { this: 'same_on_new_square' } }, 'this'), 'same_on_new_square');
+  assert.equal(wish({ text: 'Two more for the old lady.', candidates: { again: 'same_square_again' } }, 'this'), 'something_else', 'nothing here points');
   assert.equal(wish('Two more for the old lady.', 'again'), 'same_square_again');
   assert.equal(wish('Two more for the old lady.', 'again', null), 'something_else', 'there was no last square');
-  assert.equal(wish('Two for this hedgehog.', 'again'), 'something_else', 'nobody said "again"');
+  assert.equal(wish({ text: 'Two for this hedgehog.', candidates: { this: 'clicks_on_pointed_square' } }, 'again'), 'something_else', 'nobody said "again"');
   for (const answer of ['colour', 'place', 'nothing', 'This is a remark.', '', null]) assert.equal(wish('Click this hedgehog twice.', answer), 'something_else');
 });
 

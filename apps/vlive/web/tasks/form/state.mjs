@@ -263,9 +263,11 @@ export class Form {
 }
 
 const formRefusal = (form) => form.refusal;
-for (const name of ['isMoved', 'counted', 'sorted', 'listed', 'weighed', 'lacks', 'doubts', 'unsure', 'transcribed', 'unheard', 'differs', 'changed']) {
-  Form.prototype[name] = function (...args) {
-    return reconcile[name](this, ...args);
-  };
+for (const [name, fn] of Object.entries(reconcile)) {
+  if (name !== 'isSame' && typeof fn === 'function' && !Object.hasOwn(Form.prototype, name)) {
+    Form.prototype[name] = function (...args) {
+      return fn(this, ...args);
+    };
+  }
 }
 Form.prototype.isSame = reconcile.isSame;

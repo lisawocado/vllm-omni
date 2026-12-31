@@ -104,11 +104,12 @@ export function isPanOrMaskedSecret(raw) {
 
 export function isSensitiveControl(ctrl) {
   if (!ctrl || typeof ctrl !== 'object') return false;
-  if (ctrl.redacted === true || ctrl.isPersonal === true || ctrl.personal === true) return true;
+  if (ctrl.redacted === true) return true;
   const cType = String(ctrl.inputType ?? ctrl.controlType ?? ctrl.type ?? '').trim().toLowerCase();
   if (cType && NON_SENSITIVE_TYPES.has(cType)) return false;
   const kind = String(ctrl.kind ?? '').trim().toLowerCase();
   if (Object.hasOwn(ALWAYS_NON_SENSITIVE_KINDS, kind) || kind.split(' ')[0] === 'drawn') return false;
+  if (ctrl.isPersonal === true || ctrl.personal === true) return true;
   if (cType === 'password' || kind === 'password' || kind === 'password field') return true;
   const auto = String(ctrl.autocomplete ?? '').trim().toLowerCase();
   if (auto && auto.split(' ').some((p) => p && (SENSITIVE_AUTOCOMPLETE.has(p) || p.startsWith('cc-') || p.startsWith('transaction-')))) return true;
@@ -212,7 +213,7 @@ export function hasPurchasePriceCue(text) {
 
 export function isCommitControl(ctrl) {
   if (!ctrl || typeof ctrl !== 'object') return false;
-  if (ctrl.asks === true || HIGH_RISK_CONTROLS.has(ctrl.risk)) return true;
+  if (ctrl.asks === true || ctrl.sends === true || HIGH_RISK_CONTROLS.has(ctrl.risk)) return true;
   const [cType, fMethod, kind] = [String(ctrl.controlType ?? ctrl.type ?? '').toLowerCase(), String(ctrl.formMethod ?? '').toLowerCase(), String(ctrl.kind ?? '').toLowerCase()];
   const nonSearch = ctrl.asks !== false && ctrl.enter !== 'shows' && fMethod !== 'get' && String(ctrl.formRole ?? '').toLowerCase() !== 'search';
   if ((cType === 'submit' || (ctrl.inForm === true && kind.startsWith('button') && cType !== 'button' && cType !== 'reset')) && nonSearch) return true;
@@ -279,7 +280,8 @@ export function hasDeliveryProof(obs, recipientHint = '') {
 
 export function hasExistingControlDelta(sourceObs, postObs) {
   if (!sourceObs || !postObs) return false;
-  const [before, after] = [(sourceObs.controls ?? []).filter((c) => c && c.n !== 0 && !c.restless), (postObs.controls ?? []).filter((c) => c && c.n !== 0)];
+  const isNode = (c) => Boolean(c && !(c.n === 0 && c.kind === 'page') && (c.n !== 0 || c.id !== undefined));
+  const [before, after] = [(sourceObs.controls ?? []).filter((c) => isNode(c) && !c.restless), (postObs.controls ?? []).filter(isNode)];
   if (!before.length) return false;
   const keyOf = (c) => (c.id !== undefined && c.id !== null ? `id:${c.id}` : `ord:${c.kind ?? ''}:${c.tag ?? c.n ?? ''}`);
   const afterMap = new Map(after.map((c) => [keyOf(c), c]));

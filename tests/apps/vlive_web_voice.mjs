@@ -391,13 +391,19 @@ test('JobLoop standing exposes read-only ground-truth record for waited ("don’
   };
   const agent = new JobAgent({
     screen,
-    task: jobTask,
+    task: { ...jobTask, fixes: { ...jobTask.fixes, universalIntent: true } },
     send() {},
     screenshot: () => 'data:image/png;base64,AAA',
     note() {},
     recorded: () => [],
     end() {},
-    ask: async () => replies.shift() ?? '{"do":"done"}',
+    ask: async (parts) => {
+      if (parts?.response_format?.json_schema?.name === 'turn_intent') {
+        return JSON.stringify({ turn_act: 'task', expects_answer: false, authorized_commit: 'none', withholds_commit: true, authorized_delete: false, references_prior_turn: false, goal_kind: 'prepare_or_cart', requirements: ['Hi'], requested_quantity: 1, uncertain: false });
+      }
+      if (parts?.response_format?.json_schema?.name === 'control_risk') return '{"risk":"irreversible_commit"}';
+      return replies.shift() ?? '{"do":"done"}';
+    },
   });
 
   await agent.typed("Write Hi in Message, but don't send it");

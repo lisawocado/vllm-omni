@@ -28,7 +28,7 @@ const button = (n, tag, name) => ({
 
 function makeHarness({
   fixes = {},
-  controls = [button(1, 'A', 'Add paint'), button(2, 'B', 'Add coffee'), button(3, 'C', 'Submit')],
+  controls = [button(1, 'A', 'Add paint'), button(2, 'B', 'Add coffee'), { ...button(3, 'C', 'Submit'), asks: true }],
   onStep,
   onTalk,
   onJoined,

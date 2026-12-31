@@ -222,7 +222,7 @@ test('Static invariants: 0 regexes, <= 450 lines, optional debugger permission, 
     assert.deepEqual(scanJsSource(src, rel).sites, [], `${rel} must contain 0 regexes`);
     if (rel.endsWith('.mjs')) assert.ok(countLines(src) <= 450, `${rel} must stay <= 450 lines`);
   }
-  assert.deepEqual([MANIFEST.permissions, MANIFEST.optional_permissions], [['activeTab', 'scripting', 'sidePanel'], ['tabs', 'debugger']]);
+  assert.deepEqual([MANIFEST.permissions, MANIFEST.optional_permissions], [['activeTab', 'scripting', 'sidePanel'], ['tabs']]);
   for (const src of [CHROME_TAB_SRC, USER_SRC]) {
     assert.equal(src.includes('.click(') || src.split('.value =').slice(1).some((after) => !after.startsWith('=')), false);
   }
