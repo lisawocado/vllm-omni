@@ -9,33 +9,38 @@
 import { detectWritingScripts, normalizeTokens } from '../../lib/text.mjs';
 
 const STOPPED_TEXT = 'I stopped. Say “go on”, or what to do instead.';
+const QUESTION_PUNCT = '?？؟¿;՞';
 const textPart = (words) => ({ type: 'text', text: words });
-const READ_COMPARE_CUES = ['?', '？', 'how many', 'count ', 'compare', 'cheapest', 'most expensive', 'lowest', 'highest', 'read ', 'tell me', 'what is', 'which ', '多少', '几个', '读出', '念出', '告诉我', '最便宜', '最贵', '比较'];
-const GENERIC_STEP1_WORDS = new Set(['the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'your', 'click', 'press', 'open', 'check', 'find', 'show', 'view', 'read', 'tell', 'look', 'page', 'item', 'list', 'form', 'more', 'back', 'next']);
 let findDepsCache = null;
 
 const normNfc = (raw) => String(raw ?? '').normalize('NFC');
 const normWords = (raw) => normalizeTokens(normNfc(raw)).join(' ');
+const hasUnspacedScript = (text) => {
+  const scripts = detectWritingScripts(text);
+  return scripts.has('Han') || scripts.has('Hiragana') || scripts.has('Katakana') || scripts.has('Thai');
+};
 
 function hasDirectOpenControlMatch(line, controls) {
   const normLine = normWords(line);
   if (!normLine) return false;
   const padded = ` ${normLine} `;
-  const lineTokens = new Set(normLine.split(' ').filter((w) => w.length >= 4 && !GENERIC_STEP1_WORDS.has(w)));
+  const lineTokens = new Set(normLine.split(' ').filter((w) => w.length >= 4));
   for (const c of controls) {
     if (!c?.n || c.out || (c.kind !== 'link' && !c.leads)) continue;
     const ln = normWords(c.name);
     if (!ln) continue;
-    if (ln.length >= 3 && padded.includes(` ${ln} `)) return false;
-    if (ln.split(' ').some((w) => w.length >= 4 && lineTokens.has(w))) return false;
+    const unspaced = hasUnspacedScript(c.name);
+    if ((unspaced && ln.length >= 2 && normLine.includes(ln)) || (!unspaced && ln.length >= 3 && padded.includes(` ${ln} `))) return false;
+    if (!unspaced && ln.split(' ').some((w) => w.length >= 4 && lineTokens.has(w))) return false;
   }
   for (const c of controls) {
     if (!c?.n || c.out || c.kind === 'link' || c.leads || c.kind === 'page' || c.kind === 'text' || c.kind === 'scroll area') continue;
-    const cn = normWords(c.name || c.of);
+    const rawLabel = c.name || c.of || '';
+    const cn = normWords(rawLabel);
     if (!cn) continue;
-    const hasCjk = [...cn].some((ch) => (ch.codePointAt(0) ?? 0) >= 0x3040);
-    if ((hasCjk && cn.length >= 2 && normLine.includes(cn)) || (!hasCjk && cn.length >= 3 && padded.includes(` ${cn} `))) return true;
-    if (!hasCjk && cn.split(' ').some((w) => w.length >= 4 && lineTokens.has(w))) return true;
+    const unspaced = hasUnspacedScript(rawLabel);
+    if ((unspaced && cn.length >= 2 && normLine.includes(cn)) || (!unspaced && cn.length >= 3 && padded.includes(` ${cn} `))) return true;
+    if (!unspaced && cn.split(' ').filter((w) => w.length >= 4).length > 0 && cn.split(' ').filter((w) => w.length >= 4).every((w) => lineTokens.has(w))) return true;
   }
   return false;
 }
@@ -69,29 +74,25 @@ function ffLooksLikeJsonStep(raw) {
   return tail.startsWith('"');
 }
 
-function ffNeedsTranslation(own, ctx = null) {
+export function ffNeedsTranslation(own, ctx = null) {
   const nfc = normNfc(own);
-  if (!nfc) return false;
+  if (!nfc || ![...nfc].some((c) => c.trim())) return false;
   const caps = ctx?.listenerCapabilities ?? ctx?.capabilities ?? null;
-  if (caps?.translatesToEnglish === true || caps?.multilingualDirect === true) return false;
+  if (caps?.translatesToEnglish === true || caps?.multilingualDirect === true || caps?.requiresTranslation === false) return false;
   if (caps?.requiresTranslation === true) return true;
-  return [...detectWritingScripts(nfc)].some((script) => script !== 'Latin');
+  const explicitLang = String(ctx?.language ?? ctx?.locale ?? caps?.language ?? caps?.sourceLanguage ?? '').trim().toLowerCase();
+  if (explicitLang === 'en' || explicitLang.startsWith('en-')) return false;
+  return true;
 }
 
 export function ffPrelookScreen(screen) {
   if (!screen || typeof screen.look !== 'function') return Promise.resolve(null);
   const origLook = screen.look;
-  if (String(origLook).includes('lookFresh')) {
+  if (origLook.__ffPrelook || String(origLook).includes('#lookFresh(')) {
     return Promise.resolve().then(() => origLook.call(screen));
   }
   if (screen.__ffPrelookInFlight) return screen.__ffPrelookInFlight;
   let consumed = false;
-  const p = Promise.resolve()
-    .then(() => origLook.call(screen))
-    .finally(() => {
-      if (screen.__ffPrelookInFlight === p) screen.__ffPrelookInFlight = null;
-      if (screen.look === wrappedPrelook) screen.look = origLook;
-    });
   function wrappedPrelook(...args) {
     screen.look = origLook;
     if (!consumed) {
@@ -100,6 +101,13 @@ export function ffPrelookScreen(screen) {
     }
     return origLook.apply(screen, args);
   }
+  Object.defineProperty(wrappedPrelook, '__ffPrelook', { value: true });
+  const p = Promise.resolve()
+    .then(() => origLook.call(screen))
+    .finally(() => {
+      if (screen.__ffPrelookInFlight === p) screen.__ffPrelookInFlight = null;
+      if (screen.look === wrappedPrelook) screen.look = origLook;
+    });
   screen.__ffPrelookInFlight = p;
   screen.look = wrappedPrelook;
   return p;
@@ -248,15 +256,22 @@ export function ffNeedsDeferredFind(ctx, job) {
   if (job.isAway || job.doubted?.length || job.unopened?.length || job.judged || job.openTold?.length) return true;
   const last = job.past.at(-1);
   if (!last) return false;
-  const said = String(last.said ?? '');
-  const res = String(last.result ?? '');
+  const firstSaid = normalizeTokens(last.said ?? '')[0] ?? '';
+  const st = last.outcome?.status ?? last.driverReceipt?.status ?? last.receiptStatus ?? '';
+  const code = last.outcome?.code ?? last.driverReceipt?.code ?? '';
+  const rToks = normalizeTokens(last.result ?? '');
   return Boolean(
     last.held ||
-      said.startsWith('scroll ') ||
-      said === 'wait' ||
-      res.startsWith('nothing changed') ||
-      res.startsWith('nothing was done') ||
-      res.startsWith('not done yet'),
+      last.step?.do === 'scroll' ||
+      last.step?.do === 'wait' ||
+      firstSaid === 'scroll' ||
+      firstSaid === 'wait' ||
+      (st && st !== 'ok') ||
+      code === 'NO_CHANGE' ||
+      code === 'REFUSED' ||
+      rToks[0] === 'nothing' ||
+      rToks[0] === 'not' ||
+      rToks[0] === 'refused',
   );
 }
 
@@ -314,10 +329,10 @@ export function ffShouldConcise(fixes, job, past, written, isQuestionFn) {
   if (job?.watchConcise) return true;
   if (!fixes?.fastFirst) return false;
   if ((past?.length ?? 0) > 0 || job?.doubted?.length || job?.isBare) return false;
+  const ti = job?.turnIntent;
+  if (ti && (ti.expects_answer === true || ti.turn_act === 'answer_question' || ti.goal_kind === 'answer_question')) return false;
   const nfc = normNfc(written);
-  const low = nfc.toLowerCase();
-  const folded = ` ${normWords(nfc)} `;
-  if (READ_COMPARE_CUES.some((cue) => low.includes(cue) || (cue.trim().length >= 3 && folded.includes(` ${normWords(cue)} `)))) return false;
-  if (fixes.tell && typeof isQuestionFn === 'function' && isQuestionFn(nfc, { ...fixes, careful: true })) return false;
+  if ([...nfc].some((ch) => QUESTION_PUNCT.includes(ch))) return false;
+  if (fixes.tell && typeof isQuestionFn === 'function' && isQuestionFn(ti ? job : nfc, { ...fixes, careful: true })) return false;
   return true;
 }

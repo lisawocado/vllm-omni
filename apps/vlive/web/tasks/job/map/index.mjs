@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// The switch `map`: a page is more than a list of buttons and words. A table is told as rows and columns, with its empty cells,
-// and a step can go to a cell by its row and column. Inside of a drawing it goes to whatever the model describes: a question of
-// its own, in the way this model points by itself, then finds the place on a larger picture of the drawing alone.
+// The switch `map`: table, grid, board, and canvas coordinate grounding, row/column serialization, and cell step resolution
+// (zero regexes, zero natural-language word lists).
 import { bare, colourOf, normalizeTokens, segmentGraphemes, wordTokens } from '../../../lib/text.mjs';
 import { drawings, reply, tables } from '../../../models/index.mjs';
 import { DAY, daysFacts, isCalendar, ORDINAL, weekdayIndexOf } from './days.mjs';
@@ -24,6 +23,7 @@ const isAsciiAlpha = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 const isAsciiUpper = (c) => c >= 'A' && c <= 'Z';
 const isAsciiWord = (c) => isAsciiAlpha(c) || isAsciiDigit(c) || c === '_';
 const isSpace = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r';
+const isFieldKind = (kind = '') => String(kind).split(' ').at(-1) === 'field';
 
 function shownIn(cell, inside, isBoard, held) {
   const { text, colour, isMarked, beside } = cell;
@@ -42,7 +42,7 @@ function usualLook(grid, looks) {
 
 function isNumberCell({ text }) {
   const s = String(text ?? '');
-  let i = 0, wCount = 0;
+  let [i, wCount] = [0, 0];
   while (i < s.length && !isAsciiWord(s[i])) i += 1;
   if (i >= s.length || !isAsciiDigit(s[i])) return false;
   while (i < s.length && (isAsciiDigit(s[i]) || s[i] === '.' || s[i] === ',')) i += 1;
@@ -77,27 +77,9 @@ const isPlan = ({ kind, grid }) => {
   return kind === 'board' || isCalendar(grid) || (isAlike && !isHeaded(grid));
 };
 
-const CLAUSE_JOINERS = new Set(['and', 'then', 'und', 'dann', 'et', 'puis', 'y', 'luego']);
-function stripLeadingClauseVerbs(text) {
-  const s = String(text ?? '');
-  let out = '', atClauseStart = true, i = 0;
-  while (i < s.length) {
-    if (isSpace(s[i])) { out += s[i++]; continue; }
-    if ('.!?;:'.includes(s[i])) { out += s[i++]; if (i < s.length && isSpace(s[i])) atClauseStart = true; continue; }
-    if (isLetterGrapheme(s[i])) {
-      let j = i + 1;
-      while (j < s.length && isLetterGrapheme(s[j])) j += 1;
-      const word = s.slice(i, j);
-      if (atClauseStart) { out += ' '; atClauseStart = false; }
-      else { out += word; if (CLAUSE_JOINERS.has(word.toLowerCase()) && isSpace(s[j] ?? '')) atClauseStart = true; }
-      i = j;
-    } else { atClauseStart = false; out += s[i++]; }
-  }
-  return out;
-}
-
 function groupsIn(rows, columns, job) {
-  const text = jobTextOf(job), said = ` ${bare(stripLeadingClauseVerbs(text))} `;
+  const text = jobTextOf(job);
+  const said = ` ${bare(text)} `;
   return columns.flatMap((name, column) => {
     const texts = rows.map(({ cells }) => cells.find((cell) => cell.column === column)?.text ?? '');
     const kinds = new Set(texts.filter(Boolean));
@@ -125,8 +107,13 @@ const hasTwoAdjacentLetters = (text) => {
 };
 
 function gridFacts(one, job) {
-  const { grid } = one, { columns } = grid, text = jobTextOf(job), hasJob = Boolean(text || jobRefsOf(job).length);
-  const isTitled = isHeaded(grid), rows = isTitled ? grid.rows.slice(1) : grid.rows, isList = !isPlan(one);
+  const { grid } = one;
+  const { columns } = grid;
+  const text = jobTextOf(job);
+  const hasJob = Boolean(text || jobRefsOf(job).length);
+  const isTitled = isHeaded(grid);
+  const rows = isTitled ? grid.rows.slice(1) : grid.rows;
+  const isList = !isPlan(one);
   const nameOf = (column) => columns[column] || `${column + 1}`;
   const look = ({ colour }) => (colour ? colourOf(colour).name : '');
   const isPlaceToo = columns[0] && kindOfName(columns[0]) === kindOfName(columns[1]);
@@ -134,17 +121,19 @@ function gridFacts(one, job) {
     cells.map((cell) => ({
       row, column: cell.column, wide: cell.wide, deep: cell.deep, text: cell.text || look(cell), look: look(cell),
       hue: cell.colour ? colourOf(cell.colour).hue : '', where: isList ? tables.inRow(name) : tables.atCell(name, nameOf(cell.column)),
-      name, cell, isHead: !isList && !isPlaceToo && !cell.column && cell.text === name,
+      name, cell, isSelf: cell.isSelf === true, isHead: !isList && !isPlaceToo && !cell.column && cell.text === name,
     })),
   );
-  const places = all.filter(({ isHead }) => !isHead), size = { top: 0, rows: rows.length, left: 0, columns: columns.length };
+  const places = all.filter(({ isHead }) => !isHead);
+  const size = { top: 0, rows: rows.length, left: 0, columns: columns.length };
   if (places.length < 4 || (grid.isFlipped && !isList)) return { facts: [] };
-  const mine = isList ? [] : places.filter(({ text: cellText }) => isYou(cellText, job));
-  const isAmount = !hasJob || isAboutAmount(job), isMonth = isCalendar(grid);
-  const order = !isList && !isMonth ? orderOnPlan(places, job) : null, ways = waysIn(job);
+  const mine = isList ? [] : places.filter((p) => isYou(p, job));
+  const [isAmount, isMonth] = [!hasJob || isAboutAmount(job), isCalendar(grid)];
+  const order = !isList && !isMonth ? orderOnPlan(places, job) : null;
+  const waySet = new Set(waysIn(job));
   const mates = (here) => places.filter((p) => p !== here && p.row < here.row + (here.deep ?? 1) && here.row < p.row + (p.deep ?? 1));
   const beyond = (here) =>
-    [...(ways.includes('up') ? [['above', here.row - 1]] : []), ...(ways.includes('down') ? [['below', here.row + (here.deep ?? 1)]] : [])]
+    [...(waySet.has('up') ? [['above', here.row - 1]] : []), ...(waySet.has('down') ? [['below', here.row + (here.deep ?? 1)]] : [])]
       .filter(([, row]) => rows[row] && order?.inRow(row, nameOf))
       .map(([side, row]) => tables.orderInRowBeside(side, rows[row].name, order.inRow(row, nameOf)));
   const across = (here, words) =>
@@ -196,11 +185,12 @@ function gridFacts(one, job) {
 }
 
 export function gridLines(one, controls, nr, room = { letters: MOST_LETTERS }, job = '') {
-  const { kind, name, of, grid } = one, { columns, rows } = grid;
+  const { kind, name, of, grid } = one;
+  const { columns, rows } = grid;
   const thingIn = ({ tag, n }) => tag && controls.find((c) => c.n === n);
   const heldIn = ({ held = [] }) => held.map((n) => controls.find((c) => c.n === n)).filter(Boolean);
   const lookOf = (cell) => shownIn(cell, thingIn(cell), kind === 'board', heldIn(cell));
-  const usual = usualLook(grid, rows.flatMap(({ cells }) => cells.map(lookOf))), isWide = columns.length > MOST_COLUMNS_WITH_EMPTY;
+  const [usual, isWide] = [usualLook(grid, rows.flatMap(({ cells }) => cells.map(lookOf))), columns.length > MOST_COLUMNS_WITH_EMPTY];
   const head = tables.headLine({ kind, nr, name: name || of, isBoard: kind === 'board', rows: rows.length, columns });
   const { facts: all, inRow } = gridFacts(one, job);
   const ends = (one.cut ?? []).map((from) => tables.countedFrom({ above: 'top', below: 'bottom' }[from] ?? from));
@@ -231,7 +221,7 @@ export function mapRules(controls) {
 export const mapExamples = (controls) => [gridsOn(controls).length && tables.CELL_EXAMPLE, drawingsOn(controls).length && drawings.SPOT_EXAMPLE];
 
 function countWhitespaceWords(words) {
-  let count = 0, inWord = false;
+  let [count, inWord] = [0, false];
   for (const ch of String(words ?? '')) if (isSpace(ch)) inWord = false; else if (!inWord) { count += 1; inWord = true; }
   return count;
 }
@@ -247,7 +237,8 @@ const same = (one, other) => plainly(one) === plainly(other);
 const HEAD_ROW_KEYS = new Set(['head', 'header', 'title']);
 
 function cellIn(controls, { row, column, table }) {
-  const all = gridsOn(controls), digitsOnly = (v) => [...String(v)].filter(isAsciiDigit).join('');
+  const all = gridsOn(controls);
+  const digitsOnly = (v) => [...String(v)].filter(isAsciiDigit).join('');
   const chosen = all.length > 1 && table !== undefined ? all.filter((_, index) => String(index + 1) === digitsOnly(table)) : all;
   const grids = chosen.length ? chosen : all;
   if (!grids.length) return { why: reply.NO_TABLE };
@@ -292,7 +283,10 @@ function asSquare(word) {
   if (s.startsWith('(')) s = s.slice(1);
   if (s.endsWith(')')) s = s.slice(0, -1);
   const low = s.toLowerCase().trim();
-  let i = low.startsWith('row') ? 3 : low.startsWith('r') ? 1 : 0;
+  let i = 0;
+  while (i < low.length && isAsciiAlpha(low[i])) i += 1;
+  const pre = low.slice(0, i);
+  if (pre !== '' && pre !== 'r' && pre !== 'row') return undefined;
   while (i < low.length && isSpace(low[i])) i += 1;
   const rStart = i;
   while (i < low.length && isAsciiDigit(low[i])) i += 1;
@@ -301,7 +295,10 @@ function asSquare(word) {
   while (i < low.length && isSpace(low[i])) i += 1;
   if (i < low.length && ',;/ -'.includes(low[i])) i += 1;
   while (i < low.length && isSpace(low[i])) i += 1;
-  i += low.startsWith('column', i) ? 6 : low.startsWith('col', i) ? 3 : low[i] === 'c' ? 1 : 0;
+  const cPreStart = i;
+  while (i < low.length && isAsciiAlpha(low[i])) i += 1;
+  const cPre = low.slice(cPreStart, i);
+  if (cPre !== '' && cPre !== 'c' && cPre !== 'col' && cPre !== 'column') return undefined;
   while (i < low.length && isSpace(low[i])) i += 1;
   const cStart = i;
   while (i < low.length && isAsciiDigit(low[i])) i += 1;
@@ -309,7 +306,10 @@ function asSquare(word) {
   return cStr.length >= 1 && cStr.length <= 3 && i === low.length ? [rStr, cStr] : undefined;
 }
 
-const isUpperTag = (v) => { const s = String(v ?? ''); return (s.length === 1 || s.length === 2) && [...s].every(isAsciiUpper); };
+const isUpperTag = (v) => {
+  const s = String(v ?? '');
+  return (s.length === 1 || s.length === 2) && [...s].every(isAsciiUpper);
+};
 function isMaybeCellCode(raw) {
   const s = String(raw ?? '');
   let i = 0;
@@ -326,12 +326,14 @@ function letteredBy({ row, column }, controls) {
   if (!isUpperTag(row) || column === undefined) return undefined;
   const isNamed = (name) => wordTokens(name).some((word) => word.toLowerCase() === row.toLowerCase());
   const isInTable = ({ grid }) => grid.rows.some(({ name, cells }) => isNamed(name) || cells.some(({ column: at, text }) => at === 0 && isNamed(text))) || grid.columns.some((name) => isNamed(name) || (name && same(name, column)));
-  const one = controls.find(({ n, tag }) => n && tag === row), [name, said] = [bare(one?.name ?? ''), bare(String(column))];
+  const one = controls.find(({ n, tag }) => n && tag === row);
+  const [name, said] = [bare(one?.name ?? ''), bare(String(column))];
   return name && said && (name.includes(said) || said.includes(name)) && !gridsOn(controls).some(isInTable) ? one : undefined;
 }
 
 function letteredIn({ row, column }, controls) {
-  const one = isUpperTag(column) && controls.find(({ n, tag }) => n && tag === column), grids = gridsOn(controls).map(({ grid }) => grid);
+  const one = isUpperTag(column) && controls.find(({ n, tag }) => n && tag === column);
+  const grids = gridsOn(controls).map(({ grid }) => grid);
   if (!one || row === undefined || grids.some(({ columns }) => columns.some((name) => name && same(name, column)))) return undefined;
   return grids.some(({ rows }) => rows.some(({ name, cells }) => same(name, row) && cells.some(({ n, held = [] }) => n === one.n || held.includes(one.n)))) ? one : undefined;
 }
@@ -340,7 +342,8 @@ const EDITABLE_CELL_KINDS = new Set(['dropdown', 'list', 'slider']);
 export function placed(step, controls, cells) {
   const { row, column, table, what, ...rest } = step;
   if (step.do !== 'click' && step.do !== 'type') return { step };
-  const nothing = (why) => ({ why }), toCell = (where) => into(cellIn(controls, where));
+  const nothing = (why) => ({ why });
+  const toCell = (where) => into(cellIn(controls, where));
   const into = ({ cell, where: called, why }) => {
     if (why) return nothing(why);
     if (cell.spot === null) return nothing(reply.nothingAt(called));
@@ -349,7 +352,7 @@ export function placed(step, controls, cells) {
     const inside = cell.tag && controls.find(({ n }) => n === cell.n);
     if (inside) return { step: { ...rest, on: inside.n } };
     const held = (cell.held ?? []).map((n) => controls.find((one) => one.n === n)).filter(Boolean);
-    const fits = held.filter(({ kind }) => step.do === 'click' || String(kind ?? '').includes('field') || EDITABLE_CELL_KINDS.has(kind));
+    const fits = held.filter(({ kind }) => step.do === 'click' || isFieldKind(kind) || EDITABLE_CELL_KINDS.has(kind));
     const isItself = step.do === 'click' && cell.beside && cell.isUsed;
     if (fits.length === 1 && !isItself && (held.length === 1 || step.do === 'type')) return { step: { ...rest, on: fits[0].n } };
     if (held.length && !isItself) return nothing(reply.holdsMore(called, held.map((one) => tables.lettered(one.tag ?? one.n, one.kind, one.name))));

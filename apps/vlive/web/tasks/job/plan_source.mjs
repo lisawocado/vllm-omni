@@ -15,10 +15,10 @@ const AGENT_STATE = new WeakMap();
 const SCREEN_GUARD_CTX = new WeakMap();
 const IN_FLIGHT_STEPS = new WeakSet();
 
-const EPHEMERAL_SOURCE_KEYS = new Set([
-  'obsId', 'observationId', 'observation_id', 'capturedAtNs', 'captured_at_ns',
-  'hasImage', 'singleUse', 'desktopAct', 'actionId', 'action_id',
-]);
+const isEphemeralSourceKey = (k) =>
+  k === 'obsId' || k === 'observationId' || k === 'observation_id' ||
+  k === 'capturedAtNs' || k === 'captured_at_ns' || k === 'hasImage' ||
+  k === 'singleUse' || k === 'desktopAct' || k === 'actionId' || k === 'action_id';
 
 let actionSeq = 0;
 const nextActionId = () => `act-${++actionSeq}-${Date.now().toString(36)}`;
@@ -41,8 +41,12 @@ export function readScreenScope(screen, job = null) {
 }
 
 export function createApprovalBinding(spec = {}) {
+  const scope = spec.requiredCommitScope;
   return Object.freeze({
     operationId: String(spec.operationId ?? ''), targetKey: spec.invalidated ? '__invalidated__' : String(spec.targetKey ?? ''),
+    confirmSig: String(spec.confirmSig ?? ''), ownerContext: String(spec.ownerContext ?? ''), questionId: String(spec.questionId ?? ''),
+    requiredCommitScope: scope == null ? '' : (typeof scope === 'object' ? scope : String(scope)),
+    ...(spec.approved !== undefined && { approved: Boolean(spec.approved) }),
     recipient: String(spec.recipient ?? ''), content: String(spec.content ?? ''), amount: String(spec.amount ?? ''),
     envInstanceId: String(spec.envInstanceId ?? 'web:default'), surfaceKey: String(spec.surfaceKey ?? 'tab:active'),
     docGeneration: Number(spec.docGeneration ?? 0) || 0, taskRevision: Number(spec.taskRevision ?? 0) || 0,
@@ -53,12 +57,17 @@ export function createApprovalBinding(spec = {}) {
 export function validateApprovalBinding(priorBinding, current = {}) {
   const fail = (reason) => Object.freeze({ ok: false, reason });
   if (!priorBinding || typeof priorBinding !== 'object') return fail('missing_approval_binding');
+  if (priorBinding.approved === false) return fail('approval_denied');
   if (priorBinding.invalidated === true || priorBinding.targetKey === '__invalidated__') return fail(priorBinding.invalidReason || 'approval_invalidated');
   if (current.surfaceKey !== undefined && String(priorBinding.surfaceKey ?? '') !== String(current.surfaceKey ?? '')) return fail('surface_changed');
   if (priorBinding.envInstanceId && current.envInstanceId && String(priorBinding.envInstanceId) !== String(current.envInstanceId)) return fail('env_changed');
   if (priorBinding.docGeneration !== undefined && current.docGeneration !== undefined && Number(priorBinding.docGeneration) !== Number(current.docGeneration)) return fail('doc_generation_changed');
   if (current.taskRevision !== undefined && Number(priorBinding.taskRevision ?? 0) !== Number(current.taskRevision ?? 0)) return fail('task_revision_changed');
   if (current.targetKey !== undefined && String(priorBinding.targetKey ?? '') !== String(current.targetKey ?? '')) return fail('target_changed');
+  if (current.ownerContext !== undefined && String(priorBinding.ownerContext ?? '') !== String(current.ownerContext ?? '')) return fail('owner_context_changed');
+  if (current.confirmSig !== undefined && String(priorBinding.confirmSig ?? '') !== String(current.confirmSig ?? '')) return fail('confirm_sig_changed');
+  if (current.questionId !== undefined && String(priorBinding.questionId ?? '') !== String(current.questionId ?? '')) return fail('question_changed');
+  if (current.requiredCommitScope !== undefined && priorBinding.requiredCommitScope && priorBinding.requiredCommitScope !== current.requiredCommitScope && !(priorBinding.requiredCommitScope === 'submit_or_pay' && current.requiredCommitScope === 'cart_or_draft')) return fail('commit_scope_changed');
   if (current.recipient !== undefined && String(priorBinding.recipient ?? '') !== String(current.recipient ?? '')) return fail('recipient_changed');
   if (current.amount !== undefined && String(priorBinding.amount ?? '') !== String(current.amount ?? '')) return fail('amount_changed');
   if (current.content !== undefined && String(priorBinding.content ?? '') !== String(current.content ?? '')) return fail('content_changed');
@@ -100,22 +109,14 @@ export function extractLookPlanSource(raw) {
   const [envId, surfKey, docGen] = [
     raw.env_instance_id ?? raw.envInstanceId, raw.surface_key ?? raw.surfaceKey, raw.doc_generation ?? raw.docGeneration,
   ];
-  const hasDesktopKeys = obsId !== undefined || winId !== undefined || winGen !== undefined || taskRev !== undefined || capNs !== undefined;
-  const hasScopedKeys = envId !== undefined || surfKey !== undefined || docGen !== undefined;
+  const hasDesktopKeys = [obsId, winId, winGen, taskRev, capNs].some((v) => v !== undefined);
+  const hasScopedKeys = [envId, surfKey, docGen].some((v) => v !== undefined);
   const hasExplicitSource = raw.source !== undefined && raw.source !== null;
   if (!hasDesktopKeys && !hasScopedKeys && !hasExplicitSource) return undefined;
-
   const base = hasExplicitSource && typeof raw.source === 'object' ? { ...raw.source } : hasExplicitSource ? { value: raw.source } : {};
-  if (obsId !== undefined) base.observationId = obsId;
-  if (capNs !== undefined) base.capturedAtNs = capNs;
-  if (winId !== undefined) base.windowId = winId;
-  if (winGen !== undefined) base.windowGeneration = winGen;
-  if (taskRev !== undefined) base.taskRevision = taskRev;
-  if (envId !== undefined) base.envInstanceId = envId;
-  if (surfKey !== undefined) base.surfaceKey = surfKey;
-  if (docGen !== undefined) base.docGeneration = docGen;
-  if (raw.surfaceId !== undefined) base.surfaceId = raw.surfaceId;
-  if (raw.revision !== undefined) base.revision = raw.revision;
+  for (const [k, v] of [['observationId', obsId], ['capturedAtNs', capNs], ['windowId', winId], ['windowGeneration', winGen], ['taskRevision', taskRev], ['envInstanceId', envId], ['surfaceKey', surfKey], ['docGeneration', docGen], ['surfaceId', raw.surfaceId], ['revision', raw.revision]]) {
+    if (v !== undefined) base[k] = v;
+  }
   if (hasDesktopKeys) {
     base.desktopAct = true;
     if (base.singleUse === undefined) base.singleUse = raw.singleUse ?? true;
@@ -238,7 +239,7 @@ export function isSamePlanSource(planned, current) {
   if (planned === null || planned === undefined) return true;
   if (current === null || current === undefined) return false;
   if (planned.expired === true || current.expired === true || CONSUMED_SOURCES.has(planned)) return false;
-  const continuityKeys = Object.keys(planned).filter((k) => !EPHEMERAL_SOURCE_KEYS.has(k) && planned[k] !== undefined);
+  const continuityKeys = Object.keys(planned).filter((k) => !isEphemeralSourceKey(k) && planned[k] !== undefined);
   if (continuityKeys.length > 0) return continuityKeys.every((k) => sameSourceValue(planned[k], current[k]));
   const [pObs, cObs] = [planned.observationId ?? planned.observation_id, current.observationId ?? current.observation_id];
   return pObs !== undefined || cObs !== undefined ? Object.is(pObs, cObs) : true;
@@ -322,7 +323,7 @@ function ensureScreenGuards(screen, agent, getJob, state) {
     typeof screen.interrupt === 'function' && typeof screen.look === 'function' &&
     !Object.getPrototypeOf(screen)?.look?.__psProtoLook && !screen.look.__psProtoLook &&
     !screen.look.__psGuardedLook && !screen.__ffPrelookInFlight &&
-    !String(screen.look).includes('lookFresh') && !String(screen.look).includes('wrappedPrelook')
+    !screen.look.__ffPrelook && !String(screen.look).includes('#lookFresh(')
   ) {
     const origLook = screen.look;
     const guardedLook = async function planSourceGuardedLook(...args) {

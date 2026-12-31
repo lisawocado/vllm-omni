@@ -2,19 +2,15 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Multi-utterance, transcript, listed-name, and doubt reconciliation for the T-shirt order form.
-import { detectWritingScripts, hasUnicodeDigit, holds, isWordGrapheme, oneEditAlike, plain, segmentGraphemes } from '../../lib/text.mjs';
+import { detectWritingScripts, holds, oneEditAlike, plain } from '../../lib/text.mjs';
 import { hasMore, isRather, onTheList } from './spelling.mjs';
 
 export const QUESTIONS = { Name: null, City: null, Size: ['Small', 'Medium', 'Large'] };
 export const TEXTS = Object.keys(QUESTIONS).filter((name) => !QUESTIONS[name]);
 
-function isLatin(text) {
-  for (const g of segmentGraphemes(text)) {
-    if (!isWordGrapheme(g) || hasUnicodeDigit(g)) continue;
-    const scripts = detectWritingScripts(g);
-    if (!scripts.has('Latin') || scripts.size > 1) return false;
-  }
-  return true;
+function hasUnspacedScript(text) {
+  const scripts = detectWritingScripts(text);
+  return scripts.has('Han') || scripts.has('Hiragana') || scripts.has('Katakana') || scripts.has('Thai');
 }
 const alike = (one, other) => {
   const [first, second] = [plain(one ?? ''), plain(other ?? '')];
@@ -77,9 +73,27 @@ function fromTheList(form, name, first, second, before) {
   return isOpen || [...before, ...elsewhere].some((value) => alike(value, found)) ? null : found;
 }
 
+function sharesAnyScript(a, b) {
+  for (const s of a) if (b.has(s)) return true;
+  return false;
+}
+
+function recordScripts(rec) {
+  const out = new Set();
+  for (const field of TEXTS) for (const s of detectWritingScripts(rec?.[field] ?? '')) out.add(s);
+  return out;
+}
+
+function isCrossScriptPair(first, second, one, other) {
+  const [sOne, sOther] = [detectWritingScripts(one), detectWritingScripts(other)];
+  if (sOne.size > 0 && sOther.size > 0) return !sharesAnyScript(sOne, sOther);
+  const [rFirst, rSecond] = [recordScripts(first), recordScripts(second)];
+  return rFirst.size > 0 && rSecond.size > 0 && !sharesAnyScript(rFirst, rSecond);
+}
+
 function doubt(name, first, second, held, said) {
   const [one, other] = [first[name] ?? '', second[name] ?? ''];
-  if (alike(one, other) || !isLatin(one)) return null;
+  if (alike(one, other) || isCrossScriptPair(first, second, one, other)) return null;
   if (plain(one) && plain(other)) return `Is the ${name.toLowerCase()} ${one} or ${other}?`;
   const [value, without] = plain(one) ? [one, second] : [other, first];
   const isKnown = [without.unclear, held[name], without === first && said[name]].some((known) => known && alike(known, value));
@@ -111,7 +125,7 @@ function isTyped(form, name, said) {
 }
 
 function isHeard(form, value) {
-  const has = isLatin(value) ? holds : (text, part) => text.includes(part);
+  const has = hasUnspacedScript(value) ? (text, part) => text.includes(part) : holds;
   return form.transcripts.some((sentence) => has(plain(sentence), plain(value)));
 }
 

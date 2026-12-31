@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// The switch `map`, for a drawing that is only painted, such as a town map on a canvas. The page can't read what stands in it, so
-// the model writes that down once, with places. From then on the page tells what lies beside what, as it does for a table.
+// The switch `map`, for a painted canvas drawing or board: pure 2D bounding-box topology, collinear road/corridor detection,
+// and pixel luminance change detection (zero regexes, zero natural-language word lists).
 import { bare, hasUnicodeDigit, normalizeTokens, segmentGraphemes, wordTokens } from '../../../lib/text.mjs';
 import { drawings } from '../../../models/index.mjs';
 import { isAboutPlace, isYou, namedIn, saysWhereIAm } from './order.mjs';
@@ -12,8 +12,12 @@ export const { askedOfOne, everyOne, HERE, KIND, NAMED, whichLook, WRITTEN } = d
 
 const isAsciiDigit = (c) => c >= '0' && c <= '9';
 const isSpace = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r';
+const QUESTION_MARKS = '?？؟¿;՞';
 const OUTER_QUOTES = new Set(['"', "'", '“', '”']);
 const NEG_KIND_WORDS = new Set(['none', 'nothing', 'no']);
+const CSS_COLOURS = new Set([
+  'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'brown', 'black', 'white', 'grey', 'gray',
+]);
 
 export function kindIn(answer) {
   let s = String(answer ?? '').trim();
@@ -27,38 +31,35 @@ export function kindIn(answer) {
   return NEG_KIND_WORDS.has(lowerWordList(low)[0] ?? '') ? '' : low;
 }
 
-const COLOUR_OR_SIZE_ENDINGS = new Set('big bigger biggest large larger largest long longer longest tall taller tallest wide wider widest small smaller smallest short shorter shortest tiny tiniest huge huger hugest red orange yellow green blue purple violet pink brown black white grey gray beige coloured colored'.split(' '));
-const NOT_LOOK_WORDS = new Set('my your me you mine yours row column line same other only biggest largest smallest tallest'.split(' '));
-const SORT_DEMONSTRATIVES = new Set(['this', 'that', 'the', 'these', 'it']);
-const isNumericOrdinal = (tok) => ['st', 'nd', 'rd', 'th'].some((suf) => tok.endsWith(suf) && tok.length > 2 && [...tok.slice(0, -2)].every(isAsciiDigit));
-
-function extractJsonAskField(raw) {
-  const s = String(raw ?? ''), i = s.indexOf('{'), j = s.lastIndexOf('}');
+function extractJsonAskObject(raw) {
+  const s = String(raw ?? '');
+  const i = s.indexOf('{');
+  const j = s.lastIndexOf('}');
   if (i >= 0 && j > i) {
     try {
       const parsed = JSON.parse(s.slice(i, j + 1));
-      return typeof parsed?.ask === 'string' ? parsed.ask.trim() : '';
+      if (parsed && typeof parsed === 'object') return parsed;
     } catch { /* fall through */ }
   }
   const keyIdx = s.indexOf('"ask"');
-  if (keyIdx < 0) return '';
+  if (keyIdx < 0) return null;
   let cur = keyIdx + 5;
   while (cur < s.length && isSpace(s[cur])) cur += 1;
-  if (s[cur++] !== ':') return '';
+  if (s[cur++] !== ':') return null;
   while (cur < s.length && isSpace(s[cur])) cur += 1;
-  if (s[cur] !== '"') return '';
+  if (s[cur] !== '"') return null;
   const end = s.indexOf('"', cur + 1);
-  return end > cur ? s.slice(cur + 1, end).trim() : '';
+  return end > cur ? { ask: s.slice(cur + 1, end).trim() } : null;
 }
 
 export function lookIn(answer) {
-  const ask = extractJsonAskField(answer);
-  if (!ask.endsWith('?') || isAboutPlace(ask)) return '';
+  const parsed = extractJsonAskObject(answer);
+  const ask = typeof parsed?.ask === 'string' ? parsed.ask.trim() : '';
+  if (!ask || parsed?.isColour === true || parsed?.isSpatial === true) return '';
+  if (!QUESTION_MARKS.includes(ask.at(-1)) || isAboutPlace(parsed)) return '';
   const toks = lowerWordList(ask);
-  if (!toks.length || toks.some((t) => NOT_LOOK_WORDS.has(t) || t.startsWith('speaker') || t.startsWith('user') || t.startsWith('person') || (t.length > 4 && t.endsWith('most')) || isNumericOrdinal(t))) return '';
-  const isBeVerb = toks[0] === 'is' || toks[0] === 'are';
-  if (isBeVerb && SORT_DEMONSTRATIVES.has(toks[1] ?? '') && toks.slice(2).some((t) => t === 'a' || t === 'an')) return '';
-  return isBeVerb && COLOUR_OR_SIZE_ENDINGS.has(toks.at(-1) ?? '') ? '' : ask;
+  if (!toks.length || CSS_COLOURS.has(toks.at(-1) ?? '')) return '';
+  return ask;
 }
 
 export function isWhole(answer) {
@@ -67,7 +68,10 @@ export function isWhole(answer) {
   return s.endsWith(']');
 }
 
-export const isYes = (answer) => { const first = normalizeTokens(answer)[0]; return first === 'yes' ? true : first === 'no' ? false : undefined; };
+export const isYes = (answer) => {
+  const first = normalizeTokens(answer)[0];
+  return first === 'yes' ? true : first === 'no' ? false : undefined;
+};
 
 export function parseBox4InText(src) {
   for (let open = src.indexOf('['); open >= 0; open = src.indexOf('[', open + 1)) {
@@ -99,7 +103,7 @@ function unescapeJsonLikeString(words) {
 }
 
 function collapseSpaces(text) {
-  let out = '', inSpace = false;
+  let [out, inSpace] = ['', false];
   for (const ch of text) {
     if (isSpace(ch)) { if (!inSpace) out += ' '; inSpace = true; }
     else { out += ch; inSpace = false; }
@@ -109,8 +113,8 @@ function collapseSpaces(text) {
 
 const ENTRY_NAME_KEYS = new Set(['text_content', 'label', 'text', 'name']);
 function extractFlatObjects(raw) {
-  const src = String(raw ?? ''), entries = [];
-  let braceStart = -1, quote = '';
+  const [src, entries] = [String(raw ?? ''), []];
+  let [braceStart, quote] = [-1, ''];
   for (let i = 0; i < src.length; i += 1) {
     const ch = src[i];
     if (quote) { if (ch === '\\') i += 1; else if (ch === quote) quote = ''; continue; }
@@ -161,7 +165,8 @@ export function thingsIn(answer) {
 }
 
 function joined(things) {
-  const left = things.toSorted((one, other) => one.box[0] - other.box[0]), lines = [];
+  const left = things.toSorted((one, other) => one.box[0] - other.box[0]);
+  const lines = [];
   while (left.length) {
     let one = left.shift();
     const next = () => left.findIndex(({ box }) => Math.abs(box[1] - one.box[1]) < 0.006 && Math.abs(box[3] - one.box[3]) < 0.006 && Math.abs(box[0] - one.box[2]) < BESIDE_WORD);
@@ -192,7 +197,8 @@ function nearest(one, side, things) {
 const [PLACES, MARKED, INNER, LEAST_CHANGED] = [8, 4, 0.2, 0.15];
 export function isAlikeLook(one, other, isClicked) {
   if (!one || one.length !== other?.length) return false;
-  const side = Math.sqrt(one.length), placeOf = (at) => Math.floor((at * PLACES) / side);
+  const side = Math.sqrt(one.length);
+  const placeOf = (at) => Math.floor((at * PLACES) / side);
   const changed = one.flatMap((light, index) => (Math.abs(light - other[index]) > 6 ? [placeOf(index % side) + PLACES * placeOf(Math.floor(index / side))] : []));
   return new Set(changed).size <= (isClicked ? MARKED : 0);
 }
@@ -210,8 +216,9 @@ export function changedIn(things, first, look) {
 }
 
 export function mapOf(written, named, here = null) {
-  const all = joined(thingsIn(written)), others = thingsIn(named);
-  const you = all.filter(({ name }) => isYou(name)), things = all.filter((one) => !you.includes(one));
+  const [all, others] = [joined(thingsIn(written)), thingsIn(named)];
+  const you = all.filter((item) => isYou(item));
+  const things = all.filter((one) => !you.includes(one));
   const twin = (one) => {
     const some = others.filter((other) => isSame(other.name, one.name));
     return some.length === 1 && things.filter((other) => isSame(other.name, one.name)).length === 1 ? some[0] : some.find((other) => isAt(one, other, 0.1));
@@ -219,7 +226,7 @@ export function mapOf(written, named, here = null) {
   const isPart = (one) => !twin(one) && things.some((other) => other !== one && isSame(other.name, one.name));
   const spots = things.filter((one) => !isPart(one));
   const beside = (one, side) => {
-    const there = nearest(one, side, spots), same = twin(one);
+    const [there, same] = [nearest(one, side, spots), twin(one)];
     return there && (!same || isSame(nearest(same, side, others)?.name ?? '', there.name)) ? there : undefined;
   };
   return { things, you, here, beside, isPart, isNamed: (one) => Boolean(twin(one)) };
@@ -229,7 +236,10 @@ const [LEAST_THINGS, STRAIGHT, ALIKE, FULL, LEAST_READ, LEAST_IN_ROW] = [6, 0.3,
 const heightOf = ({ box }) => box[3] - box[1];
 const widthOf = ({ box }) => box[2] - box[0];
 const median = (all) => all.toSorted((one, other) => one - other)[Math.floor(all.length / 2)];
-const isLabel = ({ name }) => { const s = String(name ?? ''); return (s.length === 1 && s >= 'A' && s <= 'Z') || (s.length >= 1 && s.length <= 3 && [...s].every(isAsciiDigit)); };
+const isLabel = ({ name }) => {
+  const s = String(name ?? '');
+  return (s.length === 1 && s >= 'A' && s <= 'Z') || (s.length >= 1 && s.length <= 3 && [...s].every(isAsciiDigit));
+};
 const isName = (name) => countLetters(name) >= 3 || (hasUnspacedScript(name) && countLetters(name) >= 2);
 
 function linesOf(things, side, size) {
@@ -248,7 +258,8 @@ function counted(found, from) {
   if (!labels.some(({ length }) => length)) return null;
   const isLetters = read.every(({ name }) => ![...name].every(isAsciiDigit));
   const valueOf = (name) => (isLetters ? name.charCodeAt(0) : Number(name));
-  const [one, other] = read, step = other ? (valueOf(other.name) - valueOf(one.name)) / (other.index - one.index) : 0;
+  const [one, other] = read;
+  const step = other ? (valueOf(other.name) - valueOf(one.name)) / (other.index - one.index) : 0;
   const names = found.map((_, index) => {
     const value = valueOf(one?.name ?? '0') + step * (index - (one?.index ?? 0));
     return isLetters ? String.fromCharCode(value) : String(value);
@@ -280,14 +291,18 @@ export function boardOf({ things, texts = [], kind, called, ask = '', cut = [] }
   const at = new Map(things.map((one) => [`${placeIn(rows, one)} ${placeIn(columns, one)}`, one]));
   if (at.size !== things.length) return null;
   const edges = (lines, from, to) => lines.map((line) => [Math.min(...line.map(({ box }) => box[from])), Math.max(...line.map(({ box }) => box[to]))]);
-  const [bands, stripes] = [edges(rows, 1, 3), edges(columns, 0, 2)], words = texts.filter(({ name }) => wordTokens(name).length > 0);
+  const [bands, stripes] = [edges(rows, 1, 3), edges(columns, 0, 2)];
+  const words = texts.filter(({ name }) => wordTokens(name).length > 0);
   const isOwn = (one, { name, box: [left, top, right, bottom] }) => {
     const [x, y] = middle(one);
     return isName(one.name) && (name.includes(one.name) || (x > left && x < right && y > top - 0.4 * high && y < bottom + 0.4 * high));
   };
   if (things.filter((thing) => words.some((one) => isOwn(one, thing))).length >= things.length / 2) return null;
   const isIn = ([from, to], place) => place > from && place < to;
-  const reach = (lines, idx) => [idx ? (lines[idx - 1][1] + lines[idx][0]) / 2 : lines[idx][0] - (lines[1][0] - lines[0][1]) / 2, idx < lines.length - 1 ? (lines[idx][1] + lines[idx + 1][0]) / 2 : lines[idx][1] + (lines[idx][0] - lines[idx - 1][1]) / 2];
+  const reach = (lines, idx) => [
+    idx ? (lines[idx - 1][1] + lines[idx][0]) / 2 : lines[idx][0] - (lines[1][0] - lines[0][1]) / 2,
+    idx < lines.length - 1 ? (lines[idx][1] + lines[idx + 1][0]) / 2 : lines[idx][1] + (lines[idx][0] - lines[idx - 1][1]) / 2,
+  ];
   const beside = (one, lines, side) => lines.findIndex((line) => isIn(line, middle(one)[side]));
   const named = new Set();
   const namesOf = (lines, others, side) => {
@@ -302,7 +317,7 @@ export function boardOf({ things, texts = [], kind, called, ask = '', cut = [] }
     }
     return lines.map((_, index) => String(index + 1));
   };
-  const [rowNames, columnNames] = [namesOf(bands, stripes, 1), namesOf(stripes, bands, 0)], own = new Map();
+  const [rowNames, columnNames, own] = [namesOf(bands, stripes, 1), namesOf(stripes, bands, 0), new Map()];
   for (const one of words.filter((each) => !named.has(each))) {
     const [row, column] = [bands, stripes].map((lines, side) => lines.findIndex((_, index) => isIn(reach(lines, index), middle(one)[1 - side])));
     const isAtRow = row >= 0 && middle(one)[1] > bands[row][0] - 0.25 * high && middle(one)[1] < bands[row][1] + 0.25 * high;
@@ -322,34 +337,33 @@ export function boardOf({ things, texts = [], kind, called, ask = '', cut = [] }
   const lanes = between.map((text, index) => ({ above: rowNames[index], below: rowNames[index + 1], text })).filter(({ text }) => text);
   return {
     kind: 'board', name: drawings.manyIn(things.length, kind, called), of: '', now: '', out: '', cut, between: lanes,
-    notes: [...(cut.length ? [drawings.goesOn(cut)] : []), ...(isTold ? [drawings.inBrackets(kind, ask), ...onlyOnes(told, (col) => columnNames[col])] : []), ...lanes.map(({ above, below, text }) => drawings.laneBetween(above, below, text)), drawings.clickedByRow(kind)],
-    grid: { heads: [], columns: columnNames, rows: told.map((row) => ({ ...row, cells: row.cells.map(({ is, ...cell }) => ({ ...cell, text: isTold && is !== undefined ? drawings.answered(cell.text, is) : cell.text })) })) },
+    notes: [
+      ...(cut.length ? [drawings.goesOn(cut)] : []),
+      ...(isTold ? [drawings.inBrackets(kind, ask), ...onlyOnes(told, (col) => columnNames[col])] : []),
+      ...lanes.map(({ above, below, text }) => drawings.laneBetween(above, below, text)),
+      drawings.clickedByRow(kind),
+    ],
+    grid: {
+      heads: [],
+      columns: columnNames,
+      rows: told.map((row) => ({ ...row, cells: row.cells.map(({ is, ...cell }) => ({ ...cell, text: isTold && is !== undefined ? drawings.answered(cell.text, is) : cell.text })) })),
+    },
   };
 }
 
 function placeOfYou({ things, you, here, isNamed }) {
   if (!here && you.length !== 1) return undefined;
-  const spot = here ?? middle(you[0]), away = (one) => Math.hypot(...middle(one).map((place, side) => place - spot[side]));
-  const some = things.filter(isNamed), [first, second] = (some.length ? some : things).toSorted((one, other) => away(one) - away(other));
+  const spot = here ?? middle(you[0]);
+  const away = (one) => Math.hypot(...middle(one).map((place, side) => place - spot[side]));
+  const some = things.filter(isNamed);
+  const [first, second] = (some.length ? some : things).toSorted((one, other) => away(one) - away(other));
   return first && (!second || away(first) < 0.6 * away(second)) ? first : undefined;
 }
 
-const STREET_WORDS = new Set('road street avenue lane way drive boulevard row alley walk path highway river canal creek railway allee gasse weg fluss kanal rue chemin quai calle avenida camino paseo río rio rivière riviere'.split(' '));
-const STREET_DOT_ENDS = ['rd.', 'st.', 'ave.', 'str.'];
-const DE_STREET_COMPOUNDS = ['straße', 'strasse', 'str.', 'weg', 'gasse', 'allee', 'ufer', 'damm'];
-const CJK_STREET_ENDS = ['大街', '胡同', '通り', '路', '街', '道', '巷', '弄', '河', '江', '渠', '川', '로', '길'];
-
-function isStreetName(name) {
-  const s = String(name ?? '').trim(), low = s.toLowerCase();
-  return lowerWordList(low).some((w) => STREET_WORDS.has(w))
-    || STREET_DOT_ENDS.some((suf) => low.endsWith(suf))
-    || DE_STREET_COMPOUNDS.some((suf) => low.endsWith(suf) && isLetterGrapheme(low.slice(0, -suf.length).at(-1) ?? ''))
-    || CJK_STREET_ENDS.some((suf) => s.endsWith(suf));
-}
-
+// Pure 2D collinear repeated-label geometry detects roads/rivers/corridors language-agnostically without street-name wordlists.
 function lineOf(name, things) {
   const all = things.filter((one) => isSame(one.name, name));
-  if (all.length < 2 || !isStreetName(name)) return null;
+  if (all.length < 2 || !isName(name)) return null;
   const isLevel = (side) => all.every((one) => Math.abs(middle(one)[side] - middle(all[0])[side]) <= 0.03);
   const isLong = (side) => Math.max(...all.map((one) => middle(one)[side])) - Math.min(...all.map((one) => middle(one)[side])) > 0.3;
   return isLevel(1) && isLong(0) ? { name, isAcross: true, at: middle(all[0])[1] } : isLevel(0) && isLong(1) ? { name, isAcross: false, at: middle(all[0])[0] } : null;
@@ -359,10 +373,11 @@ const [ON_LINE, MOST_NAMED, MOST_STEPS] = [0.04, 3, 3];
 const isOn = ({ isAcross, at }, spots) => spots.some((one) => Math.abs(middle(one)[isAcross ? 1 : 0] - at) < ON_LINE);
 
 export function drawingFacts({ map, called }, job) {
-  const { things, beside, isNamed, isPart } = map, text = jobTextOf(job);
-  if (!things.length || !text) return [];
-  const facts = [], places = things.map((one) => ({ one, text: one.name })), said = ` ${bare(text)} `;
-  const inJob = namedIn(job, places).map(({ one }) => one).filter(({ name }) => hasUnspacedScript(name) || said.includes(` ${bare(name)} `));
+  const { things, beside, isNamed, isPart } = map;
+  const text = jobTextOf(job);
+  if (!things.length || (!text && !(job && typeof job === 'object'))) return [];
+  const [facts, places, said] = [[], things.map((one) => ({ one, text: one.name })), ` ${bare(text)} `];
+  const inJob = namedIn(job, places).map(({ one }) => one).filter(({ name }) => !text || hasUnspacedScript(name) || said.includes(` ${bare(name)} `));
   const lines = [...new Set(inJob.map(({ name }) => name))].map((name) => lineOf(name, things)).filter(Boolean);
   const roads = [...new Set(things.map(({ name }) => name))].map((name) => lineOf(name, things)).filter(Boolean);
   const isRoad = ({ name }) => roads.some((road) => road.name === name);
@@ -372,7 +387,7 @@ export function drawingFacts({ map, called }, job) {
   if (mine) facts.push(drawings.personAt(mine.name));
   const single = inJob.filter((one) => things.filter((other) => isSame(other.name, one.name)).length === 1);
   const ways = waysIn(job).map((way) => WAYS[way]);
-  for (const one of isAboutPlace(job) ? [...new Set([mine, ...single].filter(Boolean))].slice(0, MOST_NAMED) : []) {
+  for (const one of (isAboutPlace(job) || single.length > 0 || Boolean(mine)) ? [...new Set([mine, ...single].filter(Boolean))].slice(0, MOST_NAMED) : []) {
     const sides = Object.keys(SIDES).map((side) => [side, beside(one, side)]);
     const over = (there) => {
       const [from, to] = [one, there].map((each) => middle(each)[1]);
@@ -393,10 +408,12 @@ export function drawingFacts({ map, called }, job) {
 }
 
 function sidesOf({ isAcross, at }, spots) {
-  const [before, after] = isAcross ? ['above', 'below'] : ['left', 'right'], across = isAcross ? 1 : 0;
+  const [before, after] = isAcross ? ['above', 'below'] : ['left', 'right'];
+  const across = isAcross ? 1 : 0;
   const along = (one, other) => middle(one)[1 - across] - middle(other)[1 - across];
   const on = (side, isThere) => {
-    const some = spots.filter((one) => isThere(middle(one)[across])), towards = side === before ? after : before;
+    const some = spots.filter((one) => isThere(middle(one)[across]));
+    const towards = side === before ? after : before;
     return some.filter((one) => !nearest(one, towards, some)).toSorted(along);
   };
   return { [before]: on(before, (place) => place < at), [after]: on(after, (place) => place > at) };

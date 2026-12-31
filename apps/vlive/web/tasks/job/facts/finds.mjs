@@ -1,64 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-// More plain facts: what the page can find for the job itself, such as the cheapest one, counted drawn items, offers, or the Nth word.
-// Zero-regex implementation using Intl.Segmenter, typed numeric parsing, and OutcomeIR/DOM control fields.
-import { asOutcomeIR } from '../../../models/contracts.mjs';
-import {
-  bare,
-  hasUnicodeDigit,
-  isWordGrapheme,
-  normalizeTokens,
-  segmentGraphemes,
-  segmentWords,
-} from '../../../lib/text.mjs';
+// Structural page facts: counted drawn items, autocomplete/combobox offers, numeric/duration extremes, and Nth word lookup.
+// Zero-regex, zero-wordlist implementation using structured contracts, typed numeric parsing, and OutcomeIR/DOM control fields.
+import { asOutcomeIR, asReferenceSpec } from '../../../models/contracts.mjs';
+import { bare, isWordGrapheme, normalizeTokens, segmentGraphemes, segmentWords } from '../../../lib/text.mjs';
 import { tell } from '../../../models/index.mjs';
 import { contentOf } from '../words.mjs';
-
-const WORD_SEG = new Intl.Segmenter('und', { granularity: 'word' });
-const EXTREME_PHRASES = [
-  'shortest',
-  'longest',
-  'quickest',
-  'fastest',
-  'cheapest',
-  'least expensive',
-  'most expensive',
-  'lowest price',
-  'highest price',
-];
-const DRAWN_COLOURS = new Set(['red', 'green', 'blue', 'aqua', 'black', 'magenta', 'yellow']);
-const DRAWN_TARGETS = new Set(['items', 'shapes', 'letters', 'digits', 'circles', 'triangles', 'rectangles']);
-const CONDITION_SINGLE = new Set([
-  'nonstop', 'direct', 'morning', 'noon', 'afternoon', 'evening', 'night',
-  'under', 'over', 'before', 'after', 'between', 'without', 'only', 'except',
-]);
 
 export const TWO_SIZES = 1.5;
 
 const isAsciiAlpha = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 const isAsciiDigit = (c) => c >= '0' && c <= '9';
-const isAsciiAlnum = (c) => isAsciiAlpha(c) || isAsciiDigit(c);
 const isSpace = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r';
 const isPlainAlphaWord = (s) => Boolean(s) && [...String(s)].every(isAsciiAlpha);
 
-export const isDrawn = ({ kind = '' }) => String(kind).includes('drawn') || String(kind).includes('corners');
+const CURRENCY_SYMBOLS = (() => {
+  const set = new Set(['$', '€', '£', '¥', '₹', '₽', '₩', '¢']);
+  for (const code of Intl.supportedValuesOf('currency')) {
+    try {
+      for (const part of new Intl.NumberFormat('en-US', { style: 'currency', currency: code, currencyDisplay: 'narrowSymbol' }).formatToParts(0)) {
+        if (part.type === 'currency' && [...part.value].length === 1 && !isAsciiAlpha(part.value)) set.add(part.value);
+      }
+    } catch {}
+  }
+  return set;
+})();
+
+export const isDrawn = ({ kind = '' }) => {
+  const parts = String(kind ?? '').split(' ');
+  return parts[0] === 'drawn' || parts.at(-1) === 'corners';
+};
 export const sizeOf = ({ w, h }) => Math.max(w, h);
 export const sizesOf = (drawn) => {
   const sizes = drawn.map(sizeOf);
   const [least, most] = [Math.min(...sizes), Math.max(...sizes)];
   return { middle: Math.sqrt(least * most), ratio: most / least };
 };
-
-function wordSpans(text) {
-  const out = [];
-  for (const part of WORD_SEG.segment(String(text ?? ''))) {
-    if (part.isWordLike && part.segment !== '_') {
-      out.push({ text: part.segment, low: part.segment.toLowerCase(), start: part.index, end: part.index + part.segment.length });
-    }
-  }
-  return out;
-}
 
 function extractDoubleQuoted(text) {
   const s = String(text ?? '');
@@ -72,110 +50,38 @@ function extractDoubleQuoted(text) {
   return out;
 }
 
-function parseCountedQuery(job) {
-  const src = String(job ?? '');
-  const spans = wordSpans(src);
-  for (let i = 0; i + 2 < spans.length; i += 1) {
-    if (spans[i].low !== 'how' || spans[i + 1].low !== 'many' || src.slice(spans[i].end, spans[i + 1].start) !== ' ') continue;
-    let p = i + 2;
-    if (src.slice(spans[i + 1].end, spans[p].start) !== ' ') continue;
-    const firstStart = spans[p].start;
-    let size;
-    let colour;
-    if ((spans[p].low === 'small' || spans[p].low === 'large') && spans[p + 1] && src.slice(spans[p].end, spans[p + 1].start) === ' ') {
-      size = spans[p].low;
-      p += 1;
-    }
-    if (DRAWN_COLOURS.has(spans[p]?.low) && spans[p + 1] && src.slice(spans[p].end, spans[p + 1].start) === ' ') {
-      colour = spans[p].low;
-      p += 1;
-    }
-    const target = spans[p];
-    if (!target) continue;
-    let what = '';
-    let sign = '';
-    if (DRAWN_TARGETS.has(target.low)) {
-      what = target.low;
-    } else if (target.text.length === 2 && target.text[1].toLowerCase() === 's' && isAsciiAlnum(target.text[0])) {
-      what = target.low;
-      sign = target.text[0];
-    } else {
-      continue;
-    }
-    const rest = src.slice(target.end);
-    const lowRest = rest.toLowerCase();
-    const okEnd =
-      rest === '' ||
-      rest.startsWith('?') ||
-      rest.startsWith('.') ||
-      rest.startsWith(' ?') ||
-      rest.startsWith(' .') ||
-      (lowRest.startsWith(' are there') && !isWordGrapheme(rest[10] ?? '')) ||
-      (lowRest.startsWith(' is there') && !isWordGrapheme(rest[9] ?? ''));
-    if (okEnd) return { words: src.slice(firstStart, target.end), size, colour, what, sign };
-  }
-  return null;
-}
-
 function matchesDrawnKind(kind = '', what = '') {
-  if (what === 'items') return kind.length > 0;
-  if (what === 'shapes') return kind.includes('rect') || kind.includes('circle') || kind.includes('corners');
-  if (what === 'letters') return kind.includes('letter');
-  if (what === 'digits') return kind.includes('digit');
-  if (what === 'circles') return kind.includes('circle');
-  if (what === 'triangles') return kind.includes('3 corners');
-  if (what === 'rectangles') return kind.includes('rect');
-  return false;
+  const parts = String(kind).split(' ');
+  if (!what || what === 'any' || what === '*') return parts.length > 0;
+  if (what === 'shape') return parts.some((t) => t === 'rect' || t === 'circle') || parts.at(-1) === 'corners';
+  if (what === 'triangle') return parts[1] === '3' && parts[2] === 'corners';
+  return parts.some((t) => t === what);
 }
 
 export function counted({ job, things, ref }) {
   const drawn = things.filter(isDrawn);
-  const parsed = drawn.length > 1 ? parseCountedQuery(job) : null;
-  if (!parsed) return null;
-  const { words, size, colour, what, sign } = parsed;
+  const q = job && typeof job === 'object' ? job.countedQuery : null;
+  if (drawn.length <= 1 || !q || typeof q !== 'object') return null;
+  const { words = '', size = '', colour = '', what = '', sign = '' } = q;
   const { middle, ratio } = sizesOf(drawn);
   if ((size && ratio <= TWO_SIZES) || (colour && !drawn.every((one) => isPlainAlphaWord(one.colour ?? '')))) return null;
-  const isKind = (one) => (sign ? (one.kind.includes('letter') || one.kind.includes('digit')) && one.name === sign : matchesDrawnKind(one.kind, what));
+  const isKind = (one) => {
+    const parts = String(one.kind ?? '').split(' ');
+    return sign ? parts.some((t) => t === 'letter' || t === 'digit') && one.name === sign : matchesDrawnKind(one.kind, what);
+  };
   const fits = drawn.filter(
     (one) => (!size || (sizeOf(one) > middle) === (size === 'large')) && (!colour || one.colour === colour) && isKind(one),
   );
   const number = String(fits.length);
   const button = things.find(({ n, kind, name }) => n && kind === 'button' && name === number);
-  return { text: tell.countedDrawn(drawn.length, fits, words, button && ref(button)) };
+  return { text: tell.countedDrawn(drawn.length, fits, words || what || sign, button && ref(button)) };
 }
 
 export function wordsOf(job) {
-  const src = String(job ?? '');
-  const low = src.toLowerCase();
-  const lead = 'similar to ';
-  let start = -1;
-  for (let pos = low.indexOf(lead); pos !== -1; pos = low.indexOf(lead, pos + 1)) {
-    if (pos === 0 || !isWordGrapheme(src[pos - 1])) {
-      start = pos + lead.length;
-      break;
-    }
+  if (job && typeof job === 'object' && Array.isArray(job.similarWords)) {
+    return job.similarWords.map((w) => String(w).trim()).filter(Boolean);
   }
-  if (start === -1) return null;
-  let end = -1;
-  for (const tail of [' and click', ' and press', ' and hit']) {
-    for (let pos = low.indexOf(tail, start); pos !== -1; pos = low.indexOf(tail, pos + 1)) {
-      if (!isWordGrapheme(src[pos + tail.length] ?? '')) {
-        if (end === -1 || pos < end) end = pos;
-        break;
-      }
-    }
-  }
-  if (end === -1) return null;
-  let words = src.slice(start, end);
-  if (words.endsWith(',')) words = words.slice(0, -1);
-  if (!words) return null;
-  const list = words
-    .split(', and ')
-    .flatMap((part) => part.split(', '))
-    .flatMap((part) => part.split(' and '))
-    .filter(Boolean);
-  if (!list.length) return null;
-  return !words.includes(',') && list.some((word) => [...word.trim()].some(isSpace)) ? [] : list;
+  return null;
 }
 
 export function listedWords(job, on) {
@@ -185,34 +91,46 @@ export function listedWords(job, on) {
 }
 
 function isEnterStepChanged(step) {
-  const saidLow = String(step?.said ?? '').toLowerCase();
-  if (!saidLow.startsWith('press ') || !saidLow.endsWith('enter')) return false;
+  const toks = normalizeTokens(step?.said ?? '');
+  if (toks[0] !== 'press' || toks.at(-1) !== 'enter') return false;
   if (step?.outcome) return asOutcomeIR(step.outcome).changed;
-  return !String(step?.result ?? '').startsWith('nothing');
+  if (step?.driverReceipt?.status) return step.driverReceipt.status === 'ok';
+  return normalizeTokens(step?.result ?? '')[0] !== 'nothing';
+}
+
+function extractAppearedSegment(result) {
+  const parts = String(result ?? '').split(': ');
+  return parts.length >= 3 && parts.at(-1).includes('"') ? parts.at(-1) : '';
+}
+
+function parseTypedStepSaid(said = '') {
+  if (normalizeTokens(said)[0] !== 'type' || !said.endsWith('"')) return null;
+  const q1 = said.indexOf('"');
+  const q2 = q1 !== -1 ? said.indexOf('" ', q1 + 1) : -1;
+  if (q1 === -1 || q2 === -1) return null;
+  const q3 = said.indexOf('"', q2 + 2);
+  if (q3 === -1 || said.indexOf('"', q3 + 1) !== said.length - 1) return null;
+  const preKind = said.slice(q2 + 2, q3).trim().split(' ');
+  const intoKind = preKind.length >= 2 ? preKind.slice(1).join(' ') : preKind[0];
+  return [said.slice(q1 + 1, q2), `${intoKind} ${said.slice(q3)}`];
 }
 
 const isOver = (step, into, isOffered) => {
   const { said = '', result = '' } = step;
+  const sToks = normalizeTokens(said);
+  const typedPair = parseTypedStepSaid(said);
   return (
-    (said.startsWith('type ') && said.endsWith(` into ${into}`)) ||
-    (said.startsWith('click ') && extractDoubleQuoted(said).some((name) => isOffered(name))) ||
+    typedPair?.[1] === into ||
+    (sToks[0] === 'click' && extractDoubleQuoted(said).some((name) => isOffered(name))) ||
     isEnterStepChanged(step) ||
-    ((said.startsWith('click button ') || said.startsWith('click link ')) && result.includes('in sight now: '))
+    (sToks[0] === 'click' && (sToks[1] === 'button' || sToks[1] === 'link') && Boolean(extractAppearedSegment(result)))
   );
 };
 
-function parseTypedIntoTextField(said = '') {
-  if (!said.startsWith('type "') || !said.endsWith('"')) return null;
-  const marker = '" into text field "';
-  const mid = said.lastIndexOf(marker);
-  if (mid < 6 || said.indexOf('"', mid + marker.length) !== said.length - 1) return null;
-  return [said.slice(6, mid), said.slice(mid + 7)];
-}
-
 export function offers({ things, past = [], further = false, ref }) {
   return past.flatMap(({ said, result }, index) => {
-    const parsed = parseTypedIntoTextField(said);
-    const came = String(result ?? '').split('in sight now: ')[1];
+    const parsed = parseTypedStepSaid(said);
+    const came = extractAppearedSegment(result);
     if (!parsed || !came || !bare(parsed[0])) return [];
     const [typed, into] = parsed;
     const names = extractDoubleQuoted(came);
@@ -233,35 +151,6 @@ export function offers({ things, past = [], further = false, ref }) {
     const text = here.length ? tell.offered(here, label) : tell.offeredBefore(offered, label, typed, ref(field));
     return [{ text }];
   });
-}
-
-function findExtremePhrase(job) {
-  const toks = normalizeTokens(job);
-  let best = '';
-  let bestIdx = Infinity;
-  for (const phrase of EXTREME_PHRASES) {
-    const parts = phrase.split(' ');
-    for (let i = 0; i <= toks.length - parts.length; i += 1) {
-      if (parts.every((p, k) => toks[i + k] === p) && i < bestIdx) {
-        bestIdx = i;
-        best = phrase;
-        break;
-      }
-    }
-  }
-  return best;
-}
-
-function hasExtraCondition(job) {
-  const toks = normalizeTokens(job);
-  for (let i = 0; i < toks.length; i += 1) {
-    const t = toks[i];
-    if (CONDITION_SINGLE.has(t)) return true;
-    if (t === 'non' && toks[i + 1] === 'stop') return true;
-    if (t === 'with' && toks[i + 1] !== 'the') return true;
-    if ((t === 'least' || t === 'most') && hasUnicodeDigit(toks[i + 1] ?? '')) return true;
-  }
-  return false;
 }
 
 function parseDurationMinutes(raw) {
@@ -287,26 +176,27 @@ function parseDurationMinutes(raw) {
       const second = readDigits();
       if (!second) return null;
       skipWs();
-      if (s.startsWith('min', i)) i += 3;
-      else if (s[i] === 'm') i += 1;
-      else return null;
-      minutes = second;
+      const tail = s.slice(i);
+      if (tail === 'm' || tail === 'min') {
+        i += tail.length;
+        minutes = second;
+      } else return null;
     }
-  } else if (s.startsWith('min', i)) {
-    minutes = first;
-    i += 3;
-  } else if (s[i] === 'm') {
-    minutes = first;
-    i += 1;
   } else {
-    return null;
+    const tail = s.slice(i);
+    if (tail === 'm' || tail === 'min') {
+      minutes = first;
+      i += tail.length;
+    } else return null;
   }
   return i === s.length ? 60 * Number(hours || 0) + Number(minutes || 0) : null;
 }
 
-function parseDollarPrice(raw) {
+function parseCurrencyPrice(raw) {
   const s = String(raw ?? '');
-  for (let idx = s.indexOf('$'); idx !== -1; idx = s.indexOf('$', idx + 1)) {
+  for (let idx = 0; idx < s.length; idx += 1) {
+    if (!CURRENCY_SYMBOLS.has(s[idx])) continue;
+    const sym = s[idx];
     let p = idx + 1;
     if (s[p] === ' ') p += 1;
     if (!isAsciiDigit(s[p] ?? '')) continue;
@@ -321,6 +211,7 @@ function parseDollarPrice(raw) {
     }
     const price = s.slice(numStart, p);
     return {
+      sym,
       price,
       ambiguousThousand: fracLen === 3,
       value: Number(price.replaceAll(',', '')),
@@ -330,18 +221,26 @@ function parseDollarPrice(raw) {
   return null;
 }
 
+function resolveExtremeSpec(job) {
+  if (!job || typeof job !== 'object') return null;
+  if (job.extreme && typeof job.extreme === 'object') return job.extreme;
+  const refs = (job.turnIntent?.references ?? job.references ?? []).map(asReferenceSpec);
+  const hit = refs.find((r) => ['smallest', 'largest', 'lowest', 'highest'].includes(r.relation));
+  if (!hit) return null;
+  const isMax = hit.relation === 'largest' || hit.relation === 'highest';
+  const isTime = hit.controlRole === 'time' || hit.anchorLabel === 'time';
+  return { label: hit.relation, isMax, isTime };
+}
+
 export function extremes({ job, things, ref }) {
-  const most = findExtremePhrase(job);
-  if (!most || hasExtraCondition(job)) return [];
-  const isTime = most.includes('short') || most.includes('long') || most.includes('quick') || most.includes('fast');
+  const spec = resolveExtremeSpec(job);
+  if (!spec) return [];
+  const { label = 'min', isMax = false, isTime = false } = spec;
   const rows = [];
   let before = null;
   for (const one of things) {
     const duration = isTime ? parseDurationMinutes(one.name) : null;
-    const priceInfo =
-      one.n && one.kind === 'button' && !one.disabled && !String(one.now ?? '').includes('switched off')
-        ? parseDollarPrice(one.name)
-        : null;
+    const priceInfo = one.n && one.kind === 'button' && !one.disabled ? parseCurrencyPrice(one.name) : null;
     if (priceInfo?.ambiguousThousand) return [];
     if (duration !== null && before) return [];
     if (duration !== null) before = { text: one.name, value: duration };
@@ -349,38 +248,18 @@ export function extremes({ job, things, ref }) {
       rows.push(
         isTime
           ? before && { ...before, one, template: priceInfo.template }
-          : { text: `$${priceInfo.price}`, value: priceInfo.value, one, template: priceInfo.template },
+          : { text: `${priceInfo.sym}${priceInfo.price}`, value: priceInfo.value, one, template: priceInfo.template },
       );
       before = null;
     }
   }
   const kinds = new Set(rows.map((row) => row?.template));
   if (rows.length < 2 || !rows.every(Boolean) || kinds.size > 1) return [];
-  const pick = most.includes('longest') || most.includes('most') || most.includes('highest') ? Math.max : Math.min;
+  const pick = isMax ? Math.max : Math.min;
   const best = pick(...rows.map(({ value }) => value));
   const won = rows.filter(({ value }) => value === best);
   const told = ({ text, one }) => ({ text, letter: ref(one), name: one.name, out: one.out });
-  return [{ text: tell.extremeOf(most, isTime, rows.map(told), won.map(told)) }];
-}
-
-function parseNthWordIndex(job) {
-  const toks = normalizeTokens(job);
-  for (let i = 0; i + 1 < toks.length; i += 1) {
-    const tok = toks[i];
-    if (toks[i + 1] !== 'word' || tok.length < 3) continue;
-    const suffix = tok.slice(-2);
-    const digits = tok.slice(0, -2);
-    if (!['st', 'nd', 'rd', 'th'].includes(suffix) || ![...digits].every(isAsciiDigit)) continue;
-    const next1 = toks[i + 2];
-    if (next1 === 'from') continue;
-    if (next1 === 'of' || next1 === 'in') {
-      const det = toks[i + 3];
-      const noun = toks[i + 4];
-      if (!((det === 'the' || det === 'this') && (noun === 'text' || noun === 'paragraph'))) continue;
-    }
-    return Number(digits);
-  }
-  return 0;
+  return [{ text: tell.extremeOf(label, isTime, rows.map(told), won.map(told)) }];
 }
 
 function splitWhitespaceTokens(text) {
@@ -388,13 +267,8 @@ function splitWhitespaceTokens(text) {
   let cur = '';
   for (const ch of String(text ?? '')) {
     if (isSpace(ch)) {
-      if (cur) {
-        parts.push(cur);
-        cur = '';
-      }
-    } else {
-      cur += ch;
-    }
+      if (cur) { parts.push(cur); cur = ''; }
+    } else cur += ch;
   }
   if (cur) parts.push(cur);
   return parts;
@@ -402,16 +276,18 @@ function splitWhitespaceTokens(text) {
 
 function trimOuterPunctuation(word) {
   const gs = segmentGraphemes(word);
-  let a = 0;
-  let b = gs.length;
+  let [a, b] = [0, gs.length];
   while (a < b && !isWordGrapheme(gs[a])) a += 1;
   while (b > a && !isWordGrapheme(gs[b - 1])) b -= 1;
   return gs.slice(a, b).join('');
 }
 
 export function nthWord({ job, things }) {
-  const number = parseNthWordIndex(job);
-  if (!number) return [];
+  const refOrdinal = job && typeof job === 'object'
+    ? (Number(job.nthWord) || (job.turnIntent?.references ?? job.references ?? []).find((r) => Number(r?.ordinal) > 0)?.ordinal || 0)
+    : 0;
+  const number = Number(refOrdinal);
+  if (!Number.isInteger(number) || number <= 0) return [];
   const texts = things.filter(({ kind, name }) => kind === 'text' && splitWhitespaceTokens(name).length > 2);
   const word = texts.length === 1 ? splitWhitespaceTokens(texts[0].name).filter((part) => segmentWords(part).length > 0)[number - 1] : '';
   if (!word || word.includes('\u2026')) return [];

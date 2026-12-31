@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { lastMinute, SAMPLE_RATE } from '../../lib/protocol.mjs';
-import { segmentWords } from '../../lib/text.mjs';
 import { clicking, parseRequest, pointing, requestQuestion, transcribing } from '../../models/index.mjs';
 import { QUESTION_TIMEOUT_MS } from '../../runtime/transport.mjs';
 import { meaning, secondQuestion, secondWish, sortedWish } from './which_square.mjs';
@@ -10,25 +9,17 @@ import { meaning, secondQuestion, secondWish, sortedWish } from './which_square.
 export const CAREFUL_MS = 500;
 const UNFINISHED_MS = 2000;
 const TRANSCRIPT_TIMEOUT_MS = 3000;
-const PAUSE_ENDINGS = new Set([',', '，', '、', '…', '–', '—', '-']);
-const UNFINISHED_TAILS = new Set([
-  'a', 'the', 'my', 'your', 'and', 'or', 'but', 'because', 'if', 'is', 'are', 'i', "i'm", "it's", "that's",
-  'um', 'uh', 'er', 'erm', 'hmm',
-]);
-const ON_VERBS = new Set(['click', 'tap', 'press']);
-const TO_VERBS = new Set(['switch', 'change', 'go', 'move']);
+const PAUSE_ENDINGS = new Set([',', ';', ':', '，', '；', '：', '、', '…', '–', '—', '-']);
 
 export function timeAfter(words) {
   if (words === undefined) return CAREFUL_MS;
-  const trimmed = String(words ?? '').replaceAll('’', "'").trimEnd();
+  if (words && typeof words === 'object') {
+    return words.unfinished === true || words.incomplete === true ? UNFINISHED_MS : 0;
+  }
+  const trimmed = String(words ?? '').trimEnd();
   if (!trimmed) return 0;
-  if (trimmed.endsWith('...') || PAUSE_ENDINGS.has(trimmed.at(-1))) return UNFINISHED_MS;
-  const tokens = segmentWords(trimmed).map((w) => w.toLowerCase());
-  const last = tokens.at(-1) ?? '';
-  const prev = tokens.at(-2) ?? '';
-  const unfinishedWord =
-    UNFINISHED_TAILS.has(last) || (last === 'on' && ON_VERBS.has(prev)) || (last === 'to' && TO_VERBS.has(prev));
-  return unfinishedWord ? UNFINISHED_MS : 0;
+  if (trimmed.endsWith('..') || PAUSE_ENDINGS.has(trimmed.at(-1))) return UNFINISHED_MS;
+  return 0;
 }
 
 // Decides after every sentence how often to click, on which square, and how long to wait for more words.
@@ -71,8 +62,6 @@ export class Clicking {
     const asked = performance.now();
     const { last } = agent;
     const meant = this.#askMeaning(said, last, () => request, signal);
-    // Heard after "keep clicking", a stop said right after it sounds like "until I say stop". So this question is only
-    // about what was said since its last answer. "Hang on" can also come before the first click.
     const mayHalt = task.asksHalt && (agent.clicksOn || recording.continued);
     this.#toHalt = mayHalt ? [...this.#toHalt, ...recording.sentence] : [];
     const halts = mayHalt && questions.answer(task.asksHalt, this.#toHalt, signal);

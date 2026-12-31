@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Is a name in a sentence, and is it spelled as it was said?
-import { holds, normalizeTokens, plain, wordTokens } from '../../lib/text.mjs';
+import { holds, normalizeTokens, plain, segmentWords } from '../../lib/text.mjs';
 
 // From this likeness on, a word counts as the one that was said.
 const IS_HEARD = 0.55;
@@ -16,12 +16,7 @@ function startsWithLower(word) {
   return ch !== ch.toUpperCase() && ch === ch.toLowerCase();
 }
 
-function startsWithUpper(word) {
-  const s = String(word ?? '');
-  if (!s) return false;
-  const ch = String.fromCodePoint(s.codePointAt(0));
-  return ch !== ch.toLowerCase() && ch === ch.toUpperCase();
-}
+const isProperOrCaseless = (word) => Boolean(String(word ?? '')) && !startsWithLower(word);
 
 function splitPhrases(sentence) {
   const src = String(sentence ?? '');
@@ -60,8 +55,8 @@ function likeness(one, other) {
 // The words of a sentence that are most like this name. A name begins with a capital: "Um, and I live there" has no Ann.
 // Small words count too for what the model has just typed: a transcript can turn “Krakow” into “cracker”.
 function nearest(name, sentence, isTyped) {
-  const [words, parts] = [wordTokens(sentence), wordTokens(name)];
-  const isName = (span) => span.length === parts.length && (isTyped || span.some((word) => !startsWithLower(word)));
+  const [words, parts] = [segmentWords(sentence), segmentWords(name)];
+  const isName = (span) => span.length === parts.length && (isTyped || span.some(isProperOrCaseless));
   const spans = words.map((_, at) => ({ at, span: words.slice(at, at + parts.length) })).filter(({ span }) => isName(span));
   const ranked = spans.map(({ at, span }) => ({ at, span, near: likeness(span.map(plain).join(' '), parts.map(plain).join(' ')) }));
   return ranked.reduce((best, one) => (one.near > best.near ? one : best), { span: [], near: 0 });
@@ -71,15 +66,15 @@ function nearest(name, sentence, isTyped) {
 // Douglas Care, a small”. “Penelope, Lisbon” has a comma in between.
 export function hasMore(typed, name, sentence) {
   return splitPhrases(sentence).some((phrase) => {
-    const words = wordTokens(phrase);
+    const words = segmentWords(phrase);
     const isAfter = (at) => ` ${plain(words.slice(0, at).join(' '))}`.endsWith(` ${plain(name)}`);
-    const isLast = (word, at) => isAfter(at) && (!startsWithLower(word) || holds(plain(typed), plain(word)));
+    const isLast = (word, at) => isAfter(at) && (isProperOrCaseless(word) || holds(plain(typed), plain(word)));
     return holds(plain(phrase), plain(typed)) || words.some(isLast);
   });
 }
 
 // Is this the word that was said rather than the other one? The last sentence with one of them decides. If it has both, the
-// longer one only counts when all its words begin with a capital: “Jason Lee” rather than “Jason”. Two words in different
+// longer one only counts when all its words are proper or caseless: “Jason Lee” rather than “Jason”. Two words in different
 // places were both said, as in “Cairo, not Hamburg.”, also if one is spelled another way there. Then what the form had
 // before doesn't count more.
 export function isRather(value, other, sentences, isTyped = false) {
@@ -89,8 +84,8 @@ export function isRather(value, other, sentences, isTyped = false) {
   const [before, after] = first.at < second.at ? [first, second] : [second, first];
   if (!isTyped && [first, second].every(({ near }) => near >= IS_HEARD) && before.at + before.span.length <= after.at) return false;
   if (first.near < 1 || second.near < 1) return first.near > second.near;
-  const [longer, shorter] = [value, other].map((name) => ` ${wordTokens(name).map(plain).join(' ')} `);
-  return longer.includes(shorter) && first.span.every(startsWithUpper);
+  const [longer, shorter] = [value, other].map((name) => ` ${segmentWords(name).map(plain).join(' ')} `);
+  return longer.includes(shorter) && first.span.every(isProperOrCaseless);
 }
 
 // The names that may come up, as the user has listed them.
