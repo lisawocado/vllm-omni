@@ -25,8 +25,12 @@ export const normalizeTypedReference = (raw = {}, idx = 0) => Object.freeze(defH
   kind: String(raw?.kind || raw?.controlRole || 'entity'),
   scope: String(raw?.scope || 'target_surface'),
   hint: String(raw?.hint ?? raw?.anchorLabel ?? '').trim(),
+  ...(Number.isInteger(raw?.quantity) && raw.quantity >= 1 && {
+    quantity: raw.quantity,
+    quantitySource: raw.quantitySource === 'default_cap_one' ? 'default_cap_one' : 'explicit_structured',
+  }),
 }, {
-  relation: raw?.relation, anchorId: raw?.anchorId,
+  relation: raw?.relation, anchorId: raw?.anchorId, targetKey: raw?.targetKey,
   anchorLabel: raw?.anchorLabel ?? String(raw?.hint ?? '').trim(),
   ordinal: raw?.ordinal, excludeLabels: raw?.excludeLabels, controlRole: raw?.controlRole,
 }));
@@ -50,8 +54,12 @@ export function normalizeTypedConstraint(raw = {}, idx = 0) {
     id: String(raw?.id || `c_${idx + 1}`), operator,
     refId: String(raw?.refId ?? (raw?.targetId != null ? `ref_${raw.targetId}` : '')),
     field, value, scope: String(raw?.scope || 'target_surface'), negated: Boolean(raw?.negated),
+    ...(Number.isInteger(raw?.quantity) && raw.quantity >= 1 && {
+      quantity: raw.quantity,
+      quantitySource: raw.quantitySource === 'default_cap_one' ? 'default_cap_one' : 'explicit_structured',
+    }),
   }, {
-    targetId: raw?.targetId ?? null, targetLabel: field, kind: legacyKind, numberValue: numVal,
+    targetId: raw?.targetId ?? null, targetKey: raw?.targetKey, targetLabel: field, kind: legacyKind, numberValue: numVal,
     minValue: ['gt', 'gte'].includes(operator) ? (numVal ?? parseLocalizedNumber(value)) : (raw?.minValue ?? null),
     maxValue: ['lt', 'lte'].includes(operator) ? (numVal ?? parseLocalizedNumber(value)) : (raw?.maxValue ?? null),
     textValue: typeof value === 'string' ? value : String(raw?.textValue ?? ''),

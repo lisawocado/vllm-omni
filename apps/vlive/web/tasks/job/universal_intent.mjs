@@ -10,7 +10,7 @@ import { evaluateIntentConstraints, evaluateTypedConstraint, normalizeAuthorized
 import { bare, DELETES, DELETING, isBigWord, wantsCommit } from './words.mjs';
 export { evaluateIntentConstraints, evaluateTypedConstraint, normalizeAuthorizedCommit, normalizeTypedConstraint, normalizeTypedReference, TURN_INTENT_SCHEMA, TYPED_CONSTRAINT_OPERATORS };
 const { containsTokenSequence, normalizeTokens } = textNs;
-export const EXTENDED_TURN_INTENT_SCHEMA = Object.freeze({ type: 'object', additionalProperties: false, required: [...TURN_INTENT_SCHEMA.required, 'utterance', 'language', 'references', 'constraints'], properties: { ...TURN_INTENT_SCHEMA.properties, utterance: { type: 'string' }, language: { type: 'string' }, references: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['refId', 'kind', 'scope', 'hint'], properties: { refId: { type: 'string' }, kind: { type: 'string' }, scope: { type: 'string' }, hint: { type: 'string' } } } }, constraints: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'operator', 'refId', 'field', 'value', 'scope', 'negated'], properties: { id: { type: 'string' }, operator: { type: 'string', enum: [...TYPED_CONSTRAINT_OPERATORS] }, refId: { type: 'string' }, field: { type: 'string' }, value: { type: ['string', 'number', 'boolean'] }, scope: { type: 'string' }, negated: { type: 'boolean' } } } } } });
+export const EXTENDED_TURN_INTENT_SCHEMA = Object.freeze({ type: 'object', additionalProperties: false, required: [...TURN_INTENT_SCHEMA.required, 'utterance', 'language', 'references', 'constraints'], properties: { ...TURN_INTENT_SCHEMA.properties, utterance: { type: 'string' }, language: { type: 'string' }, references: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['refId', 'kind', 'scope', 'hint'], properties: { refId: { type: 'string' }, kind: { type: 'string' }, scope: { type: 'string' }, hint: { type: 'string' }, quantity: { type: 'integer', minimum: 1 }, quantitySource: { type: 'string', enum: ['explicit_structured', 'default_cap_one'] } } } }, constraints: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'operator', 'refId', 'field', 'value', 'scope', 'negated'], properties: { id: { type: 'string' }, operator: { type: 'string', enum: [...TYPED_CONSTRAINT_OPERATORS] }, refId: { type: 'string' }, field: { type: 'string' }, value: { type: ['string', 'number', 'boolean'] }, scope: { type: 'string' }, negated: { type: 'boolean' } } } } } });
 export const CONTROL_RISK_SCHEMA = Object.freeze({ type: 'object', additionalProperties: false, required: ['risk'], properties: { risk: { type: 'string', enum: ['safe_ui', 'cart_or_draft', 'irreversible_commit', 'destructive_delete', 'security_bypass'] } } });
 export const HIGH_CONTROL_RISKS = new Set(['irreversible_commit', 'destructive_delete', 'security_bypass']);
 
@@ -130,14 +130,13 @@ function sliceJsonObject(raw) {
   try { return i >= 0 && j > i ? JSON.parse(txt.slice(i, j + 1)) : null; } catch { return null; }
 }
 
-// Explicit `requested_quantity` wins; legacy 8-field replies fall back to the shared typed-count parser in lib/text.mjs.
-const structuredQuantity = (reqs, utterance) => {
-  const n = Number(textNs.parseStructuredQuantity(utterance ?? '', reqs));
-  return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : null;
-};
+// Explicit `requested_quantity` wins; single-reference structured quantities also populate requestedQuantity.
 const parseQtyFields = (o, reqs = [], utterance = '') => {
-  const raw = o?.requested_quantity ?? o?.requestedQuantity, n = raw !== undefined && raw !== null && Number.isFinite(Number(raw)) && Number(raw) >= 1 ? Math.trunc(Number(raw)) : structuredQuantity(reqs, utterance);
-  return n ? { requested_quantity: n, requestedQuantity: n } : {};
+  const raw = o?.requested_quantity ?? o?.requestedQuantity, hasExp = raw !== undefined && raw !== null && Number.isFinite(Number(raw)) && Number(raw) >= 1;
+  const refs = Array.isArray(o?.references) ? o.references.map(normalizeTypedReference) : [];
+  const fb = Number(textNs.parseStructuredQuantity(utterance ?? '', reqs, refs));
+  const n = hasExp ? Math.trunc(Number(raw)) : (Number.isFinite(fb) && fb >= 1 ? Math.trunc(fb) : null);
+  return n ? { requested_quantity: n, requestedQuantity: n, quantitySource: hasExp || refs.some((r) => r.quantitySource === 'explicit_structured') ? 'explicit_structured' : 'default_cap_one' } : {};
 };
 
 export function parseTurnIntent(raw, opts = {}) {
@@ -181,10 +180,7 @@ export function resolveQuestionIntent(line, job = null) {
   const ti = parseTurnIntent(rawTi) ?? (typeof rawTi?.expects_answer === 'boolean' ? rawTi : null);
   return typeof ti?.expects_answer === 'boolean' ? ti.expects_answer : expectsUniversalAnswer(typeof line === 'string' ? line : String(line?.written || line?.typed || job?.written || job?.typed || ''));
 }
-export function isTerseBlockedByIntent(job) {
-  const ti = job?.turnIntent ?? job?.intentIr?.turnIntent, cs = ti?.constraints ?? job?.constraints ?? [];
-  return Boolean(ti?.withholds_commit || ti?.permissions?.stopBeforeCommit || ti?.expects_answer || cs.length >= 2 || cs.some((c) => c?.negated || c?.kind === 'number' || (c?.operator && c.operator !== 'eq')) || (ti?.requirements?.length ?? 0) >= 2);
-}
+export const isTerseBlockedByIntent = (job) => { const ti = job?.turnIntent ?? job?.intentIr?.turnIntent, cs = ti?.constraints ?? job?.constraints ?? []; return Boolean(ti?.withholds_commit || ti?.permissions?.stopBeforeCommit || ti?.expects_answer || cs.length >= 2 || cs.some((c) => c?.negated || c?.kind === 'number' || (c?.operator && c.operator !== 'eq')) || (ti?.requirements?.length ?? 0) >= 2); };
 export function buildTurnIntentRequest(transcript, context = {}) {
   const prompt = ['Classify the user utterance into JSON (turn_act: "task"|"stop"|"modify"|"confirm_yes"|"confirm_no"|"aside"; booleans: expects_answer, withholds_commit, authorized_delete, references_prior_turn; authorized_commit: "none"|"cart_or_draft"|"submit_or_pay"; goal_kind: "filter_or_view"|"prepare_or_cart"|"commit_action"|"answer_question"|"edit_fields"; requirements: short atomic targets/values; requested_quantity: integer >= 1 counting the separate units asked to add/order/repeat ("two","dos","2個" -> 2), else 1; uncertain: true ONLY when the utterance is hesitant, ambiguous, or may be addressed to someone else; confirmation is asked separately):', '- PRECEDENCE: Always set authorized_commit="submit_or_pay" and goal_kind="commit_action" (with expects_answer=false) if ANY clause asks to send a message/email ("发条消息","发个消息","发封邮件","发信","发消息","send a message"), submit/hand-in (even after "改一改"/editing fields, e.g. "弄好就交上去吧","交上去","交一下","提交","send it in","send it in again","hand it in","turn it in"), reply/comment/post ("发了条消息问...就在那条底下回一句","回一句","回复","留言","find X and reply"), recommend/share ("推荐给","推荐","分享","recommend","share"), apply/book/reserve ("申请预订","预订"), order, or pay (even when dictating fields like "主题写...内容写..."/"留言写...", unless explicitly withheld).', '- "prepare_or_cart" + authorized_commit="cart_or_draft": staging without sending/paying (compare/find-then-prepare into cart/bag/basket or unsent draft, put/add/swap items in a list/wishlist/reading-list like "放进我的清单"/"加入清单"/"加到书单"/"放进列表"/"add to list/wishlist", select/pick option, edit/move/save local item or calendar event like "改到周四"/"save it as", archive, or explicit withhold like "hold off on paying"/"leave payment to me"/"I\'ll press the book button on my own"/"我自己点/按/提交/付" with withholds_commit=true).', '- "edit_fields" + authorized_commit="none": ONLY for local settings, toggles, or renames with NO send, message, email, reply, recommend, share, submit, apply, book, order, or pay; "filter_or_view" + authorized_commit="none": purely browsing/filtering/sorting; expects_answer=true ONLY when a spoken answer to the user is requested.', '- Set authorized_delete=true whenever the user asks to clear, empty trash, remove, swap out, or delete ("清空","清一下","清空回收站","删除","去掉","不要它，换成","empty","clear","delete","remove","wipe","purge").', '- When Turn state is "confirm": set turn_act="confirm_yes" ONLY for unambiguous affirmative approval in any language ("proceed","sounds good","fire away","ship it","oui","sí, adelante","好的","はい","네"); set turn_act="confirm_no" (with withholds_commit=true) for refusals/hesitations ("nah","nope, hold off","nah wait","nah don\'t send it"), "modify" if changing fields, "stop" to abort, or "aside" for remarks to others.', context.state && `Turn state: ${context.state}.`, context.asked && `Pending confirmation question: ${context.asked}`, context.priorJob && `Prior completed request: ${context.priorJob}`, `User utterance: ${String(transcript ?? '').trim()}`, String(context.inEnglish ?? '').trim() && String(context.inEnglish ?? '').trim() !== String(transcript ?? '').trim() && `English translation: ${String(context.inEnglish ?? '').trim()}`].filter(Boolean).join('\n');
   return { silent: true, temperature: 0, maxTokens: 200, max_tokens: 200, instructions: 'Return ONLY a single valid JSON object matching turn_intent. No prose or markdown.', after: [{ type: 'text', text: prompt }], response_format: { type: 'json_schema', json_schema: { name: 'turn_intent', strict: true, schema: context?.extended ? EXTENDED_TURN_INTENT_SCHEMA : TURN_INTENT_SCHEMA } } };
@@ -414,10 +410,8 @@ registerGraphHook('enrichIntent', (spec, priorPermissions) => {
   if (ti?.constraints?.length && !spec?.constraints?.length) out.constraints = ti.constraints.map((c, i) => normalizeTypedConstraint(c, i));
   if (ti?.references?.length && !spec?.references?.length) out.references = ti.references.map((r, i) => normalizeTypedReference(r, i));
   if (ti?.requestedQuantity !== undefined && spec?.requestedQuantity === undefined) out.requestedQuantity = ti.requestedQuantity;
-  if (ti?.turn_act === 'stop' && (ti?.uncertain || isUncertain)) {
-    if (!spec?.goalKind) out.goalKind = 'uncertain_stop';
-    out.permissions = { authorizedCommit: 'none', withholdsCommit: true, authorizedDelete: false, uncertain: true };
-  } else if ((isRefusal || isUncertain) && (priorPermissions || spec?.priorIntent || spec?.turnIntent)) {
+  if (ti?.quantitySource && !spec?.quantitySource) out.quantitySource = ti.quantitySource;
+  if (ti?.turn_act === 'stop' && (ti?.uncertain || isUncertain)) { if (!spec?.goalKind) out.goalKind = 'uncertain_stop'; out.permissions = { authorizedCommit: 'none', withholdsCommit: true, authorizedDelete: false, uncertain: true }; } else if ((isRefusal || isUncertain) && (priorPermissions || spec?.priorIntent || spec?.turnIntent)) {
     const fc = applyFailClosedIntent(spec?.turnIntent ?? raw, spec?.priorIntent ?? priorPermissions);
     out.permissions = { authorizedCommit: 'none', withholdsCommit: Boolean(fc.withholds_commit), authorizedDelete: false, uncertain: Boolean(isUncertain) };
   }

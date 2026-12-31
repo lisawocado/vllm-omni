@@ -10,6 +10,7 @@ import {
   isDragDecoderInstalled, normalizePointToView, outcomeCodeOf, parseMomentResults,
   resolveEnvironmentCapabilities, resolvePointToControl, unsupportedOpResult, VIEW_BOX,
 } from './ir_base.mjs';
+import { canonicalBurstSignature } from './verifier_envelope.mjs';
 
 const CJK_NEG_CHARS = new Set(['不', '未', '无', '無', '非', '没', '沒', '勿', '莫', '否']);
 const WORD_NEG_TOKENS = new Set(['not', 'no', 'non', 'never', 'none', 'without', 'sin', 'sans', 'kein', 'keine', 'nicht']);
@@ -88,15 +89,12 @@ export function hydrateObservation(asObservationFn, raw = {}, screen = null, ext
   const coordTransform = raw.coordinateTransform ?? raw.coordTransform ?? screen?.coordinateTransform ?? screen?.coordTransform ?? null;
   const executionGraph = raw.executionGraph ?? raw.past?.executionGraph ?? extra.executionGraph ?? screen?.executionGraph ?? null;
   return asObservationFn({
-    ...raw,
-    coverage: raw.coverage ?? screen?.coverage ?? 'full',
+    ...raw, coverage: raw.coverage ?? screen?.coverage ?? 'full',
     frameObsId: raw.frameObsId || raw.frame?.obsId || screen?.frameObsId || screen?.frame?.obsId || '',
     frameConsumed: Boolean(raw.frameConsumed ?? raw.frame?.consumed ?? screen?.frameConsumed ?? screen?.frame?.consumed ?? false),
     singleUseObservation: Boolean(raw.singleUseObservation ?? screen?.singleUseObservation ?? envCaps?.singleUseObservation ?? false),
     ...(coordTransform && { coordinateTransform: coordTransform, coordTransform }),
-    ...(envSrc && { environment: envSrc }),
-    ...(envCaps && { envCaps }),
-    ...(executionGraph && { executionGraph }),
+    ...(envSrc && { environment: envSrc }), ...(envCaps && { envCaps }), ...(executionGraph && { executionGraph }),
   });
 }
 
@@ -132,55 +130,53 @@ function endpointSig(target, toOn, coordSpace, controls) {
   return '';
 }
 
+const KEY_ALIAS = { ctrl: 'control', cmd: 'meta', command: 'meta', option: 'alt', esc: 'escape', return: 'enter' };
+const MOD_NAMES = new Set(['alt', 'control', 'meta', 'shift']);
 function resolvePlanKeyChord(plan) {
   const normKey = (k) => (k === ' ' ? 'Space' : String(k ?? '').trim());
-  if (Array.isArray(plan?.keys) && plan.keys.length) {
-    return plan.keys.map(normKey).filter(Boolean).join('+');
-  }
-  return normKey(plan?.key);
+  const raw = Array.isArray(plan?.keys) && plan.keys.length ? plan.keys.map(normKey).filter(Boolean).join('+') : normKey(plan?.key);
+  if (!raw || raw === '+') return raw;
+  const parts = raw.split('+').map((p) => KEY_ALIAS[p.trim().toLowerCase()] ?? p.trim());
+  const mods = parts.slice(0, -1).filter((m) => MOD_NAMES.has(m.toLowerCase())).map((m) => m[0].toUpperCase() + m.slice(1).toLowerCase());
+  return mods.length === parts.length - 1 && mods.length > 0 ? `${[...new Set(mods)].sort().join('+')}+${parts.at(-1)}` : raw;
+}
+
+function burstSignatureOf(plan, controls = []) {
+  if (!Array.isArray(plan?.burst) || !plan.burst.length) return '';
+  const resolveEndpoint = (val, sub) => {
+    if (!Array.isArray(val) || val.length < 2) return null;
+    const vp = normalizePointToView(val, sub?.coordSpace || plan?.coordSpace || 'view');
+    const hit = vp ? resolvePointToControl(vp, controls).control?.n : null;
+    return hit != null ? `ctrl:${hit}` : vp ? [Math.round(vp[0]), Math.round(vp[1])] : val;
+  };
+  try { return canonicalBurstSignature(plan.burst, { resolveEndpoint }); } catch { return JSON.stringify(plan.burst); }
 }
 
 export function planSignature(plan, controls = []) {
   if (!plan) return 'none';
-  const ts = plan.targetSpec;
-  const vp = plan.targetId == null && plan.point ? normalizePointToView(plan.point, plan.coordSpace || 'view') : null;
+  const [ts, vp] = [plan.targetSpec, plan.targetId == null && plan.point ? normalizePointToView(plan.point, plan.coordSpace || 'view') : null];
   const tid = ts && (ts.kind === 'point' || ts.kind === 'region')
     ? `${ts.kind}:${ts.coordSpace}:${ts.x},${ts.y}${ts.kind === 'region' ? `,${ts.w},${ts.h}` : ''}`
     : (plan.targetId ?? (vp ? (resolvePointToControl(vp, controls).control?.n ?? `${Math.round(vp[0] / 8) * 8},${Math.round(vp[1] / 8) * 8}`) : ''));
   const textSig = EXACT_TEXT_OPS.has(plan.op) ? JSON.stringify(String(plan.text ?? '')) : collapseWs(plan.text ?? '').toLowerCase();
-  const keySig = resolvePlanKeyChord(plan).toLowerCase();
-  const toSig = endpointSig(plan.to, plan.toOn, plan.coordSpace, controls);
-  const fromSig = plan.targetId == null && plan.from != null ? endpointSig(plan.from, null, plan.coordSpace, controls) : '';
+  const [keySig, burstSig] = [resolvePlanKeyChord(plan).toLowerCase(), burstSignatureOf(plan, controls)];
+  const [toSig, fromSig] = [endpointSig(plan.to, plan.toOn, plan.coordSpace, controls), plan.targetId == null && plan.from != null ? endpointSig(plan.from, null, plan.coordSpace, controls) : ''];
   const surf = plan.url || plan.surfaceId || toSig || fromSig ? `|${plan.surfaceId ?? ''}:${plan.url ?? ''}:${toSig}:${fromSig}` : '';
-  const extra = plan.value !== undefined || plan.direction || plan.scale !== undefined
-    ? `|${plan.value ?? ''}:${plan.direction ?? ''}:${plan.scale ?? ''}`
-    : '';
-  const gameExtra = (plan.button && plan.button !== 'left') || plan.holdMs || plan.burst?.length
-    ? `|${plan.button ?? 'left'}:${plan.holdMs ?? 0}:${plan.burst?.length ?? 0}`
-    : '';
+  const extra = plan.value !== undefined || plan.direction || plan.scale !== undefined ? `|${plan.value ?? ''}:${plan.direction ?? ''}:${plan.scale ?? ''}` : '';
+  const gameExtra = (plan.button && plan.button !== 'left') || plan.holdMs || burstSig ? `|${plan.button ?? 'left'}:${plan.holdMs ?? 0}:${burstSig}` : '';
   return `${plan.op}|${tid}|${textSig}|${keySig}|${Math.sign(Number(plan.dy) || 0)}${surf}${extra}${gameExtra}`;
 }
 
 function canonicalPlanKey(p, controls = []) {
   const direct = Boolean(p?.op === 'tell' || p?.op === 'done' || (p?.targetId != null && !p?.point));
   return JSON.stringify({
-    direct,
-    op: String(p?.op ?? ''),
-    targetId: p?.targetId ?? null,
+    direct, op: String(p?.op ?? ''), targetId: p?.targetId ?? null,
     toSig: endpointSig(p?.to, p?.toOn, p?.coordSpace, controls),
     fromSig: p?.from != null ? endpointSig(p.from, null, p?.coordSpace, controls) : '',
-    surfaceId: String(p?.surfaceId ?? ''),
-    url: String(p?.url ?? ''),
-    text: String(p?.text ?? ''),
-    key: resolvePlanKeyChord(p),
-    button: p?.button ?? 'left',
-    holdMs: Number(p?.holdMs) || 0,
-    value: p?.value ?? null,
-    scale: p?.scale ?? null,
-    direction: String(p?.direction ?? ''),
-    dy: Number(p?.dy) || 0,
-    point: p?.point ?? null,
-    targetLabel: String(p?.targetLabel ?? ''),
+    surfaceId: String(p?.surfaceId ?? ''), url: String(p?.url ?? ''), text: String(p?.text ?? ''),
+    key: resolvePlanKeyChord(p), button: p?.button ?? 'left', holdMs: Number(p?.holdMs) || 0,
+    burstSig: burstSignatureOf(p, controls), value: p?.value ?? null, scale: p?.scale ?? null,
+    direction: String(p?.direction ?? ''), dy: Number(p?.dy) || 0, point: p?.point ?? null, targetLabel: String(p?.targetLabel ?? ''),
   });
 }
 
