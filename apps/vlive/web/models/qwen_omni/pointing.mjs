@@ -93,8 +93,8 @@ export const pointing = {
     return `${before}\nWhat the user says now: `;
   },
   read(text, parse = parseCall) {
-    const { heard, wish } = parse(text, 'sentence');
-    return Object.keys(WISHES).includes(wish) ? { heard, wish } : {};
+    const { heard, wish, ...more } = parse(text, 'sentence');
+    return Object.keys(WISHES).includes(wish) ? { ...more, heard, wish } : {};
   },
 };
 
