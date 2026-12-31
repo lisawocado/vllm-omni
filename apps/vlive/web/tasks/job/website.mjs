@@ -62,7 +62,7 @@ function buildDriverReceipt(prose = '', did = null, detail = null) {
     issuedInput, browserPath, targetEffect: { trustedOperationReceipt, targetValueBound, actedFormCleared, targetStateChanged, existingStateChanged }, ...extra,
   });
   const fail = (status, code, more = {}) => ({ status, code, changed: false, targetChanged: false, ...makeMeta(false), ...more });
-  if (preInputRefused) return fail('refused', did?.code || (detail?.code && detail.code !== 'OK' && detail.code !== 'NO_CHANGE' ? detail.code : 'REFUSED'), did?.error ? { error: did.error } : {});
+  if (preInputRefused) return fail('refused', did?.code || (did?.approvalStale || detail?.approvalStale ? 'STALE_CONFIRM_STATE' : (detail?.code && detail.code !== 'OK' && detail.code !== 'NO_CHANGE' ? detail.code : 'REFUSED')), did?.error ? { error: did.error } : {});
   if ((httpStatus >= 400 || httpErrorCount > 0) && inFlightCount === 0) return fail('refused', 'HTTP_ERROR', { httpStatus: httpStatus || 500, error: `HTTP ${httpStatus || 'error'}` });
   if (invalidCount > 0 || errNotice || detail?.code === 'VALIDATION_ERROR') return fail(possibleBackgroundWrite ? 'unknown' : 'noop', possibleBackgroundWrite ? 'UNVERIFIED_ASYNC_WRITE' : 'VALIDATION_ERROR');
   if (isDialogForm && possibleBackgroundWrite && !trustedOperationReceipt) return fail('unknown', 'UNVERIFIED_DIALOG_WRITE');
@@ -160,7 +160,7 @@ export class Website extends Mv3Tab {
     return rawPlan;
   }
 
-  async #runCdp(transport, cdp) {
+  async #runCdp(transport, cdp, sig = null) {
     const { send, strict } = transport;
     if (cdp.kind === 'refused') return { refused: `nothing was done: ${cdp.reason}` };
     const isEscape = cdp.kind === 'key' && (cdp.code === 'Escape' || cdp.key === 'Escape');
@@ -170,7 +170,7 @@ export class Website extends Mv3Tab {
     const counted = { send: (m, p) => { sentCount += 1; return send(m, p); } };
     try {
       await this.#cdpTracker.runPlan(counted, cdp, {
-        signal: abortCtrl.signal,
+        signal: sig ? AbortSignal.any([abortCtrl.signal, sig]) : abortCtrl.signal,
         onEscapeTick: (ts) => this.runFunc((t) => { globalThis.__vliveAgentEscapeAt = t; }, ts).catch(() => {}),
       });
       if (cdp.kind === 'drag') {
@@ -237,30 +237,30 @@ export class Website extends Mv3Tab {
       const driverReceipt = buildDriverReceipt(blocked, { refused: blocked }, { status: 'refused', code: 'REFUSED', prose: blocked });
       return attachStructuredOutcome({ result: blocked, over: false, driverReceipt }, activeFixes, { status: 'refused', code: 'REFUSED', prose: blocked });
     }
+    const activeSet = new Set(Array.isArray(activeFixes) ? activeFixes : []);
     const withOutcome = async (prose, didInfo = null) => {
       const detail = await this.#ask('outcome', prose).catch(() => null);
       const driverReceipt = buildDriverReceipt(prose, didInfo, detail);
-      if (!this.#fixSet.has('structuredIO')) return { result: prose, over: false, driverReceipt };
+      const flags = { ...(driverReceipt.approvalStale && { approvalStale: true }), ...(driverReceipt.interceptedCommit && { interceptedCommit: true }) };
+      const codePatch = flags.interceptedCommit ? { code: 'INTERCEPTED_COMMIT' } : flags.approvalStale ? { code: 'STALE_CONFIRM_STATE' } : {};
+      if (!activeSet.has('structuredIO')) return { result: prose, over: false, ...flags, ...codePatch, driverReceipt };
       const mergedDetail = {
-        ...(detail && typeof detail === 'object' ? detail : {}),
-        status: driverReceipt.status, code: driverReceipt.code, changed: driverReceipt.changed,
-        formSubmitted: driverReceipt.formSubmitted, submitCancelled: driverReceipt.submitCancelled,
-        actedFormCleared: driverReceipt.actedFormCleared, asyncRequestCount: driverReceipt.asyncRequestCount,
-        invalidCount: driverReceipt.invalidCount, ...(driverReceipt.approvalStale && { approvalStale: true }),
-        ...(driverReceipt.interceptedCommit && { interceptedCommit: true }),
-        ...(driverReceipt.notices.length ? { notices: driverReceipt.notices } : {}),
+        ...(detail && typeof detail === 'object' ? detail : {}), status: driverReceipt.status, code: driverReceipt.code, changed: driverReceipt.changed,
+        formSubmitted: driverReceipt.formSubmitted, submitCancelled: driverReceipt.submitCancelled, actedFormCleared: driverReceipt.actedFormCleared,
+        asyncRequestCount: driverReceipt.asyncRequestCount, invalidCount: driverReceipt.invalidCount, ...flags, ...(driverReceipt.notices.length ? { notices: driverReceipt.notices } : {}),
       };
-      return attachStructuredOutcome({ result: prose, over: false, driverReceipt }, this.#fixes, mergedDetail);
+      const out = attachStructuredOutcome({ result: prose, over: false, ...flags, driverReceipt }, activeFixes, mergedDetail);
+      return flags.approvalStale || flags.interceptedCommit ? { ...out, ...flags, ...codePatch, outcome: { ...out.outcome, ...flags, ...codePatch } } : out;
     };
-    const gameActive = Boolean(step?.__gameActive || this.#isGameSurfaceActive());
-    const confirmedCommit = Boolean(step?.__confirmedCommit || step?.approvedCommit);
-    const activeSet = new Set(Array.isArray(activeFixes) ? activeFixes : []);
+    const [gameActive, confirmedCommit] = [Boolean(step?.__gameActive || this.#isGameSurfaceActive()), Boolean(step?.__confirmedCommit || step?.approvedCommit)];
     const interceptCommits = Boolean(activeSet.has('asks') && !confirmedCommit && !gameActive && !listedTarget?.asks);
     const cdpTransport = await this.#resolveCdpTransport();
     if (sig?.aborted || this.#closed) return makeAborted();
     await this.runMainFunc(mainWorldActGuard, 'guard_install', { confirmedCommit, allowCrossOrigin: Boolean(step?.__authorizedCrossOrigin), interceptCommits }).catch(() => null);
     let mainGuardLive = true;
     const uninstallGuard = () => (mainGuardLive ? ((mainGuardLive = false), this.runMainFunc(mainWorldActGuard, 'guard_uninstall').catch(() => null)) : Promise.resolve(null));
+    const onAbort = () => { void this.releaseHeldInputs(); };
+    sig?.addEventListener?.('abort', onAbort, { once: true });
     try {
       const stepLimit = STEP_LIMIT_MS + clampHoldMs(step?.holdMs);
       const stepArg = { ...step, ...(gameActive && { __gameActive: true }), until: Date.now() + stepLimit };
@@ -271,7 +271,7 @@ export class Website extends Mv3Tab {
         const cdpPlan = this.#normalizeCdpPlan(did.cdp, !did.cdpHandled ? step : null);
         if (cdpPlan) {
           if (sig?.aborted || this.#closed) { await uninstallGuard(); return makeAborted(); }
-          const cdpRes = await this.#runCdp(cdpTransport, cdpPlan);
+          const cdpRes = await this.#runCdp(cdpTransport, cdpPlan, sig);
           if (cdpRes?.fallback) {
             did = (await this.#ask('act', stepArg, sig)) ?? {};
             if (did.aborted) { await uninstallGuard(); return makeAborted(); }
@@ -320,6 +320,7 @@ export class Website extends Mv3Tab {
       }
       return withOutcome(cleanDid.first + said, cleanDid);
     } finally {
+      sig?.removeEventListener?.('abort', onAbort);
       await uninstallGuard();
     }
   }

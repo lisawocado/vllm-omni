@@ -176,12 +176,12 @@ export class JobScreen {
   // Dictated words go to the cursor in the tab. No words only ask where that is.
   async dictate(words, signal) {
     if (signal?.aborted) return { aborted: true };
-    return this.#written(await this.take({ do: 'dictate', text: words }));
+    return this.#written(await this.take({ do: 'dictate', text: words, ...(signal && { signal }) }));
   }
 
   async unsay(signal) {
     if (signal?.aborted) return { aborted: true };
-    return this.#written(await this.take({ do: 'unsay' }));
+    return this.#written(await this.take({ do: 'unsay', ...(signal && { signal }) }));
   }
 
   // After a stop the tab is left alone.

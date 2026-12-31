@@ -21,8 +21,8 @@ function sameSource(a, b, checkFocus = true) {
     b.origin?.length === 2 && a.origin?.every((v, i) => b.origin[i] === v);
 }
 function outcome(frameObsId, reason, changed = false, mappedPoint = null, sent = !reason) {
-  const status = reason ? 'refused' : changed ? 'ok' : 'noop';
-  const code = reason === COMMIT_HOLD_REFUSAL ? 'AWAITING_CONFIRMATION' : reason ? 'REFUSED' : changed ? 'OK' : 'NOOP';
+  const status = reason ? (sent && reason === 'aborted' ? 'unknown' : 'refused') : changed ? 'ok' : 'noop';
+  const code = status === 'unknown' ? 'UNKNOWN' : reason === COMMIT_HOLD_REFUSAL ? 'AWAITING_CONFIRMATION' : reason ? 'REFUSED' : changed ? 'OK' : 'NOOP';
   const result = reason || (changed ? 'the surface changed' : 'nothing changed');
   const preInputRefused = !!reason && !sent;
   const issuedInput = Object.freeze({ dispatchedToPage: sent, preInputRefused });

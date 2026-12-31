@@ -414,8 +414,10 @@ globalThis.vlive ??= (() => {
     for (const tok of splitWhitespace(acRaw.toLowerCase())) {
       if (SENSITIVE_AUTOCOMPLETE.has(tok) || tok.startsWith('cc-') || tok.startsWith('transaction-')) return true;
     }
-    const curVal = element.value ?? '';
-    const phVal = rawAttr('placeholder') ?? element.placeholder ?? '';
+    const curVal = element.isContentEditable
+      ? (element.innerText || element.textContent || element.value || '')
+      : (element.value ?? '');
+    const phVal = rawAttr('placeholder') ?? element.placeholder ?? rawAttr('aria-placeholder') ?? '';
     if (isPanOrMaskedSecret(curVal) || isPanOrMaskedSecret(phVal)) {
       passwords.add(element);
       return true;
@@ -460,7 +462,7 @@ globalThis.vlive ??= (() => {
       return `chosen: ${chosen || 'nothing'}; options: ${all.slice(0, MOST_OPTIONS).join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
     }
     if (isField(kind)) {
-      const text = element.value ?? element.innerText;
+      const text = element.isContentEditable ? (element.innerText ?? element.textContent ?? '') : (element.value ?? element.innerText);
       return isPersonal(element) ? text && 'filled in' : cut(clean(text), MOST_NAME);
     }
     if (element.type === 'checkbox') return element.checked ? 'open' : 'closed';
@@ -2637,10 +2639,11 @@ globalThis.vlive ??= (() => {
   }
 
   // What the job is about may be in a menu that nobody has opened yet.
+  const sanitizeQuotedText = (s) => clean(String(s ?? '').replaceAll('"', '').replaceAll('“', '').replaceAll('”', '').replaceAll('\r', ' ').replaceAll('\n', ' ').replaceAll('\u2028', ' ').replaceAll('\u2029', ' '));
   function stillClosed() {
     const isClosed = ({ element, hot, out, kind, name, value, opens }) =>
       hot && !out && name && kind !== 'link' && (value === 'closed' || (value !== 'open' && (opens || controlsCollapsedTarget(element))));
-    const names = [...new Set(listed.filter(isClosed).map(({ name }) => `"${cut(name, MOST_BESIDE)}"`))];
+    const names = [...new Set(listed.filter(isClosed).map(({ name }) => sanitizeQuotedText(cut(name, MOST_BESIDE))).filter(Boolean).map((n) => `"${n}"`))];
     return names.length && `still closed, with more inside: ${names.slice(0, MOST_CLOSED).join(', ')}`;
   }
 

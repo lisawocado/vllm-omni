@@ -6,9 +6,23 @@ const bmp = 'data:image/bmp;base64,', maxPixels = 16777216;
 const dimensions = (w, h) => Number.isSafeInteger(w) && Number.isSafeInteger(h) && w > 0 && h > 0 && w * h <= maxPixels;
 const fault = (code, status = 0) => Object.assign(new Error(code), { code, status });
 function checkToken(token) {
-  if (typeof token !== 'string' || token.length < 16 || [...token].some(c => c < '!' || c > '~')) {
+  if (typeof token !== 'string' || token.length < 16 || [...token].some(c => c < '!' || c > '~'))
     throw new TypeError('A bearer token of at least 16 visible ASCII characters is required');
+}
+function isSecret(v) {
+  const s = String(v ?? '').trim(), star = s.lastIndexOf('****');
+  if (s.length < 4) return false;
+  if ([...s].filter(ch => '•●⚫∗✱'.includes(ch)).length >= 4) return true;
+  if (star >= 0) {
+    const tail = [...s.slice(star + 4)], td = tail.filter(ch => ch >= '0' && ch <= '9').length;
+    if (td >= 2 && td <= 4 && tail.every(ch => (ch >= '0' && ch <= '9') || ch === ' ' || ch === '-')) return true;
   }
+  if (![...s].every(ch => (ch >= '0' && ch <= '9') || ch === ' ' || ch === '-')) return false;
+  const d = [...s].filter(ch => ch >= '0' && ch <= '9');
+  if (d.length < 13 || d.length > 19 || d.every(x => x === d[0])) return false;
+  let sum = 0, dbl = false;
+  for (let i = d.length - 1; i >= 0; i--) { let n = d[i].charCodeAt(0) - 48; if (dbl && (n *= 2) > 9) n -= 9; sum += n; dbl = !dbl; }
+  return sum % 10 === 0;
 }
 export function validateBridgeOrigin(bridgeOrigin, { allowRemoteHost = false, authToken } = {}) {
   if (authToken !== undefined) checkToken(authToken);
@@ -86,9 +100,7 @@ function project(rgba, { width, height }) {
 }
 async function pixels(raw, picture) {
   const r = raw.rgba;
-  if (Array.isArray(r) && dimensions(raw.width, raw.height) && r.length === raw.width * raw.height * 4) {
-    return { width: raw.width, height: raw.height, data: r };
-  }
+  if (Array.isArray(r) && dimensions(raw.width, raw.height) && r.length === raw.width * raw.height * 4) return { width: raw.width, height: raw.height, data: r };
   if (r && dimensions(r.width, r.height) && r.data?.length === r.width * r.height * 4) return r;
   if (picture.startsWith(bmp)) return decodeBmpDataUrlToRgba(picture);
   if (!picture || typeof createImageBitmap !== 'function' || typeof OffscreenCanvas !== 'function') return null;
@@ -109,9 +121,8 @@ export async function connectHttpSurfaceBridge({
 } = {}) {
   checkToken(authToken);
   const origin = validateBridgeOrigin(bridgeOrigin, { allowRemoteHost });
-  if (typeof fetchFn !== 'function' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) {
+  if (typeof fetchFn !== 'function' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)
     throw new TypeError('Invalid transport');
-  }
   let last = null, active = null, serial = 0, closing, reading = false, spent = false;
   async function request(route, body) {
     const controller = new AbortController();
@@ -149,9 +160,17 @@ export async function connectHttpSurfaceBridge({
     const view = rgba && project(rgba, meta);
     const url = view ? encodeRgbaToBmpDataUrl(view) : picture.startsWith(bmp) ? '' : picture;
     if (closing) throw fault('closed');
-    const controls = (Array.isArray(raw.controls) ? raw.controls : []).map((c, i) => {
+    const rawList = Array.isArray(raw.controls) ? raw.controls : [];
+    const ownPersonal = c => !!(c && (c.isPersonal || c.personal || c.secure || c.redacted || c.isPassword ||
+      c.kind === 'password field' || c.controlType === 'password' || [c.value, c.name, c.placeholder].some(isSecret)));
+    const byId = new Map(rawList.filter(c => c?.elementId != null).map(c => [c.elementId, c]));
+    const hasPrivOwner = c => {
+      for (let cur = c, hop = 0; cur && hop < 16; hop++) { if (ownPersonal(cur)) return true; cur = byId.get(cur.parentId ?? cur.ownerId); }
+      return false;
+    };
+    const controls = rawList.map((c, i) => {
       const box = Array.isArray(c.box) && c.box.length === 4 && c.box.every(Number.isFinite) ? Object.freeze(c.box.slice()) : null;
-      const isPersonal = !!(c.isPersonal || c.secure || c.redacted);
+      const isPersonal = hasPrivOwner(c), focused = !!(c.focused || c.isFocused);
       const pos = box && { x: Number.isFinite(c.x) ? Math.round(c.x) : Math.round(box[0] + box[2] / 2),
         y: Number.isFinite(c.y) ? Math.round(c.y) : Math.round(box[1] + box[3] / 2),
         w: Math.round(box[2]), h: Math.round(box[3]) };
@@ -159,8 +178,8 @@ export async function connectHttpSurfaceBridge({
         c.priceAmount != null || ['irreversible_commit', 'destructive_delete', 'security_bypass'].includes(c.risk);
       const asks = hold ? true : c.asks === false || ['safe_ui', 'cart_or_draft'].includes(c.risk) ? false : undefined;
       return Object.freeze({ n: c.n ?? i + 1, tag: c.tag, kind: c.kind, controlType: c.controlType, elementId: c.elementId, ...pos,
-        box: box && Object.freeze(box.map(Math.round)), of: c.of ?? c.ownerContext ?? '', risk: c.risk,
-        isPersonal, isEditable: !!c.isEditable, asks, focused: !!(c.focused || c.isFocused),
+        box: box && Object.freeze(box.map(Math.round)), of: isPersonal ? '' : (c.of ?? c.ownerContext ?? ''), risk: c.risk,
+        isPersonal, isEditable: !!c.isEditable, asks, focused, isFocused: focused,
         ...(!isPersonal && ['number', 'string'].includes(typeof c.priceAmount) && { priceAmount: c.priceAmount }),
         name: isPersonal ? 'Private field' : c.name, value: isPersonal ? '' : c.value });
     });
@@ -177,9 +196,7 @@ export async function connectHttpSurfaceBridge({
     const response = await request('act', { ...event, ...a.context, emergency: !!a.cancelled || !!a.signal?.aborted })
       .catch(error => { a.failure = error; throw error; });
     a.dispatched ||= response.dispatched !== false;
-    if (response.checkReceipt?.changed === true && (event.type !== 'mouse_move' || a.context.operation === 'hover')) {
-      a.checkReceipt = response.checkReceipt;
-    }
+    if (response.checkReceipt?.changed === true && (event.type !== 'mouse_move' || a.context.operation === 'hover')) a.checkReceipt = response.checkReceipt;
   }
   const core = createRemoteSurfaceAdapter({ id: meta.id, kind: meta.kind, os: meta.os, width: meta.width, height: meta.height,
     singleUseObservation: meta.singleUseObservation, readFrame, sendEvent, sleepFn, nowFn });
@@ -193,9 +210,8 @@ export async function connectHttpSurfaceBridge({
     if (!last || last.accessDenied) return refused(last ? 'protected_window_blocked' : 'missing_observation');
     if (remoteMeta.singleUseObservation && spent) return refused('consumed_single_use_frame');
     if (opts.frameObsId != null && opts.frameObsId !== last.obsId) return refused('stale_or_missing_frame_obs_id');
-    if (operation !== 'done' && !remoteMeta.supportedOps.includes(operation === 'dictate' ? 'type' : operation)) {
+    if (operation !== 'done' && !remoteMeta.supportedOps.includes(operation === 'dictate' ? 'type' : operation))
       return refused('unsupported_operation');
-    }
     const targetElementId = opts.targetElementId ?? opts.elementId ?? opts.expectedScope?.targetElementId ?? null;
     const expectedScope = { ...last.source, ...opts.expectedScope, targetElementId };
     const context = { frameObsId: last.obsId, actionId: ++serial, operation, expectedScope, approvedCommit: opts.approvedCommit === true };
@@ -206,11 +222,7 @@ export async function connectHttpSurfaceBridge({
       if (a.cancelled || a.signal?.aborted) return { ...refused('aborted'), dispatched: !!a.dispatched };
       if (result.ok !== false && !['done', 'wait'].includes(operation)) spent = true;
       return { ...result, dispatched: !!a.dispatched, ...(a.checkReceipt && { checkReceipt: a.checkReceipt }) };
-    } catch (e) {
-      spent = true;
-      e.dispatched = !!a.dispatched || !e.preInputRefused;
-      throw e;
-    }
+    } catch (e) { spent = true; e.dispatched = !!a.dispatched || !e.preInputRefused; throw e; }
     finally { active = null; }
   }
   const adapter = Object.freeze({
@@ -219,25 +231,14 @@ export async function connectHttpSurfaceBridge({
     async observe() {
       if (closing || active || reading) throw fault(closing ? 'closed' : 'bridge_busy');
       reading = true;
-      try {
-        const frame = await core.observe();
-        return { ...frame, ...last.source, source: last.source, hasImage: last.hasImage, accessDenied: last.accessDenied };
-      } finally { reading = false; }
+      try { const frame = await core.observe(); return { ...frame, ...last.source, source: last.source, hasImage: last.hasImage, accessDenied: last.accessDenied }; }
+      finally { reading = false; }
     },
-    dispatch(step, options = {}) {
-      return perform(step.do, { ...step, signal: options.signal }, () => core.dispatch(step, options));
-    },
+    dispatch(step, options = {}) { return perform(step.do, { ...step, signal: options.signal }, () => core.dispatch(step, options)); },
     releaseAll() { if (active) active.cancelled = true; return core.releaseAll(); },
   });
-  async function release() {
-    try { await adapter.releaseAll(); }
-    finally { await request('release', {}); }
-  }
-  function close() {
-    return closing ??= (async () => {
-      try { await release(); } finally { last = null; }
-    })();
-  }
+  async function release() { try { await adapter.releaseAll(); } finally { await request('release', {}); } }
+  function close() { return closing ??= (async () => { try { await release(); } finally { last = null; } })(); }
   return Object.freeze({ adapter, remoteMeta, getLastObservation: () => last, sleepFn, nowFn,
     actElement: (payload, opts = {}) => perform(payload.do, { ...opts, elementId: payload.elementId }, ctx => request('act', { ...payload, ...ctx })),
     insertText: (text, opts = {}) => perform('type', opts, ctx => request('act', { text, ...ctx })), release, close });
