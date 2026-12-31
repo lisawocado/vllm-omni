@@ -265,7 +265,7 @@ export function matchDropdownOption(wantText, opts = []) {
 
 export function canonicalizePointStep(step, controls = [], inPlace = false) {
   if (!step) return step;
-  const out = inPlace ? step : { ...step };
+  const out = inPlace && !Object.isFrozen(step) ? step : { ...step };
   if (typeof out.on === 'number' && isSensitiveControl(controls.find((c) => c.n === out.on))) { out.blockedReason = PERSONAL_REFUSAL; return out; }
   const pt = Array.isArray(out.point) ? normalizePointToView(out.point, out.coordSpace || 'view') : Number.isFinite(out.x) && Number.isFinite(out.y) ? [out.x, out.y] : null;
   if ((out.do === 'zoom' || (out.on && controls.find((c) => c.n === out.on)?.kind === 'slider')) && pt && Array.isArray(out.point)) {

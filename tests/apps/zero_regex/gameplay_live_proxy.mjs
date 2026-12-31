@@ -31,6 +31,10 @@ function digestMedia(key, value) {
   }
   return value;
 }
+function frameUrl(v) {
+  if (v.startsWith('data:')) return v;
+  return 'data:image/' + (v.startsWith('/9j/') ? 'jpeg' : v.startsWith('UklGR') ? 'webp' : 'png') + ';base64,' + v;
+}
 
 export function summarizeWirePayload(rawBytesOrText, { direction, transport, path = '', forbiddenSecrets = [] } = {}) {
   const bytes = Buffer.from(rawBytesOrText), summary = {}, route = path.split('?')[0];
@@ -90,7 +94,7 @@ export function summarizeWirePayload(rawBytesOrText, { direction, transport, pat
   }
   if (route === '/v1/realtime' || (!route && transport !== 'http')) {
     put('duplexFrameType', obj.type);
-    if (Array.isArray(obj.video_frames)) summary.videoFrameDigests = obj.video_frames.filter(v => typeof v === 'string').map(sha256Hex);
+    if (Array.isArray(obj.video_frames)) summary.videoFrameDigests = obj.video_frames.filter(v => typeof v === 'string').map(v => sha256Hex(frameUrl(v)));
     if (typeof obj.audio === 'string') {
       summary.audioChars = obj.audio.length;
       summary.audioSha256 = sha256Hex(obj.audio);
@@ -333,8 +337,9 @@ export async function probeUpstreamEnvelope({
     if (typeof cudaVersion === 'string') gpu.cudaVersion = cudaVersion;
   }
   // Hardware values alone cannot establish how or where they were measured.
-  const measured = gpu && telemetrySource === 'nvidia_smi' && (!loopback || verifiedGpuHost === true);
-  const source = measured ? 'nvidia_smi' : gpuSnapshot != null || telemetrySource === 'custom_injected' ? 'custom_injected' : null;
+  const localSmi = Boolean(gpu && telemetrySource === 'nvidia_smi');
+  const measured = localSmi && (!loopback || verifiedGpuHost === true);
+  const source = localSmi ? 'nvidia_smi' : gpuSnapshot != null || telemetrySource === 'custom_injected' ? 'custom_injected' : null;
   const originKind = measured ? 'live_gpu_upstream' : loopback && !gpu ? 'loopback_upstream' : 'unverified_upstream';
   return freeze({ upstreamOrigin: origin.origin, originKind, telemetrySource: source, vllmVersion, modelIds, models: modelIds, capabilities,
     gpuSnapshot: gpu, gpuModel: gpu?.gpuModel ?? null, vramUsedMiB: gpu?.vramUsedMiB ?? null, vramTotalMiB: gpu?.vramTotalMiB ?? null });

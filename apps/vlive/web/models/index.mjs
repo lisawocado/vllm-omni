@@ -101,22 +101,40 @@ const qwenRoleCodec = {
       after, maxTokens: ctx.maxTokens ?? (ctx.conciseAction ? 220 : 260),
     }, wantSilent ? [] : (ir.sound ?? []), 16000);
   },
-  decode(role, raw, ir = {}) {
+  decode(role, raw, ir = {}, ctx = {}) {
     const text = String(raw ?? '').trim(), lower = text.toLowerCase(), obj = parseJsonLoose(text);
     if (role === 'listener') {
-      if (obj?.turn_act && TURN_ACT_MAP[obj.turn_act]) {
-        return asIntent({ action: TURN_ACT_MAP[obj.turn_act], transcript: text, language: ir.language || 'en', urgent: obj.turn_act === 'stop' || obj.turn_act === 'confirm_no', turnIntent: obj });
-      }
+      if (obj?.turn_act && TURN_ACT_MAP[obj.turn_act]) return asIntent({ action: TURN_ACT_MAP[obj.turn_act], transcript: text, language: ir.language || 'en', urgent: obj.turn_act === 'stop' || obj.turn_act === 'confirm_no', turnIntent: obj });
       if (obj?.answer === 'yes' || obj?.answer === 'not_yes') return asIntent({ action: obj.answer === 'yes' ? 'agree_yes' : 'agree_no', transcript: obj.answer, language: ir.language || 'en', urgent: false });
       if (obj?.action) return asIntent(obj);
       if (lower === 'yes' || lower === 'not_yes') return asIntent({ action: lower === 'yes' ? 'agree_yes' : 'agree_no', transcript: text, language: ir.language || 'en', urgent: false });
-      if (lower.includes('<tool_call>')) {
-        const kind = qwenRoleWords.talk.read(text), map = { stop: 'stop', change: 'change', go_on: 'continue', new: 'new', else: 'aside' };
-        return asIntent({ action: map[kind] || 'new', transcript: text, language: ir.language || 'en' });
-      }
-      return asIntent({ action: lower === 'stop' || lower === 'stop!' ? 'stop' : 'new', transcript: text, language: ir.language || 'en' });
+      const kind = qwenRoleWords.talk.read(text), map = { stop: 'stop', change: 'change', go_on: 'continue', new: 'new', else: 'aside' };
+      if (kind && map[kind]) return asIntent({ action: map[kind], transcript: text, language: ir.language || 'en' });
+      if (lower === 'stop' || lower === 'stop!') return asIntent({ action: 'stop', transcript: text, language: ir.language || 'en' });
+      const isTalk = Boolean(ctx?.midJob || ctx?.turnPhase === 'mid_job' || String(ctx?.parts?.begins ?? '').startsWith('The speaker') || String(ctx?.parts?.form ?? '').includes('stop_request'));
+      if (!text || isTalk || lower.includes('<tool_call>')) return asIntent({ action: 'unclear', transcript: '', language: ir.language || 'en', confidence: 0, urgent: false });
+      return asIntent({ action: 'new', transcript: text, language: ir.language || 'en' });
     }
-    if (role === 'verifier') return decodeVerifierText(text, { parseSuggested: (sTxt, o) => (o?.do ? qwenRoleCodec.decode('planner', sTxt, ir) : null) });
+    if (role === 'verifier') {
+      let vIn = text;
+      if (!vIn.startsWith('{') && !vIn.endsWith('?')) {
+        const body = vIn.endsWith('.') && !vIn.endsWith('..') ? vIn.slice(0, -1).trimEnd() : vIn, col = body.indexOf(':');
+        const h0 = (col > 0 ? body.slice(0, col) : body).trim().toLowerCase(), head = h0 === 'approved' ? 'approve' : h0;
+        if (['approve', 'revise', 'reject'].includes(head)) {
+          if (col < 0) vIn = head;
+          else {
+            let rest = body.slice(col + 1).trim(), suggestedPlan = null; const b = rest.indexOf('{');
+            if (head === 'revise' && b >= 0 && rest.endsWith('}')) {
+              try { suggestedPlan = JSON.parse(rest.slice(b)); } catch { suggestedPlan = '__bad__'; }
+              rest = rest.slice(0, b).trimEnd(); if (rest.toLowerCase().endsWith('with')) rest = rest.slice(0, -4).trimEnd();
+            } else if (b >= 0) suggestedPlan = '__bad__';
+            const lowR = ` ${rest.toLowerCase()} `;
+            if (suggestedPlan !== '__bad__' && !['approve', 'approved', 'revise', 'reject'].some((w) => w !== head && lowR.includes(` ${w} `))) vIn = JSON.stringify({ verdict: head, issues: rest ? [rest] : [], ...(suggestedPlan && { suggestedPlan }) });
+          }
+        }
+      }
+      return decodeVerifierText(vIn, { parseSuggested: (s, o) => { const obj2 = o ?? (s && typeof s === 'object' ? s : null); return obj2?.do ? qwenRoleCodec.decode('planner', typeof s === 'string' ? s : JSON.stringify(obj2), ir) : null; } });
+    }
     if (role === 'grounder') {
       const at = obj?.at ?? obj?.point;
       if (Array.isArray(at) && at.length >= 2) {
@@ -127,9 +145,10 @@ const qwenRoleCodec = {
     }
     if (role === 'speaker') return asSpeech({ text, language: ir.language || 'en' });
     const why = text.split('{')[0].trim().slice(0, 240);
-    if (!obj) return asPlan({ op: 'wait', rationale: why, needsGrounding: true });
+    if (!obj) return { ...asPlan({ op: 'wait', rationale: why, needsGrounding: true }), unreadable: true };
     const isCoordDragAct = String(obj.action || '').toLowerCase() === 'left_click_drag';
     const op = isCoordDragAct ? 'drag' : (obj.do || obj.op || 'wait');
+    if (op === 'type' && obj.text === undefined) return asPlan({ op: 'invalid', rationale: obj.rationale || why, needsGrounding: true });
     if (isCoordDragAct || (op === 'drag' && !isOpSupported('drag', ir))) return asPlan({ op: 'drag', rationale: obj.rationale || why, unsupported: true, blockedReason: UNSUPPORTED_DRAG_RESULT });
     const isSurfOp = TAB_JSON_OPS.includes(String(op));
     const targetId = isSurfOp ? null : resolveTarget(obj.on ?? obj.targetId, ir.controls ?? [], ir.fixes?.letters !== false);
@@ -146,9 +165,10 @@ const qwenRoleCodec = {
     const place = placeEntries.length ? Object.fromEntries(placeEntries) : null, targetCtrl = targetId != null ? (ir.controls ?? []).find((c) => c.n === targetId) : null;
     const isDrawingStep = (op === 'click' || op === 'type') && !at && (Boolean(obj.what) || targetCtrl?.kind === 'drawing' || targetCtrl?.kind === 'corners');
     const needsGrounding = !isSurfOp && (Boolean(obj.needsGrounding) || isDrawingStep || ((op === 'click' || op === 'type') && targetId == null && !at && !(place && (place.row !== undefined || place.column !== undefined))));
+    const tLbl = obj.what || obj.target || obj.targetLabel || (isDrawingStep ? (targetCtrl?.name || '') : '') || (typeof obj.on === 'string' && targetId == null ? obj.on : '');
+    if (!isSurfOp && (op === 'click' || op === 'type') && targetId == null && !at && !place && !tLbl) return asPlan({ op: 'invalid', rationale: obj.rationale || why, needsGrounding: true });
     return decodeGameplayPlanFields(obj, asPlan({
-      op, targetId,
-      targetLabel: obj.what || obj.target || obj.targetLabel || (isDrawingStep ? (targetCtrl?.name || ir.jobText) : '') || (typeof obj.on === 'string' && targetId == null ? obj.on : ''),
+      op, targetId, targetLabel: tLbl,
       point: at ? [Number(at[0]), Number(at[1])] : null, coordSpace: obj.coordSpace || (at ? 'view' : null),
       ...(url && { url }), ...(surfaceId && { surfaceId }),
       ...(from && { from }), ...(to != null && { to }), ...(value !== undefined && { value }), ...(scale !== undefined && { scale }), ...(direction && { direction }), ...(typeof obj.risk === 'string' && obj.risk && { risk: obj.risk }),
@@ -231,11 +251,15 @@ const openAiJsonCodec = {
       : `Choose the next browser step as pure JSON: {"op":${opsEnum},"targetId":1,"targetLabel":"","text":"","key":""${surfFields},"needsGrounding":false,"rationale":""}.`;
     return { model, temperature: 0, max_tokens: ctx.maxTokens ?? (ctx.conciseAction ? 120 : 200), messages: [{ role: 'system', content: `${baseSys}${sysHint}` }, { role: 'user', content }] };
   },
-  decode(role, raw, ir = {}) {
+  decode(role, raw, ir = {}, ctx = {}) {
     const text = String(raw ?? '').trim(), obj = parseJsonLoose(text);
     if (role === 'listener') {
       if (obj?.turn_act && TURN_ACT_MAP[obj.turn_act]) return asIntent({ action: TURN_ACT_MAP[obj.turn_act], transcript: obj.transcript ?? text, language: ir.language || 'en', turnIntent: obj });
       if (obj?.answer === 'yes' || obj?.answer === 'not_yes') return asIntent({ action: obj.answer === 'yes' ? 'agree_yes' : 'agree_no', transcript: obj.answer, language: ir.language || 'en', urgent: false });
+      const kind = qwenRoleWords.talk.read(text), map = { stop: 'stop', change: 'change', go_on: 'continue', new: 'new', else: 'aside' };
+      if (kind && map[kind]) return asIntent({ action: map[kind], transcript: text, language: ir.language || 'en' });
+      const isTalk = Boolean(ctx?.midJob || ctx?.turnPhase === 'mid_job' || String(ctx?.parts?.begins ?? '').startsWith('The speaker') || String(ctx?.parts?.form ?? '').includes('stop_request'));
+      if (!obj && (!text || isTalk) && text.toLowerCase() !== 'stop') return asIntent({ action: 'unclear', transcript: '', confidence: 0, urgent: false });
       return asIntent(obj ?? { action: text.toLowerCase() === 'stop' ? 'stop' : 'new', transcript: text });
     }
     if (role === 'verifier') return decodeVerifierText(text, { parseSuggested: (sTxt, o) => ((o?.op || o?.do) ? openAiJsonCodec.decode('planner', sTxt, ir) : null) });
@@ -246,11 +270,12 @@ const openAiJsonCodec = {
       const hit = vp ? resolvePointToControl(vp, ir.controls ?? []) : { control: null, sensitive: false };
       return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: obj?.targetLabel || ir.targetQuery || ir.targetLabel || '', point: vp ? [Math.round(vp[0]), Math.round(vp[1])] : null, coordSpace: vp ? 'view' : null, ...(obj?.targetSpec && { targetSpec: obj.targetSpec }), needsGrounding: !vp && !obj?.targetSpec, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
     }
-    if (!obj) return asPlan({ op: 'wait', rationale: text, needsGrounding: true });
+    if (!obj) return { ...asPlan({ op: 'wait', rationale: text, needsGrounding: true }), unreadable: true };
     const rawPt = obj.point ?? obj.at;
     const vp = Array.isArray(rawPt) ? normalizePointToView(rawPt, obj.coordSpace || 'view') : null, hit = vp ? resolvePointToControl(vp, ir.controls ?? []) : { control: null, sensitive: false };
     const isCoordDragAct = String(obj.action || '').toLowerCase() === 'left_click_drag';
     const op = isCoordDragAct ? 'drag' : (obj.op || obj.do || 'wait'), isSurfOp = TAB_JSON_OPS.includes(String(op));
+    if (op === 'type' && obj.text === undefined) return asPlan({ op: 'invalid', rationale: obj.rationale ?? '', needsGrounding: true });
     if (isCoordDragAct || (op === 'drag' && !isOpSupported('drag', ir))) return asPlan({ op: 'drag', rationale: obj.rationale ?? '', unsupported: true, blockedReason: UNSUPPORTED_DRAG_RESULT });
     const targetId = isSurfOp ? null : (obj.targetId ?? (op === 'key' ? null : hit.control?.n) ?? resolveTarget(obj.on, ir.controls ?? [], true));
     const url = typeof obj.url === 'string' && obj.url.trim() ? obj.url.trim() : ((op === 'open_tab' || op === 'navigate') && typeof obj.to === 'string' ? obj.to.trim() : '');
@@ -269,10 +294,7 @@ const openAiJsonCodec = {
   },
 };
 
-const KIND_TO_ACTION = {
-  stop_request: 'stop', change_request: 'change', continuation_request: 'continue',
-  words_to_someone_else: 'aside', new_request: 'new',
-};
+const KIND_TO_ACTION = { stop_request: 'stop', change_request: 'change', continuation_request: 'continue', words_to_someone_else: 'aside', new_request: 'new' };
 
 const minicpmRoleCodec = {
   ...openAiJsonCodec,
@@ -304,9 +326,7 @@ export const listRoleAdapters = () => [...ROLE_ADAPTERS.keys()];
 function resolveRoleCodec(id) {
   const key = typeof id === 'string' ? id.trim() : (id == null ? '' : String(id).trim());
   if (!key) return qwenRoleCodec;
-  const codec = ROLE_ADAPTERS.get(key);
-  if (!codec) throw new Error(`Unknown role adapter: ${key}`);
-  return codec;
+  return ROLE_ADAPTERS.get(key) ?? (() => { throw new Error(`Unknown role adapter: ${key}`); })();
 }
 export const adapterCapabilities = (id) => resolveRoleCodec(id).capabilities ?? {};
 export const encodeRole = (id, role, ir, ctx) => resolveRoleCodec(id).encode(role, ir, ctx);
@@ -316,11 +336,13 @@ const TALK_WIRE_KIND = { stop: 'stop_request', agree_no: 'stop_request', change:
 
 export function intentToWireText(intent, parts = {}) {
   if (parts?.turnPhase === 'confirm' || String(parts?.form ?? '').includes('yes')) {
-    const ti = intent?.turnIntent;
-    if (ti && (ti.withholds_commit || ti.authorized_commit === 'none' || ti.uncertain)) return 'not_yes';
+    const ti = intent?.turnIntent, reqScope = parts?.requiredCommitScope;
+    const scopeBad = ti?.authorized_commit === 'cart_or_draft' && reqScope && reqScope !== 'cart_or_draft';
+    if (ti && (ti.withholds_commit || ti.uncertain || scopeBad || ti.confirmed === false || ti.stopBeforeCommit || ti.permissions?.stopBeforeCommit || ti.permissions?.allowCommit === false || ti.permissions?.allowCommit === 'false' || Number(ti.confidence) < 0.6)) return 'not_yes';
     const act = intent?.action || ti?.turn_act || '';
-    return act === 'agree_yes' || act === 'confirm_yes' ? 'yes' : 'not_yes';
+    return act === 'agree_yes' || (act === 'confirm_yes' && ti?.authorized_commit !== undefined) ? 'yes' : 'not_yes';
   }
+  if (!intent || intent.action === 'unclear') return '';
   if (String(parts?.begins ?? '').startsWith('The speaker') || String(parts?.form ?? '').includes('stop_request')) {
     if (String(intent?.transcript ?? '').includes('"kind"')) return intent.transcript;
     const who = intent?.action === 'aside' ? 'someone else.' : 'the person working on the web page.';
@@ -332,32 +354,15 @@ export function intentToWireText(intent, parts = {}) {
 // Single model-selection entry point for the entire application.
 // No file outside `models/` may import a specific model subfolder directly.
 import * as qwenCalls from './qwen_omni/calls.mjs';
-import {
-  buildEscalationTopology, buildTurnIntentRequest, classifyFastUtterance, createEscalationNode,
-  DEFAULT_ASR_MODEL, encodePcm16Wav, fastAsr, shouldEscalatePlan, TURN_INTENT_SCHEMA,
-  turnIntentToIntentIR, wavToBase64,
-} from './fast_asr.mjs';
+import { buildEscalationTopology, buildTurnIntentRequest, classifyFastUtterance, createEscalationNode, DEFAULT_ASR_MODEL, encodePcm16Wav, fastAsr, shouldEscalatePlan, TURN_INTENT_SCHEMA, turnIntentToIntentIR, wavToBase64 } from './fast_asr.mjs';
 registerRoleAdapter('fast_asr', fastAsr);
-export {
-  buildEscalationTopology, buildTurnIntentRequest, classifyFastUtterance, createEscalationNode,
-  DEFAULT_ASR_MODEL, encodePcm16Wav, fastAsr, shouldEscalatePlan, TURN_INTENT_SCHEMA,
-  turnIntentToIntentIR, wavToBase64,
-};
-import { minicpmO } from './minicpm_o.mjs';
-import { DEFAULT_MINICPM_MODEL, isMiniCpmModelId, parseMiniCpmXmlToolCall, stripThinkingBlocks } from './minicpm_o.mjs';
+export { buildEscalationTopology, buildTurnIntentRequest, classifyFastUtterance, createEscalationNode, DEFAULT_ASR_MODEL, encodePcm16Wav, fastAsr, shouldEscalatePlan, TURN_INTENT_SCHEMA, turnIntentToIntentIR, wavToBase64 };
+import { DEFAULT_MINICPM_MODEL, isMiniCpmModelId, minicpmO, parseMiniCpmXmlToolCall, stripThinkingBlocks } from './minicpm_o.mjs';
 import * as qwenWords from './qwen_omni/index.mjs';
 import { createRequestBuilder } from './request.mjs';
-
 export const DEFAULT_QWEN_MODEL = 'Qwen/Qwen3-Omni-30B-A3B-Instruct';
 export { DEFAULT_MINICPM_MODEL, isMiniCpmModelId, parseMiniCpmXmlToolCall, stripThinkingBlocks };
-
-const qwenOmni = {
-  id: 'qwen_omni',
-  label: 'Qwen3-Omni (vLLM-Omni)',
-  calls: qwenCalls,
-  capabilities: { nativeTools: false, structuredJson: true, continueFinalMessage: true, logprobs: true, duplexTools: true },
-  words: qwenWords,
-};
+const qwenOmni = { id: 'qwen_omni', label: 'Qwen3-Omni (vLLM-Omni)', calls: qwenCalls, capabilities: { nativeTools: false, structuredJson: true, continueFinalMessage: true, logprobs: true, duplexTools: true }, words: qwenWords };
 
 const REGISTRY = new Map([[qwenOmni.id, qwenOmni], [minicpmO.id, minicpmO]]);
 let current = qwenOmni;

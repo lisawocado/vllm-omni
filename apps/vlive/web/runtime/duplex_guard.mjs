@@ -39,7 +39,7 @@ export function negotiateVisualTransport(capabilities = {}, adapterCaps = null) 
 export const stripDataUrlPrefix = (raw = '') => { const str = String(raw ?? '').trim(), comma = str.startsWith('data:') ? str.indexOf(',') : -1; return comma >= 0 ? str.slice(comma + 1) : str; };
 export function createDuplexResponseGuard({ maxCancelled = 256 } = {}) {
   const cap = Math.max(1, Number(maxCancelled) || 256);
-  const [cancelled, plans, seenCalls, controllers] = [new Set(), new Map(), new Set(), new Map()];
+  const [cancelled, plans, seenCalls, controllers, callNames] = [new Set(), new Map(), new Set(), new Map(), new Map()];
   let [activeId, sawTagged, untaggedOpen, epoch, untaggedCtrl] = ['', false, false, 0, new AbortController()];
   const evict = (col, has) => { if (col.size >= cap && !has) col.delete(col.keys().next().value); };
   const abortId = (id) => { const ctrl = controllers.get(id); if (ctrl) { ctrl.abort(); controllers.delete(id); } };
@@ -65,6 +65,8 @@ export function createDuplexResponseGuard({ maxCancelled = 256 } = {}) {
       if (!controllers.has(id)) { evict(controllers, false); controllers.set(id, new AbortController()); }
       return controllers.get(id).signal;
     },
+    noteCall(callId = '', name = '') { const [k, n] = [String(callId ?? ''), String(name ?? '')]; if (k && n) { evict(callNames, callNames.has(k)); callNames.set(k, n); } },
+    toolName: (callId = '') => callNames.get(String(callId ?? '')) ?? '',
     markCall(callId = '') {
       const key = String(callId ?? '');
       if (key && seenCalls.has(key)) return false;
@@ -99,7 +101,7 @@ export function createDuplexResponseGuard({ maxCancelled = 256 } = {}) {
     isStale: (rawId = '') => { const id = String(rawId ?? ''); return !id ? (sawTagged && !untaggedOpen) : (cancelled.has(id) || (activeId ? id !== activeId : plans.size > 0 && !plans.has(id))); },
     reset() {
       for (const c of controllers.values()) c.abort();
-      [cancelled, plans, seenCalls, controllers].forEach((c) => c.clear());
+      [cancelled, plans, seenCalls, controllers, callNames].forEach((c) => c.clear());
       untaggedCtrl.abort();
       [activeId, sawTagged, untaggedOpen, epoch, untaggedCtrl] = ['', false, false, epoch + 1, new AbortController()];
     },

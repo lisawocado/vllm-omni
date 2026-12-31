@@ -127,8 +127,7 @@ export async function connectRawCdpSession({ cdpWsUrl, timeoutMs = 5000 }) {
     check(data, 'Empty screenshot');
     return 'data:image/' + format + ';base64,' + data;
   }
-  try { await Promise.all([sendCdp('Page.enable'), sendCdp('Runtime.enable')]); }
-  catch (e) { await ws.close(); throw e; }
+  try { await Promise.all([sendCdp('Page.enable'), sendCdp('Runtime.enable')]); } catch (e) { await ws.close(); throw e; }
   return { sendCdp, navigate, evaluateJson, captureScreenshot, close: ws.close };
 }
 
@@ -166,21 +165,25 @@ async function chat(ctx, model, text, images, signal) {
   return actions((await res.json()).choices[0].message);
 }
 async function realtime(ctx, model, instructions, ms) {
-  const seen = new Set(); let pending, failure;
-  const fail = e => { failure = e; pending?.reject(e); };
+  const seen = new Set(), audio = Buffer.alloc(32000).toString('base64'); let pending, pace, soon, native = false, failure;
+  const stop = () => { clearInterval(pace); clearTimeout(soon); pace = soon = null; };
+  const tick = () => { if (pending) try { ws.send({ type: 'input_audio_buffer.append', audio }); } catch {} };
+  const fail = e => { failure = e; stop(); pending?.reject(e); pending = null; };
   const ws = await channel(ctx.wsProxyUrl, ms, e => {
-    if (e.type === 'error') fail(new Error('Realtime error'));
-    if (e.type === 'response.function_call_arguments.done' && e.name === 'act' && pending && typeof e.call_id === 'string' && e.call_id && !seen.has(e.call_id)) {
-      seen.add(e.call_id); pending.resolve(e); pending = null;
-    }
+    if (e.type === 'error') return fail(new Error('Realtime error'));
+    if (e.type === 'session.created' && e.session?.capabilities) { native = true; clearInterval(pace); pace = null; }
+    const c = e.type === 'response.output_item.done' && e.item?.type === 'function_call' ? e.item : e.type === 'response.function_call_arguments.done' ? e : null;
+    if (c?.name === 'act' && pending && typeof c.call_id === 'string' && c.call_id && !seen.has(c.call_id)) { seen.add(c.call_id); stop(); pending.resolve(c); pending = null; }
+    else if (pending && ['response.listen', 'response.done'].includes(e.type) && !soon) soon = setTimeout(() => { soon = null; tick(); }, 20);
   }, fail);
-  const tool = { type: 'function', name: 'act', parameters: { type: 'object', properties: { do: { type: 'string' } }, additionalProperties: true } };
-  ws.send({ type: 'session.update', session: { model, instructions, tools: [tool], input_audio_format: 'pcm16' } });
-  return { ...ws, async ask(image, signal) {
+  const s = { type: 'string' }, n = { type: 'number' }, p = { type: 'array', items: n }, tool = { type: 'function', name: 'act', parameters: {
+    type: 'object', required: ['do'], properties: { do: s, key: s, k: s, on: s, button: s, btn: s, text: s, x: n, y: n, holdMs: n, ms: n, from: p, to: p }, additionalProperties: true } };
+  ws.send({ type: 'session.update', session: { model, modalities: ['text'], instructions, tools: [tool], input_audio_format: 'pcm16', sample_rate_hz: 16000, extra_body: { auto_response: true } } });
+  return { ...ws, async close() { stop(); try { ws.send({ type: 'session.close' }); } catch {} return ws.close(); }, async ask(image, signal) {
     if (failure) throw failure;
-    pending = Promise.withResolvers();
-    ws.send({ type: 'input_audio_buffer.append', video_frames: [image], audio: Buffer.alloc(32000).toString('base64') });
-    return within(pending.promise, ms, signal);
+    const raw = image.startsWith('data:') ? image.slice(image.indexOf(',') + 1) : image;
+    pending = Promise.withResolvers(); ws.send({ type: 'input_audio_buffer.append', video_frames: [raw], audio }); if (!native) pace = setInterval(tick, 1000);
+    try { return await within(pending.promise, ms, signal); } finally { pending = null; stop(); }
   } };
 }
 
@@ -271,14 +274,13 @@ export function createAttestedGameplayDriver(opts) {
       delivered++;
     }
     try {
-      if (!browserPort) await page.sendCdp('Emulation.setDeviceMetricsOverride', {
-        width: arena.viewportWidth ?? 640, height: arena.viewportHeight ?? 480, deviceScaleFactor: 1, mobile: false });
+      if (!browserPort) await page.sendCdp('Emulation.setDeviceMetricsOverride', { width: arena.viewportWidth ?? 640, height: arena.viewportHeight ?? 480, deviceScaleFactor: 1, mobile: false });
       await within(page.navigate(ctx.arenaUrl), ms, signal);
       state = await read(); rows = await controls(); ctx.recordSnapshot(state);
       const booting = () => arena.modeBootSelector && state.mode !== '2048';
-      const instructions = () => promptText + ' Return one JSON action. Set do to key, click or drag. Use key, x/y or from/to arrays in CSS pixels.' +
+      const instructions = () => promptText + (duplex ? ' Call act for one action.' : ' Return one JSON action.') + ' Set do to key, click or drag. Use key, on, x/y or from/to arrays in CSS pixels.' +
         (paired ? ' Images are NOW then BEFORE. For a visual target without coordinates set targetLabel.' : '') +
-        (booting() ? ' First click 2048 Grid with {"do":"click","on":"mode-2048"}.' : '');
+        (booting() ? ' First click 2048 Grid with {"do":"click","on":"mode-2048"}, then play with ArrowUp, ArrowLeft, ArrowDown or ArrowRight.' : '');
       if (duplex) ws = await realtime(ctx, model, instructions(), ms);
       if (paired) prior = await capture();
       while (turns < maxTurns && !stop()) {
@@ -306,26 +308,23 @@ export function createAttestedGameplayDriver(opts) {
           const { action, plan, authorizedVerdict, preInputRefused = false } = proposal;
           const decisionId = 'decision-' + stepIndex, attemptId = authorizedVerdict === 'authorized' ? 'attempt-' + stepIndex : null;
           owner = { decisionId, attemptId, obsId };
-          const saved = ctx.recordDecision({ ...owner, stepIndex, operationId: 'op-' + stepIndex++, action,
-            authorizedVerdict, replySeq, preInputRefused });
+          const saved = ctx.recordDecision({ ...owner, stepIndex, operationId: 'op-' + stepIndex++, action, authorizedVerdict, replySeq, preInputRefused });
           replySeq ??= saved?.replySeq;
           const start = delivered; let next;
           try {
             if (attemptId && !preInputRefused) await tracker.runPlan({ send }, plan, { signal });
             next = await read();
           } catch (e) {
-            if (attemptId) ctx.recordReceipt({ attemptId, driverReceipt: { status: 'failed', code: 'FAILED',
-              issuedInput: { dispatchedToPage: delivered > start } } });
+            if (attemptId) ctx.recordReceipt({ attemptId, driverReceipt: { status: 'failed', code: 'FAILED', issuedInput: { dispatchedToPage: delivered > start } } });
             throw e;
           }
           const sent = delivered > start, changed = sent && next.stateSig !== state.stateSig;
           const status = !attemptId ? authorizedVerdict : !sent ? 'refused' : changed ? 'ok' : 'noop';
-          if (attemptId) ctx.recordReceipt({ attemptId, driverReceipt: { status, code: status.toUpperCase(), effectOccurred: changed,
-            preInputRefused: !sent, issuedInput: { dispatchedToPage: sent, preInputRefused: !sent } } });
+          if (attemptId) ctx.recordReceipt({ attemptId, driverReceipt: { status, code: status.toUpperCase(), effectOccurred: changed, preInputRefused: !sent, issuedInput: { dispatchedToPage: sent, preInputRefused: !sent } } });
           state = next; ctx.recordSnapshot(state);
           if (changed && !boot && !booting()) changedMoves++;
           stalls = changed ? 0 : stalls + 1;
-          output.push({ status, score: state.score });
+          output.push({ status, score: state.score, mode: state.mode });
         }
         ws?.send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: reply.call_id, output: JSON.stringify(output) } });
       }

@@ -40,6 +40,7 @@ export class Listening {
   }
 
   get visualTransport() { return this.#visualTransport; }
+  get hasChat() { return !this.#noChat || Boolean(this.isSplit || this.askWorker); }
   get permissionEpoch() { return Math.max(this.#permissionEpoch, syncPermissionEpoch(this.screen)); }
   get isDuplexActActive() {
     return Boolean(!this.#stopped && this.task?.fixes?.gamePlay === true && this.#capabilities?.tool_mode === 'declared' && (this.#noChat || this.#nativeTurnPolicy));
@@ -132,13 +133,13 @@ export class Listening {
     const responseId = String(event.response_id ?? event.item?.response_id ?? '');
     if (this.#stopped || this.#respGuard.isStale(responseId)) return;
     if (responseId) this.#respGuard.adoptIfUninitialized(responseId);
-    const [callId, name, rawArgs] = [String(event.call_id ?? event.item?.call_id ?? ''), String(event.name ?? event.item?.name ?? ''), event.arguments ?? event.item?.arguments];
+    const [callId, rawArgs] = [String(event.call_id ?? event.item?.call_id ?? ''), event.arguments ?? event.item?.arguments];
+    const name = String(event.name ?? event.item?.name ?? this.#respGuard.toolName(callId) ?? '');
+    if ((!callId && !name) || (!name && event.type === 'response.function_call_arguments.done')) return;
     const argsJson = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {});
     if (callId && !this.#respGuard.markCall(callId)) return;
     if (name !== GAMEPLAY_DUPLEX_ACT_TOOL.name) {
-      if (callId && !this.#stopped && !this.#respGuard.isTombstoned(responseId)) {
-        this.send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output: JSON.stringify({ ok: false, status: 'refused', reason: 'unsupported_duplex_tool', result: 'unsupported tool' }) } });
-      }
+      if (callId && !this.#stopped && !this.#respGuard.isTombstoned(responseId)) this.send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output: JSON.stringify({ ok: false, status: 'refused', reason: 'unsupported_duplex_tool', result: 'unsupported tool' }) } });
       return;
     }
     if (typeof this.onDuplexToolCall !== 'function') return;
@@ -158,16 +159,11 @@ export class Listening {
     const isPtt = speakerGate.mode === 'ptt';
     const isPatient = !isPtt && (Boolean(this.task?.fixes?.patientPause) || speakerGate.mode === 'patient');
     switch (event.type) {
-      case 'session.created':
-      case 'session.updated':
-        if (event.session?.capabilities) this.setCapabilities(event.session.capabilities);
-        break;
-      case 'response.created':
-        this.#respGuard.openResponse(typeof event.response?.id === 'string' ? event.response.id : '');
-        break;
-      case 'response.cancelled':
-      case 'response.done':
-        this.#respGuard.finishResponse(event);
+      case 'session.created': case 'session.updated': if (event.session?.capabilities) this.setCapabilities(event.session.capabilities); break;
+      case 'response.created': this.#respGuard.openResponse(typeof event.response?.id === 'string' ? event.response.id : ''); break;
+      case 'response.cancelled': case 'response.done': this.#respGuard.finishResponse(event); break;
+      case 'conversation.item.added': case 'conversation.item.created': case 'response.output_item.added':
+        if (event.item?.type === 'function_call') this.#respGuard.noteCall(event.item.call_id, event.item.name);
         break;
       case 'response.function_call_arguments.done':
         void this.#dispatchDuplexToolCall(event);

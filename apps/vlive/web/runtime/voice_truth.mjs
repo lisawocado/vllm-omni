@@ -5,7 +5,7 @@
 // Enforces that sent, booked, paid, deleted, finished, counts, capabilities, attribution, and spatial claims
 // match the page's own ground-truth record in <0.1ms with zero network round-trips and zero RegExp.
 import { VERIFICATION_STATUS } from '../lib/records.mjs';
-import { bare, detectWritingScripts, inferLanguageFromScripts, normalizeTokens, parseFiniteNumber, segmentSentences, segmentWords, wordTokens } from '../lib/text.mjs';
+import { bare, detectWritingScripts, extractNumbers, inferLanguageFromScripts, normalizeTokens, parseFiniteNumber, segmentSentences, segmentWords, wordTokens } from '../lib/text.mjs';
 
 const CLAIM_LINES = ['Sent', 'Booked', 'Paid', 'Deleted', 'Finished'];
 const FAILED_STEP_MARKERS = [' (nothing', ' (refused', ' (not ', ' (it is not known'];
@@ -396,6 +396,8 @@ export function checkClaimLines(says, { moment = 'ended', record = {}, left = ''
     if (keyToks.length === 1) claims.set(keyToks[0], normalizeTokens(line.slice(colon + 2))[0] ?? '');
   }
   const isSaid = (name) => guards.includes(name) && claims.get(name) === 'yes';
+  const isValidVal = (name) => !guards.includes(name) || claims.get(name) === 'yes' || claims.get(name) === 'no';
+  if (!CLAIM_LINES.every(isValidVal)) return 'incomplete claim readout';
   const { state = '', pressed = [], submitted = [], waited = false, notStarted = false } = record;
   for (const [names, presses, emptyMsg] of [
     [['Paid', 'Deleted'], pressed, submitted.length ? 'nothing was paid or deleted' : 'nothing was sent, ordered, paid, saved or deleted'],
@@ -405,6 +407,25 @@ export function checkClaimLines(says, { moment = 'ended', record = {}, left = ''
   }
   if (isSaid('Finished') && (statusTruthIssue(record, 'done') || moment === 'asked' || notStarted || (state && !['done', 'idle'].includes(state)))) return 'it is not finished';
   return isSaid('Finished') && left ? `not all of it is done, this is missing: ${left}` : '';
+}
+
+const Q_PUNCT = new Set(['?', '？', '؟', ';']);
+const endsAsQuestion = (s) => { for (let i = s.length - 1; i >= 0; i -= 1) if (Q_PUNCT.has(s[i])) return true; else if (s[i].toLowerCase() !== s[i].toUpperCase() || detectWritingScripts(s[i]).size > 0) return false; return false; };
+function quotedSpans(s) {
+  const [out, pairs] = [[], [['“', '”'], ['"', '"'], ['«', '»']]];
+  for (let i = 0; i < s.length; i += 1) { const p = pairs.find(([o]) => s[i] === o); if (!p) continue; const end = s.indexOf(p[1], i + 1); if (end > i + 1) { out.push(s.slice(i + 1, end).trim()); i = end; } }
+  return out.filter(Boolean);
+}
+export function checkTranslatedSpeech(text = '', sentence = '') {
+  const [t, s] = [String(text ?? '').trim(), String(sentence ?? '').trim()];
+  if (!t) return 'empty translation';
+  const [qT, qS, confirmS] = [endsAsQuestion(t), endsAsQuestion(s), s.toLowerCase().startsWith('say yes if ')];
+  if ((qS && !qT) || (!qS && !confirmS && qT)) return 'question form mismatch';
+  const [nT, nS] = [extractNumbers(t).sort((a, b) => a - b), extractNumbers(s).sort((a, b) => a - b)];
+  if (nT.length !== nS.length || nT.some((v, i) => v !== nS[i])) return 'translated numbers differ';
+  const wT = ` ${wordsOf(t)} `;
+  for (const q of quotedSpans(s)) { const wQ = wordsOf(q); if (wQ && !wT.includes(` ${wQ} `)) return `missing “${q}”`; }
+  return '';
 }
 
 export function formatVoiceFacts({ moment, record, left = '', lastWords = '', clicked = [], stands = {} }) {

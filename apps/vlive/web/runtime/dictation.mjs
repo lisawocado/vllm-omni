@@ -401,7 +401,7 @@ class Dictation {
       const question = dictating(language);
       const raw = await ask({ sound, ...question }, signal);
       signal?.throwIfAborted();
-      return question.read(raw);
+      return typeof question.read === 'function' ? question.read(raw) : String(raw ?? '').trim();
     } catch (error) {
       signal?.throwIfAborted();
       note('transcribed', { error: error.message });

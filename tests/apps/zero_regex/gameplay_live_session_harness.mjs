@@ -177,7 +177,19 @@ export async function runTurnkeyLiveGameplaySession({
   const dir = resolve(outDir), files = destinations(dir);
   const secrets = forbiddenSecrets.filter(s => typeof s === 'string' && s);
   const clock = createSharedMonotonicClock();
-  const latestReply = () => proxy?.getEvents().findLast(e => e.direction === 'server_to_client' && e.summary.modelRawReply)?.seq;
+  const latestReply = () => {
+    const seen = new Set(); let seq;
+    for (const e of proxy?.getEvents() ?? []) {
+      const s = e.summary, ws = e.transport !== 'http';
+      if (e.direction !== 'server_to_client' || !s.modelRawReply) continue;
+      if (ws && (s.duplexFrameType === 'conversation.item.created' || s.toolName === '')) continue;
+      const key = ws && s.callId ? JSON.stringify([e.connectionId ?? 0, s.callId]) : '';
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      seq = e.seq;
+    }
+    return seq;
+  };
   const recorder = makeRecorders(clock, secrets, latestReply);
   const labels = recorder.clean({ game, topology, model, baseSha, headSha, vllmVersion });
   const options = structuredClone(auditOpts);

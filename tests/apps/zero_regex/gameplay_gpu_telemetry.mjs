@@ -98,7 +98,7 @@ export function createGpuTelemetrySampler({
 }
 
 export function summarizeTurnLatencies(wireEvents) {
-  const http = new Map(), ws = new Map(), completed = new Map(), values = [];
+  const http = new Map(), ws = new Map(), replied = new Set(), completed = new Map(), values = [];
   const relevant = ['input_audio_buffer.append', 'input_audio_buffer.commit', 'conversation.item.create'];
   for (const e of wireEvents) {
     if (!Number.isFinite(e?.atMonoNs) || e.atMonoNs < 0) continue;
@@ -108,13 +108,11 @@ export function summarizeTurnLatencies(wireEvents) {
     const duplex = ['ws', 'websocket'].includes(e.transport) && path === '/v1/realtime';
     if (e.direction === 'client_to_server') {
       if (chat && e.seq != null) http.set(e.seq, e.atMonoNs);
-      if (duplex && relevant.includes(s.duplexFrameType)) ws.set(id, e.atMonoNs);
+      const pace = s.duplexFrameType === 'input_audio_buffer.append' && !s.videoFrameDigests?.length && ws.has(id) && !replied.has(id);
+      if (duplex && relevant.includes(s.duplexFrameType) && !pace) { ws.set(id, e.atMonoNs); replied.delete(id); }
     } else if (e.direction === 'server_to_client') {
-      // Realtime servers may announce an empty item, then report the same completed call twice.
-      if (duplex && s.duplexFrameType === 'conversation.item.created' && s.modelRawReply) {
-        try { if (JSON.parse(s.modelRawReply)?.function?.arguments === '') continue; }
-        catch {} // Opaque strings still identify replies.
-      }
+      // Realtime servers announce items and argument completion before the named output item finishes.
+      if (duplex && (s.duplexFrameType === 'conversation.item.created' || s.toolName === '')) continue;
       const seq = e.requestSeq ?? s.requestSeq;
       const linked = chat || (e.transport === 'http' && !path);
       const start = linked ? http.get(seq) : duplex && s.modelRawReply ? ws.get(id) : undefined;
@@ -126,6 +124,7 @@ export function summarizeTurnLatencies(wireEvents) {
         }
         values.push(e.atMonoNs - start);
         if (linked) http.delete(seq);
+        else if (duplex) replied.add(id);
       }
     }
   }

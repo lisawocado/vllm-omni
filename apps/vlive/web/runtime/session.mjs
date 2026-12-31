@@ -265,7 +265,7 @@ export class Session {
     const model = worker ? worker.model : this.run.model;
     const body = build(model, parts, parts.silent ? [] : (parts.sound ?? this.#recording.said), SAMPLE_RATE);
     const text = await target.ask(body, signal, parts.patience ?? LIST_TIMEOUT_MS).catch((error) => {
-      if (error.name === 'TypeError') this.end(`The server takes no questions from this page. Start it with ${location.origin} in --allowed-origins.`);
+      if (error.unreachedOrigin) this.end(`The server takes no questions from this page. Start it with ${location.origin} in --allowed-origins.`);
       throw error;
     });
     if (!text) throw new Error('the server gave no answer');

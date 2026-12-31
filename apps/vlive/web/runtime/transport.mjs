@@ -2,21 +2,21 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { SAMPLE_RATE } from '../lib/protocol.mjs';
-import { activeModel, leadsOf, modelFor, parseRequest, requestQuestion, resolveAdapterForModel } from '../models/index.mjs';
+import { activeModel, isMiniCpmModelId, leadsOf, modelFor, parseRequest, requestQuestion, resolveAdapterForModel } from '../models/index.mjs';
 
 export const QUESTION_TIMEOUT_MS = 25_000;
 
-function replyText(message) {
-  if (typeof message?.content === 'string' ? message.content.trim() : message?.content) return message.content;
-  const fn = message?.tool_calls?.[0]?.function;
-  if (!fn) return message?.content;
-  let args = fn.arguments;
-  if (typeof args === 'string') {
-    try {
-      args = JSON.parse(args);
-    } catch {}
-  }
-  return JSON.stringify({ name: fn.name, arguments: args });
+export function replyText(message) {
+  const calls = (Array.isArray(message?.tool_calls) ? message.tool_calls : [])
+    .map((c) => c?.function).filter(Boolean).map((fn) => {
+      let args = fn.arguments;
+      if (typeof args === 'string') { try { args = JSON.parse(args); } catch {} }
+      return { name: fn.name, arguments: args };
+    });
+  if (!calls.length) return message?.content;
+  const prose = typeof message?.content === 'string' ? message.content.trim() : '';
+  if (!prose && calls.length === 1) return JSON.stringify(calls[0]);
+  return [prose, ...calls.map((c) => `<tool_call>\n${JSON.stringify(c)}\n</tool_call>`)].filter(Boolean).join('\n');
 }
 
 function stripOuterQuotes(raw) {
@@ -31,6 +31,7 @@ function stripOuterQuotes(raw) {
 export class Questions {
   #url = null;
   chatUnsupported = false;
+  reached = false;
 
   constructor(model) {
     this.model = model;
@@ -39,6 +40,7 @@ export class Questions {
   // `url` is a ws://, wss://, http://, or https:// URL (string or URL).
   connect(url) {
     this.chatUnsupported = false;
+    this.reached = false;
     const parsed = new URL(typeof url === 'string' ? url : url.href);
     if (parsed.protocol === 'ws:') parsed.protocol = 'http:';
     else if (parsed.protocol === 'wss:') parsed.protocol = 'https:';
@@ -73,7 +75,14 @@ export class Questions {
   async ask(body, signal, timeout) {
     if (body?.transcribeWav) return this.transcribe(body.transcribeWav, body, signal, timeout);
     if (this.chatUnsupported) throw new Error('chat_completions_unsupported');
-    return replyText((await this.#choice(body, signal, timeout)).message);
+    let choice = await this.#choice(body, signal, timeout);
+    for (let cap = Number(body?.max_tokens) || 0, n = 0; choice.finish_reason === 'length' && cap > 0 && cap < 4096 && n < 2 && !signal?.aborted; n += 1) {
+      cap = Math.min(4096, cap * 4);
+      choice = await this.#choice({ ...body, max_tokens: cap }, signal, timeout);
+    }
+    if (choice.finish_reason === 'length' && Number(body?.max_tokens) > 0) throw new Error('the answer was cut off at the token limit');
+    const raw = replyText(choice.message);
+    return typeof raw === 'string' && isMiniCpmModelId?.(this.model) && raw.includes('<function') ? modelFor('minicpm_o').adapter.calls.normalizeText(raw) : raw;
   }
 
   async transcribe(wavBuffer, opts = {}, signal = undefined, timeout = QUESTION_TIMEOUT_MS) {
@@ -89,18 +98,32 @@ export class Questions {
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)].filter(Boolean)),
     });
     if (!response.ok) throw new Error(`the server answered ${response.status}`);
-    return (await response.json())?.text ?? '';
+    this.reached = true;
+    return ((await response.json()) ?? {}).text ?? '';
   }
 
   async #choice(body, signal, timeout = QUESTION_TIMEOUT_MS) {
-    const response = await fetch(this.#url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)].filter(Boolean)),
-    });
-    if (!response.ok) throw new Error(`the server answered ${response.status}`);
-    return (await response.json()).choices?.[0] ?? {};
+    const delays = [400, 1300];
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const response = await fetch(this.#url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)].filter(Boolean)),
+        });
+        this.reached = true;
+        if (!response.ok) throw new Error(`the server answered ${response.status}`);
+        return ((await response.json()) ?? {}).choices?.[0] ?? {};
+      } catch (err) {
+        if (signal?.aborted || err?.name !== 'TypeError' || attempt >= delays.length) {
+          if (err && typeof err === 'object' && err.name === 'TypeError' && !this.reached) err.unreachedOrigin = true;
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+        if (signal?.aborted) throw err;
+      }
+    }
   }
 
   // Full response (text + optional audio + truncation flag) via the single Questions HTTP transport.
@@ -113,8 +136,9 @@ export class Questions {
       body: JSON.stringify({ model: this.model, ...body }),
       signal: AbortSignal.any(signals),
     });
+    this.reached = true;
     if (!response.ok) throw new Error(`the server answered ${response.status}`);
-    const choices = (await response.json()).choices ?? [];
+    const choices = ((await response.json()) ?? {}).choices ?? [];
     const messages = choices.map(({ message }) => message).filter(Boolean);
     return {
       cut: choices.some(({ finish_reason: why }) => why === 'length'),

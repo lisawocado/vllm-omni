@@ -86,8 +86,7 @@ function turns(wire) {
     const actions = gestures(s.modelRawReply), previous = result.at(-1);
     // An audio-only listener can complete between the two visual requests.
     if (http && req?.summary.hasInputAudio && !digests(req).length && !actions[0].do) continue;
-    if (!http && s.duplexFrameType === 'conversation.item.created' &&
-        parse(s.modelRawReply)?.function?.arguments === '') continue;
+    if (!http && (s.duplexFrameType === 'conversation.item.created' || s.toolName === '')) continue;
     if (!http && s.callId) {
       const key = JSON.stringify([id, s.callId]), seen = calls.get(key);
       if (seen && equal(seen, actions)) continue;

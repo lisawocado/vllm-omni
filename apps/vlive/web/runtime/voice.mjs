@@ -8,7 +8,7 @@ import { containsTokenSequence, detectWritingScripts, normalizeTokens, segmentSe
 import { live } from '../models/index.mjs';
 import { audioPart } from '../models/request.mjs';
 import { BARGE_IN_CONSECUTIVE, BLEED_GUARD_CHUNKS, computeRms, inPieces, isShort, SPEECH_RMS_FLOOR, VoicePlayer } from './voice_player.mjs';
-import { checkClaimLines, checkVoiceTruth, detectLanguage, formatVoiceFacts, isInSteps, isNamed, plainSteps, wordsOf, workedSteps } from './voice_truth.mjs';
+import { checkClaimLines, checkTranslatedSpeech, checkVoiceTruth, detectLanguage, formatVoiceFacts, isInSteps, isNamed, plainSteps, wordsOf, workedSteps } from './voice_truth.mjs';
 
 export { BARGE_IN_CONSECUTIVE, BLEED_GUARD_CHUNKS, computeRms, inPieces, SPEECH_RMS_FLOOR };
 
@@ -420,8 +420,9 @@ export class Voice {
     for (const temperature of [0, 0.7]) {
       const { text, sound, cut } = await said(into, temperature);
       const isSame = wordsOf(text) === wordsOf(sentence);
-      const truthIssue = this.#spokenTruthIssue(text, sentence, isAnswer);
-      if (sound && !cut && !truthIssue && (into ? isAnswer || (!isSame && isQuestion(text) === isQuestion(sentence)) : isSame)) return { text, sound };
+      const transIssue = into && !isSame ? checkTranslatedSpeech(text, sentence) : '';
+      const truthIssue = transIssue || this.#spokenTruthIssue(text, sentence, isAnswer);
+      if (sound && !cut && !truthIssue && (into ? isAnswer || !isSame : isSame)) return { text, sound };
       this.note('held_back', { text, really: truthIssue || sentence });
     }
     const { text, sound, cut } = await said(null, 0);

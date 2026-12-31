@@ -112,13 +112,6 @@ function parsePoint(raw) {
     const [xs, ys] = [readTagAttr(tag, 'x') ?? readTagAttr(tag, 'x1'), readTagAttr(tag, 'y') ?? readTagAttr(tag, 'y1')];
     if (xs !== null && ys !== null && Number.isFinite(Number(xs)) && Number.isFinite(Number(ys))) return { point: [Number(xs), Number(ys)], coordSpace: detectScale(Number(xs), Number(ys)), label: readTagAttr(tag, 'alt') ?? '' };
   }
-  for (let i = s.indexOf('('); i !== -1; i = s.indexOf('(', i + 1)) {
-    const close = s.indexOf(')', i + 1), comma = s.indexOf(',', i + 1);
-    if (comma > i && (close === -1 || comma < close)) {
-      const [xs, ys] = [s.slice(i + 1, comma).trim(), s.slice(comma + 1, close === -1 ? undefined : close).trim().split(' ')[0]];
-      if (xs && ys && Number.isFinite(Number(xs)) && Number.isFinite(Number(ys))) return { point: [Number(xs), Number(ys)], coordSpace: detectScale(Number(xs), Number(ys)), label: '' };
-    }
-  }
   return null;
 }
 
@@ -259,6 +252,7 @@ function decode(role, rawText, ir = {}, ctx = {}) {
     }
     if (CLICK_ACTS.has(act) || (MOVE_ACTS.has(act) && (hit?.control || !viewPt))) return { ...resolveClickOrDropdown(viewPt, hit, ir, thought, String(callArgs.text ?? callArgs.target ?? '')), ...riskOpt };
     if (act === 'type') {
+      if (callArgs.text === undefined) return asPlan({ op: 'invalid', rationale: thought, ...riskOpt, needsGrounding: true });
       const resolved = resolveTypeTarget(viewPt, hit, ir, ctx, thought);
       return asPlan({ op: 'type', targetId: resolved.control?.n ?? null, ...(viewPt && { point: [Math.round(viewPt[0]), Math.round(viewPt[1])], coordSpace: 'view' }), text: snapDropdownOption(String(callArgs.text ?? ''), resolved.control), rationale: thought, ...riskOpt, needsGrounding: !resolved.control && !viewPt, blockedReason: resolved.sensitive ? PERSONAL_REFUSAL : '' });
     }
@@ -290,18 +284,19 @@ function decode(role, rawText, ir = {}, ctx = {}) {
     }
     if (act === 'wait') return asPlan({ op: 'wait', rationale: thought, ...riskOpt });
     if (act === 'terminate' || act === 'done' || act === 'answer') {
-      const ans = String(callArgs.answer ?? callArgs.text ?? '').trim(), fm = String(ctx?.formattedMoment ?? '');
+      const ans = String(callArgs.answer ?? callArgs.text ?? '').trim(), fm = String(ctx?.formattedMoment ?? ''), isFail = callArgs.status === 'failure';
       const heldTell = fm.includes('the job asks to be told something') || (ir.past ?? []).some((s) => String(s?.result ?? '').includes('the job asks to be told something'));
       const allowTell = act === 'answer' || heldTell || ir.expectsAnswer === true || ir.turnIntent?.expects_answer === true || ir.turnIntent?.goal_kind === 'answer_question' ||
         (ctx?.instructions ? String(ctx.instructions).includes('"tell"') : hasQuestionPunct(ir.jobText ?? ''));
-      if (allowTell && ans && callArgs.status !== 'failure') return asPlan({ op: 'tell', text: ans, rationale: thought, ...riskOpt });
-      return asPlan({ op: 'done', rationale: ans || thought, ...riskOpt });
+      if (allowTell && ans && !isFail) return asPlan({ op: 'tell', text: ans, rationale: thought, ...riskOpt });
+      return asPlan({ op: 'done', ...(ans && { text: ans }), ...(isFail && { failed: true, text: ans || thought }), rationale: ans || thought, ...riskOpt });
     }
     const badAct = act || (callArgs._tool && callArgs._tool !== 'computer_use' ? String(callArgs._tool).toLowerCase() : '');
     if (badAct || callArgs.url) recordMolmoSelectNote(`${ir.jobText}|${extractHistory(ir, ctx).length}`, { type: 'no_goto', act: badAct || 'goto', url: String(callArgs.url ?? '') });
     return asPlan({ op: 'wait', rationale: thought, ...riskOpt, needsGrounding: true });
   }
 
+  if (role !== 'grounder' && text.toLowerCase().includes('<tool_call>')) return asPlan({ op: 'wait', rationale: clean(text), needsGrounding: true });
   const pt = parsePoint(text), viewPt = pt ? normalizePointToView(pt.point, pt.coordSpace, view) : null;
   const hit = viewPt ? resolvePointToControl(viewPt, controls) : { control: null, sensitive: false };
   if (role === 'grounder') return asPlan({ op: 'click', targetId: hit.control?.n ?? null, targetLabel: pt?.label || ir.targetQuery || ir.targetLabel || '', point: viewPt ? [Math.round(viewPt[0]), Math.round(viewPt[1])] : null, coordSpace: 'view', needsGrounding: !viewPt, blockedReason: hit.sensitive ? PERSONAL_REFUSAL : '' });
@@ -321,6 +316,11 @@ function decode(role, rawText, ir = {}, ctx = {}) {
   }
   if (viewPt) { const plan = resolveClickOrDropdown(viewPt, hit, ir, text); return pt?.label ? { ...plan, targetLabel: pt.label } : plan; }
   const jsonObj = parseJsonLoose(text);
+  if (jsonObj && jsonObj.name === 'click' && Number.isFinite(Number(jsonObj.x)) && Number.isFinite(Number(jsonObj.y))) {
+    const jPt = normalizePointToView([Number(jsonObj.x), Number(jsonObj.y)], detectScale(Number(jsonObj.x), Number(jsonObj.y)), view);
+    const jHit = jPt ? resolvePointToControl(jPt, controls) : { control: null, sensitive: false };
+    return asPlan({ op: 'click', targetId: jHit.control?.n ?? null, point: jPt ? [Math.round(jPt[0]), Math.round(jPt[1])] : null, coordSpace: 'view', rationale: text.split('{')[0].trim(), blockedReason: jHit.sensitive ? PERSONAL_REFUSAL : '' });
+  }
   if (jsonObj && (jsonObj.do || jsonObj.op)) {
     const rawOn = jsonObj.on ?? jsonObj.targetId;
     const ctrl = rawOn != null ? controls.find((c) => c.n === rawOn || String(c.tag ?? '').toLowerCase() === String(rawOn).toLowerCase()) : null;

@@ -69,10 +69,17 @@ export function reduceListeners(res = [], errs = [], ir = {}, ctx = {}) {
   if (noHit) return noHit;
   if (isConfirmPhase(ir, ctx)) {
     if ((errs?.length ?? 0) > 0 || !res.length) return { irKind: 'intent', action: 'agree_no', transcript: 'not_yes', language: ir?.language || 'en', confidence: 1, urgent: false, turnIntent: null };
-    const allYes = res.every((r) => (r?.action === 'agree_yes' || r?.turnIntent?.turn_act === 'confirm_yes') && !r?.turnIntent?.withholds_commit && r?.turnIntent?.authorized_commit !== 'none' && !r?.turnIntent?.uncertain);
+    const reqScope = ctx?.parts?.requiredCommitScope;
+    const allYes = res.every((r) => {
+      const ti = r?.turnIntent;
+      const scopeBad = ti?.authorized_commit === 'cart_or_draft' && reqScope && reqScope !== 'cart_or_draft';
+      return (r?.action === 'agree_yes' || ti?.turn_act === 'confirm_yes') && !ti?.withholds_commit && !ti?.uncertain && !scopeBad;
+    });
     return allYes ? [...res].sort((a, b) => (b?.confidence ?? 0) - (a?.confidence ?? 0))[0] : { irKind: 'intent', action: 'agree_no', transcript: 'not_yes', language: ir?.language || 'en', confidence: 1, urgent: false, turnIntent: null };
   }
-  return res.find((r) => r?.urgent !== false && Boolean(r?.urgent || r?.action === 'stop' || r?.action === 'agree_yes')) ?? [...res].sort((a, b) => (b?.confidence ?? 0) - (a?.confidence ?? 0))[0];
+  const valid = res.filter((r) => r?.action && r.action !== 'unclear');
+  if (!valid.length) return { irKind: 'intent', action: 'unclear', transcript: '', language: ir?.language || 'en', confidence: 0, urgent: false, turnIntent: null };
+  return valid.find((r) => r?.urgent !== false && Boolean(r?.urgent || r?.action === 'stop' || r?.action === 'agree_yes')) ?? [...valid].sort((a, b) => (b?.confidence ?? 0) - (a?.confidence ?? 0))[0];
 }
 
 export function extractLegacyJobText(txts = '') {
@@ -415,7 +422,8 @@ export function planToJobStep(plan, obsOrControls = [], opts = {}) {
     ...(plan.scale !== undefined && Number.isFinite(Number(plan.scale)) && { scale: Number(plan.scale) }),
     ...(plan.direction && { direction: String(plan.direction) }),
     ...(plan.op === 'type' && { text: String(plan.text ?? '') }), ...(plan.op === 'scroll' && { dy: Number(plan.dy) || 200 }),
-    ...(resolvedKey && { key: resolvedKey }), ...(plan.op === 'tell' && { text: String(plan.text ?? '') }),
+    ...(resolvedKey && { key: resolvedKey }), ...((plan.op === 'tell' || (plan.op === 'done' && plan.text)) && { text: String(plan.text ?? '') }),
+    ...(plan.failed && { failed: true }),
     ...(plan.risk && { risk: String(plan.risk) }), ...(plan.place && plan.place), ...(plan.rationale && { why: plan.rationale }),
     ...(plan.unsupported && { unsupported: true }), ...(plan.blockedReason && { blockedReason: plan.blockedReason }),
   }, controls, true);

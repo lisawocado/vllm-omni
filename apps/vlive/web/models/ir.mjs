@@ -162,6 +162,7 @@ export function refinePlanWithPoint(plan, patch, controls = [], view = VIEW_BOX)
     return asPlan({ ...plan, targetLabel: patch.targetLabel || plan.targetLabel, targetSpec: patch.targetSpec, needsGrounding: false });
   }
   const vp = patch.point ? normalizePointToView(patch.point, patch.coordSpace || 'norm100', view) : null;
+  if (!vp && patch.targetId == null && !patch.targetSpec) return asPlan({ ...plan, blockedReason: 'unreadable_grounder' });
   const hit = vp ? resolvePointToControl(vp, controls) : { control: null, sensitive: false };
   return asPlan({
     ...plan, targetId: vp ? (hit.control?.n ?? null) : (patch.targetId ?? plan.targetId), place: vp ? null : (patch.place ?? plan.place),

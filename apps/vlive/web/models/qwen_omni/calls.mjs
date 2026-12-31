@@ -97,6 +97,13 @@ export function argumentsOf(text) {
 }
 
 export function parseCall(text, name) {
+  const rawStr = String(text ?? '').trim();
+  if (!rawStr.includes('<tool_call>') && rawStr.endsWith('</tool_call>')) {
+    const inner = rawStr.slice(0, -12).trim();
+    if (name === 'heard' && inner.endsWith('"}}')) {
+      try { const obj = JSON.parse(`{"name":"heard","arguments":{"kind":"${inner}`); return obj?.arguments ?? {}; } catch {}
+    }
+  }
   const blocks = extractToolCallBlocks(text);
   if (!blocks) return {};
   try {

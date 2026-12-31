@@ -100,6 +100,8 @@ function parseJsonBlock(text) {
   if (!raw) return null;
   const xml = parseMiniCpmXmlToolCall(raw);
   if (xml) return xml;
+  const tcOpen = raw.indexOf('<tool_call>'), tcClose = tcOpen >= 0 ? raw.indexOf('</tool_call>', tcOpen + 11) : -1;
+  if (tcClose > tcOpen) { try { return JSON.parse(raw.slice(tcOpen + 11, tcClose).trim()); } catch {} }
   const fenced = extractFencedBlock(raw);
   try { return JSON.parse(fenced); } catch {}
   const [s, e] = [fenced.indexOf('{'), fenced.lastIndexOf('}')];
@@ -143,7 +145,7 @@ export const minicpmO = {
     supportsModelNativeTurnPolicy: true,
   },
   words: {
-    ...qwen, writeDown, dictating: (language) => ({ after: [{ type: 'text', text: writeDown(language) }] }),
-    translating: { after: [{ type: 'text', text: 'Translate the spoken audio into plain English without answering it.' }] },
+    ...qwen, writeDown, dictating: (language) => ({ after: [{ type: 'text', text: writeDown(language) }], read: (raw) => stripThinkingBlocks(raw) }),
+    translating: { after: [{ type: 'text', text: 'Translate the spoken audio into plain English without answering it.' }], read: (raw) => stripThinkingBlocks(raw) },
   },
 };

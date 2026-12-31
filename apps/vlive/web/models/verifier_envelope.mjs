@@ -118,14 +118,8 @@ function token(value) {
   if (typeof value !== 'string') throw new TypeError('invalid_token');
   return value.trim().toLowerCase();
 }
-const aliases = new Map([
-  ['ctrl', 'control'], ['cmd', 'meta'], ['command', 'meta'], ['option', 'alt'],
-  ['esc', 'escape'], ['return', 'enter'],
-]);
-function keyName(raw) {
-  const name = raw === ' ' ? 'space' : token(raw);
-  return aliases.get(name) ?? name;
-}
+const aliases = new Map([['ctrl', 'control'], ['cmd', 'meta'], ['command', 'meta'], ['option', 'alt'], ['esc', 'escape'], ['return', 'enter']]);
+function keyName(raw) { const name = raw === ' ' ? 'space' : token(raw); return aliases.get(name) ?? name; }
 
 function chord(step) {
   const raw = step.key ?? step.k ?? step.keyChord ?? '';

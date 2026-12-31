@@ -121,12 +121,16 @@ function parseTurnIntent(raw, transcript = '') {
   let obj = raw && typeof raw === 'object' ? raw : null;
   if (!obj) { const s = String(raw ?? '').trim(), i = s.indexOf('{'), j = s.lastIndexOf('}'); if (i >= 0 && j > i) try { obj = JSON.parse(s.slice(i, j + 1)); } catch { obj = null; } }
   if (!obj || typeof obj.turn_act !== 'string' || !ACT_MAP[obj.turn_act]) return null;
+  if (obj.turn_act === 'confirm_yes') {
+    const validAuth = typeof obj.authorized_commit === 'string' && ['none', 'cart_or_draft', 'submit_or_pay'].includes(obj.authorized_commit);
+    if (!validAuth || typeof obj.withholds_commit !== 'boolean' || typeof obj.uncertain !== 'boolean' || obj.confirmed === false || obj.stopBeforeCommit === true || obj.permissions?.stopBeforeCommit === true || obj.permissions?.allowCommit === false || obj.permissions?.allowCommit === 'false' || Number(obj.confidence) < 0.6) return null;
+  }
   const auth = normalizeAuthorizedCommit(obj.authorized_commit, 'none');
   const reqs = Array.isArray(obj.requirements) ? obj.requirements.map((r) => String(r ?? '').trim()).filter(Boolean) : [];
   const rawQty = obj.requested_quantity ?? obj.requestedQuantity;
   const qty = rawQty !== undefined && rawQty !== null && Number.isFinite(Number(rawQty)) && Number(rawQty) >= 1 ? Math.max(1, Math.trunc(Number(rawQty))) : extractRequestedQuantity(reqs, transcript);
   return {
-    turn_act: obj.turn_act, expects_answer: Boolean(obj.expects_answer), authorized_commit: auth,
+    turn_act: obj.turn_act, expects_answer: typeof obj.expects_answer === 'boolean' ? obj.expects_answer : obj.goal_kind === 'answer_question', authorized_commit: auth,
     withholds_commit: Boolean(obj.withholds_commit), authorized_delete: Boolean(obj.authorized_delete),
     references_prior_turn: Boolean(obj.references_prior_turn), goal_kind: GOAL_SET.has(obj.goal_kind) ? obj.goal_kind : 'edit_fields',
     requirements: reqs,
@@ -142,7 +146,13 @@ function parseTurnIntent(raw, transcript = '') {
 }
 
 export function turnIntentToIntentIR(turnIntent, transcript = '', language = '') {
-  const parsed = parseTurnIntent(turnIntent, transcript) ?? defaultIntent('task');
+  const parsed = parseTurnIntent(turnIntent, transcript);
+  if (!parsed) {
+    if (turnIntent && typeof turnIntent === 'object' && turnIntent.turn_act === 'confirm_yes') {
+      return { irKind: 'intent', action: 'agree_no', transcript, inEnglish: transcript, language: language || (hasCjk(transcript) ? 'zh' : 'en'), urgent: false, confidence: 0, uncertain: true, turnIntent: null };
+    }
+    return turnIntentToIntentIR(defaultIntent('task'), transcript, language);
+  }
   const action = ACT_MAP[parsed.turn_act] || 'new', defer = isPotentialRoomAside(transcript);
   const ambiguousStop = defer && (parsed.turn_act === 'stop' || parsed.turn_act === 'confirm_no');
   const ti = ambiguousStop ? { ...parsed, uncertain: true } : parsed;
@@ -155,16 +165,18 @@ export function classifyFastUtterance(transcript, opts = {}) {
   if (transcript && typeof transcript === 'object' && transcript.turn_act) return turnIntentToIntentIR(transcript, opts.transcript ?? '', opts.language);
   const raw = String(transcript ?? '').trim(), lang = opts.language || (hasCjk(raw) ? 'zh' : 'en');
   if (isNoise(raw)) return turnIntentToIntentIR(defaultIntent('aside', 'filter_or_view'), raw, lang);
-  const direct = raw.startsWith('{') ? parseTurnIntent(raw) : null;
+  const direct = !opts.ask && !opts.classifyIntent && raw.startsWith('{') ? parseTurnIntent(raw) : null;
   if (direct) return turnIntentToIntentIR(direct, opts.transcript ?? raw, lang);
   const sig = opts.signal ?? new AbortController().signal, ctx = { awaitingConfirm: Boolean(opts.awaitingConfirm), priorJob: opts.priorJob ?? '', language: lang };
+  const unclearIr = () => ({ irKind: 'intent', action: ctx.awaitingConfirm ? 'agree_no' : 'unclear', transcript: raw, inEnglish: raw, language: lang, urgent: false, confidence: 0, turnIntent: null });
+  const fallbackIr = () => (ctx.awaitingConfirm || opts.midJob ? unclearIr() : turnIntentToIntentIR(defaultIntent('task'), raw, lang));
   if (typeof opts.classifyIntent === 'function') {
     const out = opts.classifyIntent(raw, ctx, sig);
-    return out && typeof out.then === 'function' ? out.then((r) => turnIntentToIntentIR(r, raw, lang)) : turnIntentToIntentIR(out, raw, lang);
+    return out && typeof out.then === 'function' ? out.then((r) => { const p = parseTurnIntent(r, raw); return p ? turnIntentToIntentIR(p, raw, lang) : fallbackIr(); }, fallbackIr) : (parseTurnIntent(out, raw) ? turnIntentToIntentIR(out, raw, lang) : fallbackIr());
   }
   if (typeof opts.ask === 'function') {
     const req = buildTurnIntentRequest(raw, { ...opts, awaitingConfirm: ctx.awaitingConfirm, priorJob: ctx.priorJob });
-    return Promise.resolve(opts.ask(req, sig)).then((ans) => turnIntentToIntentIR(parseTurnIntent(ans) ?? defaultIntent('task'), raw, lang));
+    return Promise.resolve().then(() => opts.ask(req, sig)).then((ans) => { const p = parseTurnIntent(ans, raw); return p ? turnIntentToIntentIR(p, raw, lang) : fallbackIr(); }, fallbackIr);
   }
   return turnIntentToIntentIR(defaultIntent('task'), raw, lang);
 }
@@ -272,7 +284,8 @@ export const fastAsr = {
     typeof raw === 'string' ? raw : String(raw?.text ?? ''),
     {
       language: ir?.language,
-      awaitingConfirm: String(ctx?.parts?.form ?? '').includes('yes'),
+      midJob: Boolean(ctx?.midJob || (ctx?.turnPhase && ctx.turnPhase !== 'initial')),
+      awaitingConfirm: Boolean(ctx?.awaitingConfirm || String(ctx?.parts?.form ?? '').includes('yes')),
       priorJob: ir?.jobText ?? '',
       classifyIntent: ctx?.classifyIntent,
       ask: ctx?.askClassifier,

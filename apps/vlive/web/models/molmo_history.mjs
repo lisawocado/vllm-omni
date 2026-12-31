@@ -123,12 +123,12 @@ function stitchHistory(key, out, isCut) {
 
 function extractGraphHistory(graph, fallbackPast = [], controls = [], view = VIEW_BOX) {
   if (!graph || typeof graph.decisions !== 'function') return null;
-  const dispatched = graph.decisions().filter((d) => d.verdict === 'authorized' && graph.deriveOperationEvidence?.(d.operationId)?.dispatches?.length > 0);
-  if (!dispatched.length) return null;
-  const nonHeld = Array.isArray(fallbackPast) ? fallbackPast.filter((s) => !s?.held) : [];
-  return dispatched.map((d, idx) => {
-    const ev = graph.deriveOperationEvidence(d.operationId);
-    const [opStep, ts, rcpt, srcCtrls, pastRow] = [d.operation?.step ?? {}, d.operation?.targetSpec ?? null, ev?.receipt ?? null, ev?.sourceObs?.controls ?? controls, nonHeld[idx] ?? null];
+  const allDecs = graph.decisions().filter((d) => (d.verdict === 'authorized' && graph.deriveOperationEvidence?.(d.operationId)?.dispatches?.length > 0) || d.verdict === 'held' || d.verdict === 'refused');
+  if (!allDecs.length) return null;
+  const pastRows = Array.isArray(fallbackPast) ? fallbackPast : [];
+  return allDecs.map((d, idx) => {
+    const ev = graph.deriveOperationEvidence(d.operationId), wasHeld = d.verdict !== 'authorized';
+    const [opStep, ts, rcpt, srcCtrls, pastRow] = [d.operation?.step ?? {}, d.operation?.targetSpec ?? null, ev?.receipt ?? null, ev?.sourceObs?.controls ?? controls, pastRows[idx] ?? null];
     const localId = ts?.localControlId ?? '';
     const ref = opStep.on ?? opStep.targetId;
     const ctrl = (localId && srcCtrls.find((c) => String(c.id ?? c.tag ?? c.n) === localId)) ||
@@ -139,12 +139,12 @@ function extractGraphHistory(graph, fallbackPast = [], controls = [], view = VIE
           : Array.isArray(opStep.point) ? normalizePointToView(opStep.point, opStep.coordSpace || 'view', view)
             : Number.isFinite(opStep.x) && Number.isFinite(opStep.y) ? [opStep.x, opStep.y]
               : ctrl ? [ctrl.x, ctrl.y] : null;
-    const outcome = rcpt ? { status: rcpt.status, code: rcpt.code, changed: rcpt.stateDelta?.changed ?? (rcpt.status === 'ok'), ...(pastRow?.outcome?.options && { options: pastRow.outcome.options }) } : (pastRow?.outcome ?? null);
+    const outcome = rcpt ? { status: rcpt.status, code: rcpt.code, changed: rcpt.stateDelta?.changed ?? (rcpt.status === 'ok'), ...(pastRow?.outcome?.options && { options: pastRow.outcome.options }) } : wasHeld ? { status: d.verdict, code: d.reason || 'HELD', changed: false } : (pastRow?.outcome ?? null);
     return {
       operationId: d.operationId, do: d.operation?.actionKind || opStep.do || '', on: ctrl?.n ?? ref ?? null,
       point: pt ? [Math.round(pt[0]), Math.round(pt[1])] : null, coordSpace: 'view', targetControl: ctrl,
-      text: opStep.text ?? '', key: opStep.key ?? '', dy: opStep.dy ?? 0,
-      said: pastRow?.said ?? '', result: pastRow?.result ?? (rcpt?.error || ''), outcome,
+      text: opStep.text ?? '', key: opStep.key ?? '', dy: opStep.dy ?? 0, held: wasHeld || Boolean(pastRow?.held),
+      said: pastRow?.said || d.operation?.said || '', result: pastRow?.result ?? (wasHeld ? d.reason : (rcpt?.error || '')), outcome,
     };
   });
 }
@@ -153,7 +153,7 @@ export function extractHistory(ir = {}, ctx = {}) {
   const graph = ir.executionGraph ?? ir.past?.executionGraph ?? ctx?.executionGraph ?? null;
   const fromGraph = extractGraphHistory(graph, ir.past, ir.controls ?? [], ir.view ?? VIEW_BOX);
   if (fromGraph) return fromGraph;
-  if (Array.isArray(ir.past) && ir.past.length) return ir.past.filter((s) => !s?.held);
+  if (Array.isArray(ir.past) && ir.past.length) return [...ir.past];
   const fm = String(ctx?.formattedMoment ?? ''), i = fm.indexOf('Steps so far'), j = fm.indexOf('\n\nWhat can be seen');
   if (i === -1 || j <= i) return [];
   const nl = fm.indexOf('\n', i), head = fm.slice(i, nl), block = fm.slice(nl + 1, j).trim();
@@ -252,6 +252,10 @@ function stepToTurn(step, controls = [], view = VIEW_BOX, noteKey = '', fallback
     } else if (hit?.kind === 'slider' && hit.range) {
       did += ` Slider "${hit.name}" has numeric range ${hit.range.min}..${hit.range.max} (now ${hit.value || hit.now}); use action="type" with the exact number.`;
     }
+  }
+  if (step?.held || outcome?.status === 'held') {
+    did = `Action was not executed${said || result ? ` (${said}${said && result ? ' -> ' : ''}${result})` : ''}.`;
+    return { did, answer: `<tool_call>${JSON.stringify({ name: 'computer_use', arguments: args })}</tool_call>` };
   }
   const okAck = isStepVerifiedSuccess(step) && RECEIPT_CUES.some((c) => result.toLowerCase().includes(c));
   const summary = said || (outcome?.status === 'refused' ? 'action refused' : '');
