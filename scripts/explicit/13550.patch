@@ -1,0 +1,96 @@
+diff --git a/tests/engine/duplex/test_session_runner.py b/tests/engine/duplex/test_session_runner.py
+index 42940a2..e72292e 100644
+--- a/tests/engine/duplex/test_session_runner.py
++++ b/tests/engine/duplex/test_session_runner.py
+@@ -801,6 +801,24 @@ async def test_close_emits_session_closed_and_releases_stage_requests() -> None:
+     await close_harness(h)
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize("command", [commands.CloseSession(), commands.BargeIn()], ids=["close", "barge-in"])
++async def test_ending_between_turns_cleans_up_the_resident_request(command: DuplexCommand) -> None:
++    h = await open_harness()
++    try:
++        await h.run(append_audio())
++        request_id = h.stage0_request_id()
++        await h.deliver_and_settle(tts_output(request_id, turn_end=True))
++        assert h.session.request_resources[(0, request_id)].fence != h.session.fence
++
++        await h.run(command)
++
++        assert h.port.cleanups == [([request_id], True)]
++        assert h.session.resource_request_ids() == []
++    finally:
++        await close_harness(h)
++
++
+ @pytest.mark.asyncio
+ async def test_close_cancels_an_inflight_response_and_aborts_its_request() -> None:
+     saw_cancel = asyncio.Event()
+@@ -1927,8 +1945,6 @@ async def test_barge_in_aborts_draining_tts_as_well_as_the_active_request() -> N
+         request_id = h.stage0_request_id()
+         await h.deliver_and_settle(tts_output(request_id, samples=24000, text="he"))
+         h.session.bind_draining_request("duplex-drain-tts", "resp-old")
+-        # Draining TTS sits on an older turn fence. cancel_fence only drops
+-        # the fence being cancelled, so these bindings must be popped by id.
+         from vllm_omni.engine.duplex.contracts import DuplexFence
+         from vllm_omni.engine.duplex.session.engine_session import DuplexRequestResource
+ 
+@@ -1961,6 +1977,7 @@ async def test_barge_in_aborts_draining_tts_as_well_as_the_active_request() -> N
+         release_abort.set()
+         events = await h.settle()
+         assert h.port.aborts == [[request_id, "duplex-drain-tts"]]
++        assert h.port.cleanups == [([request_id, "duplex-drain-tts"], True)]
+         assert not h.session.is_draining_request("duplex-drain-tts")
+         done_ids = [
+             event.response["id"]
+diff --git a/vllm_omni/engine/duplex/session/engine_session.py b/vllm_omni/engine/duplex/session/engine_session.py
+index c08d79c..7379560 100644
+--- a/vllm_omni/engine/duplex/session/engine_session.py
++++ b/vllm_omni/engine/duplex/session/engine_session.py
+@@ -461,13 +461,19 @@ class DuplexEngineSession:
+         }
+         return stale
+ 
+-    def release_resources_for_request_ids(self, request_ids: Iterable[str]) -> list[str]:
+-        """Drop bindings for these request ids, whichever fence they sit on.
++    def move_requests_to_fence(self, request_ids: Iterable[str], fence: DuplexFence) -> None:
++        """Bind these requests to ``fence``, so cancelling it cleans them up too.
+ 
+-        Fence-scoped cancellation only releases the fence being cancelled.
+-        Overlapped draining output stages belong to an older turn fence and
+-        would otherwise stay until the session closes.
++        Draining output stages, and the resident request between a finished
++        turn and the next append, still belong to an older turn fence.
+         """
++        wanted = set(request_ids)
++        for resource in self.request_resources.values():
++            if resource.request_id in wanted:
++                resource.fence = fence
++
++    def release_resources_for_request_ids(self, request_ids: Iterable[str]) -> list[str]:
++        """Drop bindings for these request ids, whichever fence they sit on."""
+         wanted = {request_id for request_id in request_ids if isinstance(request_id, str) and request_id}
+         if not wanted:
+             return []
+diff --git a/vllm_omni/engine/duplex/session/runner.py b/vllm_omni/engine/duplex/session/runner.py
+index dcfc986..30f6bc9 100644
+--- a/vllm_omni/engine/duplex/session/runner.py
++++ b/vllm_omni/engine/duplex/session/runner.py
+@@ -3652,15 +3652,8 @@ class DuplexSessionRunner:
+         # The epoch bump is the atomic part: from here on every model output
+         # and append of the old epoch is dropped by the stale-epoch filter in
+         # ``emit`` / the append tail, whatever the awaits below interleave with.
+-        # ``cancel_fence`` only drops the fence being cancelled, and that is
+-        # what tells the orchestrator to cleanup(abort=True). Releasing those
+-        # ids here first leaves the stage request in ``request_states``.
+-        # Draining output stages sit on an older turn fence, so drop only those.
+         abort_ids = [request_id for request_id in (old_request_id, *draining_ids) if request_id]
+-        cancelled_ids = set(session.resource_request_ids(session.fence))
+-        older_abort_ids = [request_id for request_id in abort_ids if request_id not in cancelled_ids]
+-        if older_abort_ids:
+-            session.release_resources_for_request_ids(older_abort_ids)
++        session.move_requests_to_fence(abort_ids, session.fence)
+         if self.run.closing and session.actions is not None and session.actions.has_open_scope:
+             session.actions.seal_for_close()
+         new_epoch, old_playback, retired = self._advance_epoch()

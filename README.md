@@ -12,6 +12,9 @@ Recordings, events, server logs and readings from one A100-SXM4 80 GB, vLLM-Omni
 | `head-graphs-4bit.tar.gz` | chunk encoder change | the committed change with `tts_causal_cuda_graphs: true`, 14 conversations, and the model's CUDA tests (`cuda-tests.txt`) |
 | `gap-without-4bit.tar.gz` | session cleanup change | 12 conversations that end or are cancelled right after an answer, with the chunk encoder change only (`scripts/gap-old.patch`) |
 | `gap-with-4bit.tar.gz` | session cleanup change | the same with the session cleanup change too (`scripts/gap-new.patch`) |
+| `explicit-without-4bit.tar.gz` | `auto_response: false` change | text answers with `auto_response: false`: 8 conversations interrupted after each answer, 2 without an interruption, 1 with automatic answers. main at 369b2784 with the session cleanup change (`scripts/explicit/13550.patch`) |
+| `explicit-with-4bit.tar.gz` | `auto_response: false` change | the same 11 conversations with `scripts/explicit/explicit.patch` too |
+| `explicit-long-with-4bit.tar.gz` | `auto_response: false` change | an earlier, longer run with both changes: 57 questions, 48 of them in one conversation. Its half without the change (`before/`) broke off at the second question, because the script then couldn't go on after a closed session |
 
 **In each archive**
 
@@ -28,6 +31,8 @@ vllm-omni serve MODEL --omni --trust-remote-code --deploy-config recipes/OpenBMB
 ```
 
 `python scripts/stalls.py DIR`, `gaps.py DIR` and `first.py DIR` print the busy stretches, playback gaps and the first sound after a launch. `left.py DIR` and `gapcheck.py DIR` list what is still held for ended conversations.
+
+**The `explicit-*` runs** use the one-stage text profile (`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker_tp1`) with a small KV cache of 47 pages. `summary.txt` has the table, `talks/NAME/rounds.json` each question with its answer and the used pages. Other servers ran on the same card at times, so don't read speed or total memory from them. `scripts/explicit/run.sh` plays them, `scripts/explicit/PLAN.md` has the rules written before each run, and `scripts/explicit/cpu_check.py` shows the failure without a GPU.
 
 ## What was heard
 

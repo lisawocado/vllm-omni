@@ -1,0 +1,9 @@
+# thinker.yaml without CUDA graphs, used for both halves if the graphs don't start with the 4-bit files.
+base_config: @SRC@/vllm_omni/deploy/minicpmo_5_5.yaml
+stages:
+  - stage_id: 0
+    gpu_memory_utilization: 0.45  # only the free memory it asks for at the start, the KV cache below is fixed
+    max_model_len: 16384
+    kv_cache_memory_bytes: 1073741824
+    enforce_eager: true
+    compilation_config: {custom_ops: [all], cudagraph_mode: NONE}

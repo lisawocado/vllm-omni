@@ -1,0 +1,7 @@
+# The repository's one-card text profile of MiniCPM-o 5.5 (thinker_tp1), with a small KV cache so that it fills within minutes.
+base_config: @SRC@/vllm_omni/deploy/minicpmo_5_5.yaml
+stages:
+  - stage_id: 0
+    gpu_memory_utilization: 0.45  # only the free memory it asks for at the start, the KV cache below is fixed
+    max_model_len: 16384
+    kv_cache_memory_bytes: 1073741824
